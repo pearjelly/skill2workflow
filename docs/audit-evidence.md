@@ -61,7 +61,7 @@ The verifier accepts only an owner-only, regular non-symlink JSON file below
 bounded event fields, exact filter correspondence, ascending page sequence,
 and cursor/truncation consistency. Its compact output contains only `valid`,
 event count, truncation, and head digest. The public shape is published as
-[`schemas/audit-evidence-0.1.0.schema.json`](../schemas/audit-evidence-0.1.0.schema.json).
+[`schemas/audit-evidence-0.1.0.schema.json`](reference.md#standalone-json-schemas "audit-evidence-0.1.0.schema.json").
 Invalid UTF-8, JSON, or parser depth errors are reported with fixed text rather
 than parser details. The file verifier compares exceptionally long JSON integer
 tokens without converting them to arbitrary-precision integers. This preserves

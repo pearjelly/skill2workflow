@@ -7,7 +7,7 @@ from typing import Dict, Optional
 
 from .tenant_credentials import check_lark_tenant_credential
 from .run_audit_scan import scan_live_run_audit
-from .service_client import (
+from .client.operations import (
     RecurringDispatchEnabled, ServiceActionError, fetch_operational_readiness, fetch_service_probe,
     fetch_workspace_operational_readiness,
 )
@@ -81,109 +81,111 @@ def assess_go_live(
         if service_url is None or auth_token_file is None:
             raise ValueError("explicit go-live mode requires a service URL and token file")
         doctor = diagnose_service(config_path, check_bind=False)
-    local = {
-        "status": doctor["status"],
-        "check_count": len(doctor["checks"]),
-        "failed_check_ids": [
-            check["id"]
-            for check in doctor["checks"]
-            if check["status"] == "failed"
-        ],
-        "skipped_check_ids": [
-            check["id"]
-            for check in doctor["checks"]
-            if check["status"] == "skipped"
-        ],
+    report = {
+        "schema_version": GO_LIVE_CHECK_SCHEMA_VERSION,
+        "local_doctor": {
+            "status": doctor["status"],
+            "check_count": len(doctor["checks"]),
+            "failed_check_ids": [check["id"] for check in doctor["checks"] if check["status"] == "failed"],
+            "skipped_check_ids": [check["id"] for check in doctor["checks"] if check["status"] == "skipped"],
+        },
+        "service_probe": _unobserved_probe("not_checked"),
+        "operational_readiness": _unobserved_readiness("not_checked"),
     }
-    instance = {"status": "not_checked"} if configured_instance else None
-    lark_tenant_credential = None
-    run_audit = _run_audit_not_observed("not_checked") if require_clean_run_audit else None
-    recurring_dispatch = {"status": "not_checked"} if require_recurring_dispatch_held else None
+    if configured_instance:
+        report["configured_instance"] = {"status": "not_checked"}
+    if require_recurring_dispatch_held:
+        report["recurring_dispatch"] = {"status": "not_checked"}
+    if require_clean_run_audit:
+        report["run_audit"] = _run_audit_not_observed("not_checked")
 
-    def finish(status, probe, operational):
-        return _result(
-            status, local, probe, operational, lark_tenant_credential=lark_tenant_credential,
-            configured_instance=instance, run_audit=run_audit, recurring_dispatch=recurring_dispatch,
-        )
+    def finish(status):
+        report["status"] = status
+        return report
 
     if doctor["status"] != "ready":
         if verify_lark_tenant_credential:
-            lark_tenant_credential = _lark_tenant_credential_not_checked("blocked_by_local_doctor")
-        return finish("not_ready", _probe_not_checked(), _operational_not_checked())
+            report["lark_tenant_credential"] = _credential_summary("not_checked", "blocked_by_local_doctor")
+        return finish("not_ready")
 
     if configured_instance:
         if config.port == 0:
-            instance["status"] = "port_not_configured"
+            report["configured_instance"]["status"] = "port_not_configured"
             if verify_lark_tenant_credential:
-                lark_tenant_credential = _lark_tenant_credential_not_checked("blocked_by_configured_instance")
-            return finish("not_ready", _probe_not_checked(), _operational_not_checked())
+                report["lark_tenant_credential"] = _credential_summary("not_checked", "blocked_by_configured_instance")
+            return finish("not_ready")
         service_url = config.loopback_origin()
         auth_token_file = config.auth_token_file
         if require_recurring_dispatch_held and config.recurring_dispatch_enabled:
-            recurring_dispatch["status"] = "not_configured"
-            return finish("not_ready", _probe_not_checked(), _operational_not_checked())
+            report["recurring_dispatch"]["status"] = "not_configured"
+            return finish("not_ready")
 
     if verify_lark_tenant_credential:
-        lark_tenant_credential = _summarize_lark_tenant_credential(
-            check_lark_tenant_credential(config_path)
-        )
-        if lark_tenant_credential["status"] != "ready":
-            return finish("not_ready", _probe_not_checked(), _operational_not_checked())
+        credential = _summarize_lark_tenant_credential(check_lark_tenant_credential(config_path))
+        report["lark_tenant_credential"] = credential
+        if credential["status"] != "ready":
+            return finish("not_ready")
 
     try:
         probe = fetch_service_probe(service_url)
     except Exception:
-        return finish("unavailable", _probe_unavailable(), _operational_not_checked())
+        report["service_probe"] = _unobserved_probe("unavailable")
+        return finish("unavailable")
 
-    probe_summary = {
+    report["service_probe"] = {
         "status": probe["status"],
         "health": probe["health"]["status"],
         "readiness": probe["readiness"]["status"],
     }
     if probe["status"] != "ready":
-        return finish("not_ready", probe_summary, _operational_not_checked())
+        return finish("not_ready")
 
     try:
         if configured_instance:
             operational = fetch_workspace_operational_readiness(
-                service_url, auth_token_file, config.state_dir, expected_identity=workspace_identity,
+                service_url, auth_token_file, config.state_dir, expected_identity=workspace_identity, expected_storage=config.storage,
+                **({"postgres_audit_config": config} if require_clean_run_audit and config.storage == "postgres" else {}),
                 **({"require_recurring_dispatch_held": True} if require_recurring_dispatch_held else {}),
             )
-            instance["status"] = "matched"
-            if recurring_dispatch is not None:
-                recurring_dispatch["status"] = "held"
+            report["configured_instance"]["status"] = "matched"
+            if require_recurring_dispatch_held:
+                report["recurring_dispatch"]["status"] = "held"
         else:
             operational = fetch_operational_readiness(service_url, auth_token_file)
     except Exception as error:
         if require_recurring_dispatch_held and isinstance(error, RecurringDispatchEnabled):
-            instance["status"] = "matched"
-            recurring_dispatch["status"] = "enabled"
-            return finish("not_ready", probe_summary, _operational_not_checked())
-        if recurring_dispatch is not None:
-            recurring_dispatch["status"] = "unavailable"
+            report["configured_instance"]["status"] = "matched"
+            report["recurring_dispatch"]["status"] = "enabled"
+            return finish("not_ready")
+        if require_recurring_dispatch_held:
+            report["recurring_dispatch"]["status"] = "unavailable"
         if configured_instance:
             if isinstance(error, ServiceActionError) and error.status_code == 412:
-                instance["status"] = "mismatch"
-                return finish("not_ready", probe_summary, _operational_not_checked())
-            instance["status"] = "unavailable"
-        return finish("unavailable", probe_summary, _operational_unavailable())
+                report["configured_instance"]["status"] = "mismatch"
+                return finish("not_ready")
+            report["configured_instance"]["status"] = "unavailable"
+        report["operational_readiness"] = _unobserved_readiness("unavailable")
+        return finish("unavailable")
 
-    operational_summary = {
+    report["operational_readiness"] = {
         "status": operational["status"],
         "blocking_reasons": list(operational["blocking_reasons"]),
         "operator_notes": list(operational["operator_notes"]),
     }
     if operational["status"] != "ready":
-        return finish("not_ready", probe_summary, operational_summary)
+        return finish("not_ready")
     if require_clean_run_audit:
         try:
-            run_audit = scan_live_run_audit(config.state_dir, expected_identity=workspace_identity)
+            report["run_audit"] = (operational["run_audit"] if config.storage == "postgres"
+                                   else scan_live_run_audit(config.state_dir, expected_identity=workspace_identity))
         except Exception:
-            run_audit = _run_audit_not_observed("unavailable")
-            return finish("unavailable", probe_summary, operational_summary)
-        if run_audit["status"] != "clean":
-            return finish("not_ready", probe_summary, operational_summary)
-    return finish("ready", probe_summary, operational_summary)
+            report["run_audit"] = _run_audit_not_observed("unavailable")
+            return finish("unavailable")
+        if report["run_audit"]["status"] == "unavailable":
+            return finish("unavailable")
+        if report["run_audit"]["status"] != "clean":
+            return finish("not_ready")
+    return finish("ready")
 
 
 def render_go_live_text(result: Dict[str, object]) -> str:
@@ -236,85 +238,35 @@ def render_go_live_text(result: Dict[str, object]) -> str:
     if "run_audit" in result:
         stage("Run audit coverage", result["run_audit"], {
             "attention": "Review run audit differences before returning traffic. Do not replay work from the scan result.",
-            "incomplete": "Coverage exceeded the live check limit. Keep traffic off and review a stopped copy with audit-consistency --scan.",
-            "unavailable": "Check the configured SQLite state and keep traffic off. Retry only on a stable workspace.",
+            "incomplete": "Coverage exceeded the live check limit. Keep traffic off and review the configured store with audit-consistency --scan.",
+            "unavailable": "Check access to the configured run and audit store and keep traffic off. Retry only on a stable workspace.",
         })
     if "configured_instance" not in result:
         lines.append("NOTE  The local configuration and service address are checked independently; no workspace match is verified.")
     return "\n".join(lines) + "\n"
 
 
-def _result(status, local, probe, operational, *, lark_tenant_credential=None, configured_instance=None,
-            run_audit=None, recurring_dispatch=None):
-    result = {
-        "schema_version": GO_LIVE_CHECK_SCHEMA_VERSION,
-        "status": status,
-        "local_doctor": local,
-        "service_probe": probe,
-        "operational_readiness": operational,
-    }
-    if lark_tenant_credential is not None:
-        result["lark_tenant_credential"] = lark_tenant_credential
-    if configured_instance is not None:
-        result["configured_instance"] = configured_instance
-    if run_audit is not None:
-        result["run_audit"] = run_audit
-    if recurring_dispatch is not None:
-        result["recurring_dispatch"] = recurring_dispatch
-    return result
-
-
-def _lark_tenant_credential_not_checked(reason):
-    return {
-        "status": "not_checked",
-        "provider": "lark_tenant_access_token",
-        "reason": reason,
-    }
+def _credential_summary(status, reason):
+    return {"status": status, "provider": "lark_tenant_access_token", "reason": reason}
 
 
 def _summarize_lark_tenant_credential(result):
-    """Keep the opt-in provider result fixed and value-free at this boundary."""
-
-    if not isinstance(result, dict):
-        return {
-            "status": "not_ready",
-            "provider": "lark_tenant_access_token",
-            "reason": "credential_unavailable",
-        }
-    status = result.get("status")
-    reason = result.get("reason")
-    if (status, reason) not in {
-        ("ready", "validated"),
-        ("not_ready", "invalid_config"),
-        ("not_ready", "not_configured"),
-        ("not_ready", "credential_unavailable"),
-    }:
-        return {
-            "status": "not_ready",
-            "provider": "lark_tenant_access_token",
-            "reason": "credential_unavailable",
-        }
-    return {
-        "status": status,
-        "provider": "lark_tenant_access_token",
-        "reason": reason,
-    }
+    """Only recognized provider observations may enter an operator report."""
+    if isinstance(result, dict):
+        status, reason = result.get("status"), result.get("reason")
+        if status == "ready" and reason == "validated":
+            return _credential_summary(status, reason)
+        if status == "not_ready" and isinstance(reason, str) and reason in _FEISHU_GUIDANCE:
+            return _credential_summary(status, reason)
+    return _credential_summary("not_ready", "credential_unavailable")
 
 
-def _probe_not_checked():
-    return {"status": "not_checked", "health": "not_checked", "readiness": "not_checked"}
+def _unobserved_probe(status):
+    return {"status": status, "health": status, "readiness": status}
 
 
-def _probe_unavailable():
-    return {"status": "unavailable", "health": "unavailable", "readiness": "unavailable"}
-
-
-def _operational_not_checked():
-    return {"status": "not_checked", "blocking_reasons": [], "operator_notes": []}
-
-
-def _operational_unavailable():
-    return {"status": "unavailable", "blocking_reasons": [], "operator_notes": []}
+def _unobserved_readiness(status):
+    return {"status": status, "blocking_reasons": [], "operator_notes": []}
 
 
 def _run_audit_not_observed(status):

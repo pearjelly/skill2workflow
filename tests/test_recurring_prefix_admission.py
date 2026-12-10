@@ -5,8 +5,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from skill2workflow.control_plane import LocalControlPlane
-from skill2workflow.schedules import RecurringScheduleDispatcher, RecurringScheduleStore
+from skill2workflow.schedules import RecurringScheduleStore
+from tests.support.schedules import acquire_dispatcher, published_recurring_store
 from tests.test_draft_release_preflight import _runtime
 from tests.test_recurring_schedules import _recurring_definition, _workflow
 from tests.test_service import AUTH_TOKEN, _post_json, _service_config
@@ -14,11 +14,8 @@ from tests.test_service import AUTH_TOKEN, _post_json, _service_config
 
 class RecurringPrefixAdmissionTests(TestCase):
     def test_boundary_dispatches_and_larger_prefixes_are_refused_before_storage(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            control = LocalControlPlane(root, storage="sqlite")
-            control.publish_workflow(_workflow())
-            store = RecurringScheduleStore(root)
+        with published_recurring_store(_workflow()) as (_publisher, store):
+            root = store.state_dir
             definition = _recurring_definition()
             for prefix in ("a" * 103, "z" * 128, "abc中", False, ""):
                 definition["trigger"]["idempotency_key_prefix"] = prefix
@@ -31,23 +28,18 @@ class RecurringPrefixAdmissionTests(TestCase):
             self.assertEqual(store.list(), [])
             definition["trigger"]["idempotency_key_prefix"] = "a" * 102
             store.add(definition)
-            dispatcher = RecurringScheduleDispatcher(root, owner_id="boundary")
-            self.assertTrue(dispatcher.try_acquire(now_epoch=1000))
+            dispatcher = acquire_dispatcher(self, root, "boundary")
             result = dispatcher.dispatch_due("2026-08-11T00:00:00Z", now_epoch=1001)
             self.assertEqual(result["failures"], 0)
             self.assertEqual(len(result["runs"][0]["idempotency_key"].encode("ascii")), 128)
 
     def test_historical_definition_and_dispatch_survive_read_and_explicit_repair(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            control = LocalControlPlane(root, storage="sqlite")
-            control.publish_workflow(_workflow())
-            store = RecurringScheduleStore(root)
+        with published_recurring_store(_workflow()) as (_publisher, store):
+            root = store.state_dir
             source = _recurring_definition(input_value={"report": "original"})
             record = store.add(source)
             schedule_id = record["schedule"]["id"]
-            dispatcher = RecurringScheduleDispatcher(root, owner_id="history")
-            self.assertTrue(dispatcher.try_acquire(now_epoch=1000))
+            dispatcher = acquire_dispatcher(self, root, "history")
             dispatcher.dispatch_due("2026-08-11T00:00:00Z", now_epoch=1001)
             dispatcher.release()
             history = store.list_dispatches()

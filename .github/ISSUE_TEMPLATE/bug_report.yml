@@ -57,7 +57,7 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: Include OS, Python version, storage mode, and whether the installed CLI or source checkout was used.
+      description: Include OS, Python version, storage mode, and whether the installed CLI or source checkout was used. For source editor or packaging issues, include the Node version and the result of python scripts/workspace_assets.py --check.
       placeholder: "Ubuntu 24.04, Python 3.14, SQLite service, installed wheel"
     validations:
       required: true

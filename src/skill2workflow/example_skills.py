@@ -8,6 +8,8 @@ EXAMPLE_SKILL_NAMES = (
     "http-operation-retry", "operations-analysis", "risk-review", "risk-routing", "sales-follow-up", "two-stage-http",
 )
 
+EXAMPLE_WORKFLOW_NAMES = tuple(sorted((*EXAMPLE_SKILL_NAMES, "http-connector")))
+
 # Offline preflight inputs, not execution defaults. http-connector is a
 # DSL-only example: its required customer_id comes from a request mapping.
 EXAMPLE_INPUTS = {

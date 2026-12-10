@@ -1,15 +1,13 @@
 """An opt-in local gate check must precede every effect of that decision."""
 
 import json
-import threading
-from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow import bundle_runs
-from tests.http_fixtures import HTTPServer
+from tests.support.http import recorded_action_posts
 from tests.test_approval_review import _invoke
 from tests.test_bundle_gate_preview import PRIVATE, _routes, _start, _two_stage
 
@@ -32,9 +30,8 @@ class BundleGateGuardTests(TestCase):
                 with patch("skill2workflow.cli._credential_provider") as credentials, \
                         patch("skill2workflow.cli._connector_runtime") as runtime, \
                         patch.object(bundle_runs, "LocalExecutor") as writer:
-                    code, out, err = _invoke([*decide, GUARD, "--credential-file", "absent",
-                                              "--connector-fixture", "absent"])
-                    self.assertEqual((code, out), (1, ""))
+                    err = _invoke([*decide, GUARD, "--credential-file", "absent",
+                                              "--connector-fixture", "absent"]).refusal(self)
                     for text in ("not submitted", "approve", second["id"], "http_workflow_origin_blocked"):
                         self.assertIn(text, err)
                     for text in (PRIVATE, "127.0.0.1", "/prepare", "/commit"):
@@ -43,8 +40,7 @@ class BundleGateGuardTests(TestCase):
                     runtime.assert_not_called()
                     writer.assert_not_called()
                 self.assertEqual(_invoke(show), original)
-                code, out, err = _invoke([*decide, "--reject", GUARD])
-                self.assertEqual((code, err), (0, ""))
+                out = _invoke([*decide, "--reject", GUARD]).checked_stdout(self)
                 self.assertEqual(json.loads(out)["status"], "failed")  # rejected by an actual decision
                 self.assertEqual(_invoke([*decide, GUARD])[:2], (1, ""))
                 with patch("skill2workflow.preflight._http_request_status", side_effect=AssertionError):
@@ -52,45 +48,24 @@ class BundleGateGuardTests(TestCase):
                     self.assertEqual((code, err, json.loads(out)["status"]), (0, "", "recorded"))
 
     def test_next_gate_is_checked_only_after_first_real_request_and_needs_a_fresh_summary(self):
-        hits = []
-
-        class Provider(BaseHTTPRequestHandler):
-            def do_POST(self):
-                hits.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
-                self.send_response(200)
-                self.send_header("Content-Length", "2")
-                self.end_headers()
-                self.wfile.write(b"{}")
-
-            def log_message(self, *args):
-                pass
-
-        with HTTPServer(("127.0.0.1", 0), Provider) as server, TemporaryDirectory() as tmp:
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                workflow = _two_stage()
-                first, second = [n for n in workflow["nodes"] if n["type"] == "tool_call"]
-                origin = "http://127.0.0.1:" + str(server.server_port)
-                first["connector"]["request"].update(url=origin + "/prepare", allowed_origins=[origin])
-                second["connector"]["request"].update(url=origin + "/commit", allowed_origins=["http://127.0.0.1:2"])
-                summary, args, decide = _start(self, Path(tmp), "sqlite", workflow)
-                code, out, err = _invoke([*decide, GUARD])
-                self.assertEqual((code, err, json.loads(out)["status"]), (0, "", "waiting"))
-                self.assertEqual(hits, [("/prepare", {"stage": "prepare", "case_id": PRIVATE})])
-                self.assertIn("no longer matches", _invoke([*decide, GUARD])[2])
-                next_review = Path(tmp) / "second.json"
-                next_review.write_text(out, encoding="utf-8")
-                decide = ["resume", summary["run_id"], *args, "--reviewed-bundle-summary", str(next_review)]
-                code, out, err = _invoke([*decide, GUARD])
-                self.assertEqual((code, out), (1, ""))
-                self.assertIn("http_workflow_origin_blocked", err)
-                self.assertEqual(json.loads(_invoke(["show", summary["run_id"], *args, "--bundle-summary"])[1]),
-                                 json.loads(next_review.read_bytes()))
-                self.assertEqual(len(hits), 1)
-            finally:
-                server.shutdown()
-                thread.join(3)
+        with recorded_action_posts() as (origin, hits), TemporaryDirectory() as tmp:
+            workflow = _two_stage()
+            first, second = [n for n in workflow["nodes"] if n["type"] == "tool_call"]
+            first["connector"]["request"].update(url=origin + "/prepare", allowed_origins=[origin])
+            second["connector"]["request"].update(url=origin + "/commit", allowed_origins=["http://127.0.0.1:2"])
+            summary, args, decide = _start(self, Path(tmp), "sqlite", workflow)
+            code, out, err = _invoke([*decide, GUARD])
+            self.assertEqual((code, err, json.loads(out)["status"]), (0, "", "waiting"))
+            self.assertEqual(hits, [("/prepare", {"stage": "prepare", "case_id": PRIVATE})])
+            self.assertIn("no longer matches", _invoke([*decide, GUARD])[2])
+            next_review = Path(tmp) / "second.json"
+            next_review.write_text(out, encoding="utf-8")
+            decide = ["resume", summary["run_id"], *args, "--reviewed-bundle-summary", str(next_review)]
+            err = _invoke([*decide, GUARD]).refusal(self)
+            self.assertIn("http_workflow_origin_blocked", err)
+            self.assertEqual(json.loads(_invoke(["show", summary["run_id"], *args, "--bundle-summary"])[1]),
+                             json.loads(next_review.read_bytes()))
+            self.assertEqual(len(hits), 1)
 
     def test_rejection_and_effective_fallback_are_checked_but_unselected_work_is_not(self):
         workflow = _routes()
@@ -104,14 +79,12 @@ class BundleGateGuardTests(TestCase):
             from skill2workflow import preflight
             with patch("skill2workflow.connectors._open_http_request", side_effect=AssertionError), \
                     patch.object(preflight, "_http_request_status", wraps=preflight._http_request_status) as checks:
-                code, out, err = _invoke([*decide, GUARD, "--reject"])
-                self.assertEqual((code, out), (1, ""))
+                err = _invoke([*decide, GUARD, "--reject"]).refusal(self)
                 for text in ("reject", "notify", "http_query_value_invalid"):
                     self.assertIn(text, err)
                 self.assertEqual(checks.call_count, 1)
                 checks.reset_mock()
-                code, out, err = _invoke([*decide, GUARD])
-                self.assertEqual((code, out), (1, ""))
+                err = _invoke([*decide, GUARD]).refusal(self)
                 self.assertIn("backup", err)
                 self.assertIn("http_url_missing", err)
                 self.assertEqual(checks.call_count, 2)
@@ -133,14 +106,12 @@ class BundleGateGuardTests(TestCase):
                 return state
             with patch.object(bundle_runs, "read_existing_run_state", side_effect=changed_input), \
                     patch.object(bundle_runs, "LocalExecutor") as writer:
-                code, out, err = _invoke([*decide, GUARD])
-                self.assertEqual((code, out), (1, ""))
+                err = _invoke([*decide, GUARD]).refusal(self)
                 self.assertIn("http_query_value_invalid", err)
                 self.assertEqual(len(reads), 2)
                 writer.assert_not_called()
             with patch("skill2workflow.preflight.MAX_HTTP_MAPPING_PREFLIGHT_WORK_BYTES", 1):
-                code, out, err = _invoke([*decide, GUARD])
-                self.assertEqual((code, out), (1, ""))
+                err = _invoke([*decide, GUARD]).refusal(self)
                 self.assertIn("work budget", err)
             with patch("skill2workflow.preflight._mapped_http_request", side_effect=KeyboardInterrupt):
                 code, out, err = _invoke([*decide, GUARD])

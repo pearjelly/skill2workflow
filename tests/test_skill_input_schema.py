@@ -2,7 +2,7 @@ import copy
 import json
 import sqlite3
 from contextlib import closing, redirect_stderr, redirect_stdout
-from io import BytesIO, StringIO
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -15,6 +15,8 @@ from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.input_schema import INPUT_SCHEMA_MAX_BYTES
 from skill2workflow.parser import parse_skill_text
 from skill2workflow.visualizer import apply_litegraph_edits_to_workflow, workflow_to_litegraph
+from tests.support.cli import invoke_cli
+from tests.support.review import HTTP_SEND, no_calls
 
 
 SCHEMA = {
@@ -44,7 +46,7 @@ def skill(schema=SCHEMA, section='Steps'):
 class SkillInputSchemaTests(TestCase):
     def test_declared_contract_compiles_for_all_process_sections_without_io(self):
         for section in ('Checklist', 'Workflow', 'Steps'):
-            with self.subTest(section=section), patch('skill2workflow.connectors._open_http_request') as transport:
+            with self.subTest(section=section), no_calls(HTTP_SEND):
                 ir = parse_skill_text(skill(section=section))
                 original = copy.deepcopy(ir)
                 workflow = compile_ir_to_workflow(ir)
@@ -54,7 +56,6 @@ class SkillInputSchemaTests(TestCase):
                 self.assertEqual(workflow['nodes'][1]['title'], 'Deliver result')
                 self.assertEqual(validate_workflow(workflow), [])
                 self.assertEqual(ir, original)
-                transport.assert_not_called()
 
     def test_contract_is_data_not_guidance_and_creates_no_implicit_gate(self):
         schema = {'type': 'object', 'properties': {'text': {'type': 'string',
@@ -142,8 +143,7 @@ class SkillInputSchemaTests(TestCase):
         with TemporaryDirectory() as temporary:
             source, output = Path(temporary) / 'SKILL.md', Path(temporary) / 'workflow.json'
             source.write_text(skill(), encoding='utf-8')
-            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
-                self.assertEqual(main(['compile', str(source), '-o', str(output)]), 0)
+            self.assertEqual(invoke_cli('compile', str(source), '-o', str(output)).status, 0)
             self.assertEqual(json.loads(output.read_text())['input_schema'], SCHEMA)
             before = output.read_bytes()
             source.write_text(skill({'type': 'object', 'private-source': 'private-config'}), encoding='utf-8')
@@ -181,11 +181,9 @@ class SkillInputSchemaTests(TestCase):
                       {'record_id': 'r', 'extra': 'private-invalid-value'},
                       {'record_id': 'r', 'priority': 'private-invalid-value'},
                       {'record_id': 'r', 'flags': [1]}, {'record_id': 'r', 'note': ''}]
-        class Response(BytesIO):
-            status, headers = 201, {}
         for storage in ('json', 'sqlite'):
             with self.subTest(storage=storage), TemporaryDirectory() as temporary, patch(
-                    'skill2workflow.connectors._open_http_request', return_value=Response(b'{}')) as transport:
+                    'skill2workflow.connectors._open_http_request', return_value=(201, {}, b'{}')) as transport:
                 root = Path(temporary)
                 control = LocalControlPlane(root, storage=storage)
                 control.publish_workflow(workflow)
@@ -199,7 +197,7 @@ class SkillInputSchemaTests(TestCase):
                 self.assertEqual(control.list_audit_events(), audit)
                 transport.assert_not_called()
                 if storage == 'sqlite':
-                    with closing(sqlite3.connect(root / 'control.sqlite3')) as connection:
+                    with closing(sqlite3.connect(root / 'state.sqlite3')) as connection:
                         self.assertEqual(connection.execute('select count(*) from trigger_idempotency').fetchone()[0], 0)
                 admitted = control.trigger_workflow({'workflow_id': workflow['workflow']['id'], 'version': '0.1.0',
                                                     'idempotency_key': 'same-key', 'input': {'record_id': 'r', 'count': 2}})
@@ -207,4 +205,4 @@ class SkillInputSchemaTests(TestCase):
                 transport.assert_not_called()
                 state = control.resume_published_run(admitted['run_id'])
                 self.assertEqual(state['status'], 'completed')
-                self.assertEqual(json.loads(transport.call_args.args[0].data), {'id': 'r'})
+                self.assertEqual(json.loads(transport.call_args.kwargs['body']), {'id': 'r'})

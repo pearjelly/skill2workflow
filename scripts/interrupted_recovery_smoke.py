@@ -4,25 +4,22 @@
 from __future__ import annotations
 
 import argparse
+from functools import partial
 import hashlib
 import json
-import os
-import socket
 import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 try:
-    from .smoke_http_fixture import ThreadingHTTPServer
+    from .smoke_http_fixture import LoopbackPeer
 except ImportError:
-    from smoke_http_fixture import ThreadingHTTPServer
+    from smoke_http_fixture import LoopbackPeer
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,15 +31,26 @@ from skill2workflow.backup import BACKUP_READINESS_SCHEMA_VERSION
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.run_audit_scan import RUN_AUDIT_SCAN_SCHEMA_VERSION
 from skill2workflow.schedules import RECURRING_DISPATCH_RUN_REVIEW_SCHEMA_VERSION, RecurringScheduleStore
-from skill2workflow.service import SERVICE_SCHEMA_VERSION
+from skill2workflow.state_layout import UNIFIED_DATABASE
 from skill2workflow.service_client import ServiceActionError, post_workflow_trigger
 from skill2workflow.triggers import TRIGGER_RUN_REVIEW_SCHEMA_VERSION
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.skill2workflow_testing.service import (
+    service_credentials, write_config,
+    recovery_gate, recovery_workflow,
+    request_text, run_source_cli,
+    available_port as _available_port,
+    source_environment as _cli_environment,
+    start_service,
+    stop_service,
+    wait_until_ready as _wait_until_ready,
+)
 from scripts.skill2workflow_testing._smoke_workspace import smoke_workspace_session
 
 
 AUTH_TOKEN = "interrupted-recovery-smoke-token-0123456789"
+_run_cli = partial(run_source_cli, timeout=5)
 CRASH_WORKFLOW = "workflow_crash_recovery"
 CRASH_VERSION = "0.1.0"
 CRASH_SOURCE = "interrupted-recovery-smoke"
@@ -77,37 +85,13 @@ def main(argv=None) -> int:
 
 def _run_recovery_smoke(work_dir: Path) -> dict:
     state_dir = work_dir / "state"
-    token_file = work_dir / "ingress.token"
+    token_file, credential_dir = service_credentials(work_dir, AUTH_TOKEN, exist_ok=True)
     input_file = work_dir / "trigger-input.json"
-    credential_dir = work_dir / "credentials"
     config_path = work_dir / "service.json"
-    token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-    token_file.chmod(0o600)
     input_file.write_text(json.dumps(CRASH_INPUT), encoding="utf-8")
     input_file.chmod(0o600)
-    credential_dir.mkdir(exist_ok=True)
-    credential_dir.chmod(0o700)
     service_port = _available_port()
-    config_path.write_text(
-        json.dumps(
-            {
-                "schema_version": SERVICE_SCHEMA_VERSION,
-                "service": {"host": "127.0.0.1", "port": service_port},
-                "runtime": {"state_dir": str(state_dir), "storage": "sqlite"},
-                "auth": {
-                    "provider": "bearer_token_file",
-                    "token_file": str(token_file),
-                },
-                "credentials": {
-                    "provider": "directory",
-                    "directory": str(credential_dir),
-                },
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+    write_config(config_path, state_dir, token_file, credential_dir, service_port)
 
     service_url = f"http://127.0.0.1:{service_port}"
     trigger_args = [
@@ -117,7 +101,6 @@ def _run_recovery_smoke(work_dir: Path) -> dict:
     ]
     active = replacement = client = None
     provider = _Provider()
-    provider.start()
     try:
         control = LocalControlPlane(state_dir, storage="sqlite")
         control.publish_workflow(_crash_workflow(provider.url))
@@ -132,7 +115,7 @@ def _run_recovery_smoke(work_dir: Path) -> dict:
                          "interval_seconds": 3600, "missed_run_policy": "latest"},
             "trigger": {"input": SCHEDULED_INPUT},
         })
-        active = _start_service(config_path)
+        active = start_service(config_path, capture_stderr=False)
         _wait_until_ready(service_port, active, timeout=5)
         client = subprocess.Popen(_cli_command(*trigger_args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   text=True, cwd=str(ROOT), env=_cli_environment())
@@ -157,7 +140,7 @@ def _run_recovery_smoke(work_dir: Path) -> dict:
             claims, expected_review, scheduled_run_id, waiting,
         )
 
-        replacement = _start_service(config_path)
+        replacement = start_service(config_path, capture_stderr=False)
         _wait_until_ready(service_port, replacement, timeout=15)
         recovered = LocalControlPlane(state_dir, storage="sqlite")
         run = recovered.get_run(run_id)
@@ -188,8 +171,8 @@ def _run_recovery_smoke(work_dir: Path) -> dict:
         audits = recovered.list_audit_events(
             run_id=run_id, event_type="run_interrupted"
         )
-        metrics = _request_text(
-            f"http://127.0.0.1:{service_port}/metrics", token=AUTH_TOKEN
+        _, metrics = request_text(
+            f"http://127.0.0.1:{service_port}/metrics", token=AUTH_TOKEN, require_success=True,
         )
         with closing(_run_database(state_dir)) as database:
             tickets = dict(database.execute(
@@ -239,8 +222,7 @@ def _run_recovery_smoke(work_dir: Path) -> dict:
             ),
             "standby_became_ready": True,
         }
-        replacement.terminate()
-        if replacement.wait(timeout=5) != 0:
+        if stop_service(replacement)[0] != 0:
             raise RuntimeError("standby did not stop cleanly before backup")
         if all(checks.values()):
             checks.update(_diagnostic_restore_checks(
@@ -345,17 +327,14 @@ def _cold_restore_checks(work_dir, config_path, port, token_file, trigger_args,
             or blocked.stderr.strip() != "state backup requires the service to be stopped; active scheduler lease found"):
         raise RuntimeError("backup did not refuse the still-current crashed service lease")
     deadline = time.monotonic() + 15
-    while time.monotonic() < deadline:
-        if _local_backup_is_ready(state_dir):
-            break
+    while not _local_backup_is_ready(state_dir):
+        if time.monotonic() >= deadline:
+            raise RuntimeError("crashed service lease did not expire before backup deadline")
         time.sleep(0.2)
-    else:
-        raise RuntimeError("crashed service lease did not expire before backup deadline")
 
     verified = _verified_crash_backup(state_dir, backup)
     source_digest = _fixture_state_checksums(state_dir)
     backup_digest = _fixture_state_checksums(backup)
-    _require_audit_restore_refusal(backup, work_dir / "cold-guarded-restore")
     _restore_crash_diagnostic(backup, diagnostic, verified)
     control = LocalControlPlane(diagnostic, storage="sqlite")
     copied_schedules = RecurringScheduleStore(diagnostic)
@@ -378,7 +357,7 @@ def _cold_restore_checks(work_dir, config_path, port, token_file, trigger_args,
         "cold_backup_blocked_while_lease_live": True,
         "cold_backup_verified_after_lease_expired": True,
         "cold_restore_preserved_unrecovered_state": preserved,
-        "cold_restore_guard_refused_crash_gap": True,
+        "cold_guarded_restore_verified_atomic_audit": True,
         "cold_restore_first_takeover_fenced_both_runs": (
             runs.keys() == before["runs"].keys() and runs.get(waiting["run_id"]) == waiting
             and tickets == expected_tickets and _offline_crash_audit(diagnostic) == offline_before
@@ -426,24 +405,15 @@ def _verified_crash_backup(state_dir, backup):
     created = _cli_json(_run_cli("backup", "--state-dir", str(state_dir), "--output-dir", str(backup)))
     verified = _cli_json(_run_cli("backup-verify", "--backup-dir", str(backup)))
     if (not created or not verified or verified.get("status") != "valid"
-            or verified.get("database_count") != 3 or verified.get("workflow_artifact_count") != 3
+            or verified.get("database_count") != 1 or verified.get("workflow_artifact_count") != 3
             or created != {**verified, "status": "created"}):
         raise RuntimeError("post-crash backup did not verify")
     return verified
 
 
-def _require_audit_restore_refusal(backup, refused):
-    guarded = _run_cli("restore", "--backup-dir", str(backup), "--state-dir", str(refused), "--require-clean-run-audit")
-    if (guarded.returncode != 1 or guarded.stdout
-            or guarded.stderr.strip() != "restore found run audit differences; destination not published"
-            or refused.exists() or any(refused.parent.glob(f".{refused.name}.restore-*"))):
-        raise RuntimeError("guarded restore did not refuse the crash audit gap cleanly")
-
-
 def _restore_crash_diagnostic(backup, diagnostic, verified):
-    # Never bypass a cutover guard in production. Only this private loopback
-    # fixture boots the unguarded copy to check what an incident preserved.
-    restored = _cli_json(_run_cli("restore", "--backup-dir", str(backup), "--state-dir", str(diagnostic)))
+    restored = _cli_json(_run_cli("restore", "--backup-dir", str(backup), "--state-dir", str(diagnostic),
+                                  "--require-clean-run-audit"))
     if restored != {**verified, "status": "restored"}:
         raise RuntimeError("isolated diagnostic copy was not restored")
 
@@ -460,7 +430,6 @@ def _diagnostic_restore_checks(work_dir, config_path, port, token_file, trigger_
     before = _recovery_state(source, schedules)
     source_digest = _fixture_state_checksums(state_dir)
     backup_digest = _fixture_state_checksums(backup)
-    _require_audit_restore_refusal(backup, work_dir / "guarded-restore")
     _restore_crash_diagnostic(backup, diagnostic, verified)
     restored_audit = _offline_crash_audit(diagnostic)
 
@@ -469,7 +438,7 @@ def _diagnostic_restore_checks(work_dir, config_path, port, token_file, trigger_
         go_live_args = ("service-go-live-check", "--config", str(diagnostic_config), "--configured-instance")
         instance = _cli_json(_run_cli(*go_live_args))
         strict = _run_cli(*go_live_args, "--require-clean-run-audit")
-        blocked = json.loads(strict.stdout) if strict.returncode == 1 and not strict.stderr else {}
+        checked = _cli_json(strict)
         trigger_found, dispatch_found = _restored_lookups(
             port, token_file, trigger_args, expected_review, dispatch_id, scheduled_run_id,
         )
@@ -478,16 +447,16 @@ def _diagnostic_restore_checks(work_dir, config_path, port, token_file, trigger_
     restored_schedules = RecurringScheduleStore(diagnostic)
     return {
         "post_crash_backup_verified": True,
-        "audit_guard_refused_crash_gap": True,
+        "guarded_restore_verified_atomic_audit": True,
         "restored_offline_audit_preserved": restored_audit == audit_before == _offline_crash_audit(diagnostic),
         "diagnostic_service_matches_restored_workspace": (
             isinstance(instance, dict) and instance.get("status") == "ready"
             and instance.get("configured_instance") == {"status": "matched"}
         ),
-        "diagnostic_go_live_audit_blocks_cutover": (
-            blocked.get("status") == "not_ready" and blocked.get("configured_instance") == {"status": "matched"}
-            and blocked.get("operational_readiness", {}).get("status") == "ready"
-            and blocked.get("run_audit") == {"status": "attention", "checked_runs": 3, "attention_runs": 2}
+        "diagnostic_go_live_verified_atomic_audit": (
+            checked.get("status") == "ready" and checked.get("configured_instance") == {"status": "matched"}
+            and checked.get("operational_readiness", {}).get("status") == "ready"
+            and checked.get("run_audit") == {"status": "clean", "checked_runs": 3, "attention_runs": 0}
         ),
         "restored_trigger_lookup_preserved": trigger_found,
         "restored_dispatch_lookup_preserved": dispatch_found,
@@ -509,12 +478,11 @@ def _isolated_restored_service(config_path, port, diagnostic):
     config["runtime"]["recurring_dispatch_enabled"] = False
     diagnostic_config.write_text(json.dumps(config), encoding="utf-8")
     diagnostic_config.chmod(0o600)
-    process = _start_service(diagnostic_config)
+    process = start_service(diagnostic_config, capture_stderr=False)
     try:
         _wait_until_ready(port, process, timeout=5)
         yield diagnostic_config
-        process.terminate()
-        if process.wait(timeout=5) != 0:
+        if stop_service(process)[0] != 0:
             raise RuntimeError("isolated diagnostic service did not stop cleanly")
     finally:
         _close_process(process)
@@ -540,15 +508,15 @@ def _restored_lookups(port, token_file, trigger_args, expected_review, dispatch_
 
 def _offline_crash_audit(state_dir):
     result = _run_cli("audit-consistency", "--scan", "--storage", "sqlite", "--state-dir", str(state_dir))
-    if result.returncode != 1 or result.stderr:
-        raise RuntimeError("offline crash audit did not report attention")
+    if result.returncode != 0 or result.stderr:
+        raise RuntimeError("offline crash audit did not verify the checkpoint audit")
     report = json.loads(result.stdout)
     summary = report["summary"]
-    if (report["schema_version"] != RUN_AUDIT_SCAN_SCHEMA_VERSION or report["status"] != "attention"
+    if (report["schema_version"] != RUN_AUDIT_SCAN_SCHEMA_VERSION or report["status"] != "clean"
             or report["window"]["stop_reason"] != "end" or report["window"]["started_from_cursor"]
-            or summary["checked_runs"] != 3 or summary["attention_runs"] != 2
-            or summary["missing_events"] <= 0 or summary["duplicate_events"] or summary["unexpected_events"]):
-        raise RuntimeError("offline audit did not isolate the two crashed executions' missing evidence")
+            or summary["checked_runs"] != 3 or summary["attention_runs"] != 0
+            or summary["missing_events"] != 0 or summary["duplicate_events"] or summary["unexpected_events"]):
+        raise RuntimeError("offline audit found missing checkpoint evidence")
     return report
 
 
@@ -569,7 +537,7 @@ def _recovery_state(control, schedules):
 def _fixture_state_checksums(directory):
     # Only the small synthetic fixture is read in full. Empty WAL and shared
     # memory coordination sidecars do not contain durable evidence.
-    names = ("runs.sqlite3", "scheduler.sqlite3", "control.sqlite3")
+    names = (UNIFIED_DATABASE,)
     paths = [directory / name for name in (*names, "state-layout.json")]
     wals = (directory / (name + "-wal") for name in names)
     paths.extend(path for path in wals if path.is_file() and path.stat().st_size)
@@ -592,22 +560,8 @@ def _close_process(process):
             stream.close()
 
 
-def _cli_environment():
-    environment = dict(os.environ)
-    existing = environment.get("PYTHONPATH", "")
-    environment["PYTHONPATH"] = str(SRC) + (
-        os.pathsep + existing if existing else ""
-    )
-    return environment
-
-
 def _cli_command(*args):
     return [sys.executable, "-m", "skill2workflow.cli", *args]
-
-
-def _run_cli(*args):
-    return subprocess.run(_cli_command(*args), cwd=str(ROOT), env=_cli_environment(),
-                          capture_output=True, text=True, timeout=5)
 
 
 def _cli_json(result):
@@ -617,35 +571,6 @@ def _cli_json(result):
         except ValueError:
             pass
     return None
-
-
-def _start_service(config_path: Path):
-    return subprocess.Popen(
-        _cli_command("service", "--config", str(config_path)),
-        cwd=str(ROOT),
-        env=_cli_environment(),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-
-
-def _wait_until_ready(port: int, process: subprocess.Popen, timeout: float) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            detail = process.stderr.read().strip() if process.stderr else ""
-            raise RuntimeError(f"service stopped before readiness: {detail}")
-        try:
-            payload = _request_json(f"http://127.0.0.1:{port}/readyz", timeout=1)
-            if payload.get("status") == "ready":
-                return
-        except urllib.error.HTTPError as error:
-            error.close()
-        except (OSError, urllib.error.URLError):
-            pass
-        time.sleep(0.05)
-    raise RuntimeError("service readiness timed out")
 
 
 def _active_run_id(state_dir: Path, workflow_id: str) -> str:
@@ -659,29 +584,10 @@ def _active_run_id(state_dir: Path, workflow_id: str) -> str:
     raise RuntimeError("active run was not persisted")
 
 
-def _request_json(url: str, timeout=2):
-    with urllib.request.urlopen(url, timeout=timeout) as response:
-        return json.loads(response.read().decode("utf-8"))
-
-
-def _request_text(url: str, token: str) -> str:
-    request = urllib.request.Request(
-        url, headers={"Authorization": f"Bearer {token}"}
-    )
-    with urllib.request.urlopen(request, timeout=2) as response:
-        return response.read().decode("utf-8")
-
-
 def _run_database(state_dir: Path):
     import sqlite3
 
-    return sqlite3.connect(state_dir / "runs.sqlite3")
-
-
-def _available_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+    return sqlite3.connect(state_dir / UNIFIED_DATABASE)
 
 
 class _Provider:
@@ -715,113 +621,36 @@ class _Provider:
             def log_message(self, format, *args):
                 return
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.server.daemon_threads = True
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.committed = threading.Event()
         self.scheduled_committed = threading.Event()
         self.release = threading.Event()
         self.primary_calls = 0
         self.scheduled_primary_calls = 0
         self.successor_calls = 0
+        self.peer = LoopbackPeer(Handler, threaded=True)
 
     @property
     def url(self) -> str:
-        host, port = self.server.server_address
-        return f"http://{host}:{port}"
-
-    def start(self):
-        self.thread.start()
+        return self.peer.url()
 
     def stop(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=2)
+        self.peer.close()
 
 
 def _crash_workflow(provider_url: str, *, scheduled=False):
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": SCHEDULED_WORKFLOW if scheduled else CRASH_WORKFLOW,
-            "name": "Crash recovery",
-            "version": CRASH_VERSION,
-            "status": "draft",
-        },
-        "entry": "primary",
-        "nodes": [
-            {
-                "id": "primary",
-                "type": "tool_call",
-                "title": "Primary side effect",
-                "connector": {
-                    "id": "http",
-                    "kind": "http",
-                    "request": {
-                        "method": "POST",
-                        "url": provider_url + ("/scheduled-primary" if scheduled else "/primary"),
-                        "body": {"operation": "primary"},
-                        "timeout_ms": 30000,
-                    },
-                },
-                "on_success": "successor",
-                "on_failure": "failure",
-            },
-            {
-                "id": "successor",
-                "type": "tool_call",
-                "title": "Successor",
-                "connector": {
-                    "id": "http",
-                    "kind": "http",
-                    "request": {
-                        "method": "POST",
-                        "url": provider_url + "/successor",
-                        "body": {"operation": "successor"},
-                        "timeout_ms": 2000,
-                    },
-                },
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "end", "type": "end", "title": "Done"},
-            {"id": "failure", "type": "failure", "title": "Failed"},
-        ],
-        "edges": [
-            {"id": "edge_primary_successor", "from": "primary", "to": "successor", "label": "next"},
-            {"id": "edge_primary_failure", "from": "primary", "to": "failure", "label": "failure"},
-            {"id": "edge_successor_end", "from": "successor", "to": "end", "label": "next"},
-            {"id": "edge_successor_failure", "from": "successor", "to": "failure", "label": "failure"},
-        ],
-    }
+    primary_path = "/scheduled-primary" if scheduled else "/primary"
+    steps = []
+    for node, title, path, timeout in (("primary", "Primary side effect", primary_path, 30000),
+                                       ("successor", "Successor", "/successor", 2000)):
+        request = {"method": "POST", "url": provider_url + path, "body": {"operation": node}, "timeout_ms": timeout}
+        steps.append({"id": node, "type": "tool_call", "title": title,
+                      "connector": {"id": "http", "kind": "http", "request": request}})
+    return recovery_workflow(SCHEDULED_WORKFLOW if scheduled else CRASH_WORKFLOW, "Crash recovery", steps,
+                             version=CRASH_VERSION)
 
 
 def _waiting_workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_crash_waiting",
-            "name": "Preserved waiting run",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "review",
-        "nodes": [
-            {
-                "id": "review",
-                "type": "human_gate",
-                "title": "Review",
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "end", "type": "end", "title": "Done"},
-            {"id": "failure", "type": "failure", "title": "Failed"},
-        ],
-        "edges": [
-            {"id": "edge_review_end", "from": "review", "to": "end", "label": "next"},
-            {"id": "edge_review_failure", "from": "review", "to": "failure", "label": "failure"},
-        ],
-    }
+    return recovery_gate("workflow_crash_waiting", "Preserved waiting run")
 
 
 if __name__ == "__main__":

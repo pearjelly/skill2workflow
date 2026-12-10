@@ -4,6 +4,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow.control_plane import LocalControlPlane
+from tests.support.storage_layout import split_layout
 from tests.test_approval_concurrency import _RecordingRuntime, _workflow
 from tests.test_approval_preconditions import _service
 from tests.test_http_json_admission import _post
@@ -11,6 +12,7 @@ from tests.test_service import AUTH_TOKEN
 
 
 def seed_second_gate(directory, storage, projection):
+    split_layout(directory, storage)
     runtime = _RecordingRuntime()
     control = LocalControlPlane(Path(directory), storage=storage, connector_runtime=runtime)
     control.publish_workflow(_workflow())
@@ -30,8 +32,28 @@ def seed_second_gate(directory, storage, projection):
 
 
 class LegacyWaitingAuditTests(TestCase):
+    def test_repair_checks_the_read_snapshot_once_and_rechecks_inside_the_writer(self):
+        with TemporaryDirectory() as directory:
+            control, runtime, state = seed_second_gate(directory, "sqlite", lambda events: [])
+            self.addCleanup(control.close)
+            store = control.store
+            append = store.append_audit_batch_if_missing
+
+            def competing_writer(missing, **options):
+                append(missing[:1])
+                append(missing, **options)
+
+            with patch.object(store, "missing_audit_events", wraps=store.missing_audit_events) as reads, \
+                    patch.object(store, "append_audit_batch_if_missing", side_effect=competing_writer):
+                self.assertEqual(control.resume_published_run(state["run_id"]), state)
+            self.assertEqual(control.inspect_run_audit(state["run_id"])["status"], "clean")
+            self.assertEqual(control.verify_audit_integrity()["status"], "valid")
+            self.assertEqual(runtime.calls, ["effect_one"])
+            self.assertEqual(reads.call_count, 1)
+
     def test_third_visit_to_same_gate_can_match_the_last_old_writer_batch(self):
         with TemporaryDirectory() as directory:
+            split_layout(directory)
             runtime = _RecordingRuntime()
             control = LocalControlPlane(Path(directory), storage='sqlite', connector_runtime=runtime)
             workflow = _workflow()
@@ -116,7 +138,7 @@ class LegacyWaitingAuditTests(TestCase):
                     self.assertEqual(runtime.calls, ['effect_one'])
 
     def test_service_returns_conflict_without_appending_another_wait_or_deciding(self):
-        with TemporaryDirectory() as directory, _service(Path(directory)) as (service, runtime, first, _):
+        with TemporaryDirectory() as directory, _service(Path(directory), legacy=True) as (service, runtime, first, _):
             control, rid = service.control_plane, first['run_id']
             append = control._append_missing_audit_events
 

@@ -20,6 +20,42 @@ def _fixture(root):
 
 
 class RunAuditPageTests(TestCase):
+    def test_run_page_and_control_counts_observe_one_commit(self):
+        for view in ("page", "recent", "summary", "run"):
+            with self.subTest(view=view), TemporaryDirectory() as tmp:
+                self._check_audit_snapshot(view, Path(tmp))
+
+    def _check_audit_snapshot(self, view, root):
+        from skill2workflow.storage import SqliteRunStore
+        _, control, run, _ = _fixture(root)
+        read = SqliteRunStore._run_event_counts
+
+        def commit_after_runs(*args):
+            counts = read(*args)
+            control.store.append_audit({"type": "additional_evidence", "run_id": run["run_id"]})
+            return counts
+
+        def report():
+            if view == "page":
+                return control.inspect_run_audit_page()
+            return control.inspect_run_audit(run["run_id"] if view == "run" else "", summary_only=view == "summary")
+
+        with patch.object(SqliteRunStore, "_run_event_counts", side_effect=commit_after_runs):
+            self.assertEqual(report()["status"], "clean")
+        self.assertEqual(report()["status"], "attention")
+
+    def test_missing_selected_summary_cannot_produce_a_clean_report(self):
+        with TemporaryDirectory() as tmp:
+            _, control, run, _ = _fixture(Path(tmp))
+            store = control.executor.store
+            with store._writer() as db:
+                db.execute("delete from run_summaries where run_id=?", (run["run_id"],))
+            for read in (control.inspect_run_audit, lambda: control.inspect_run_audit(summary_only=True), control.inspect_run_audit_page):
+                with self.subTest(view=read), self.assertRaisesRegex(ValueError, "incomplete"):
+                    read()
+            store.rebuild_run_projections(run["run_id"])
+            self.assertEqual(control.inspect_run_audit()["status"], "clean")
+
     def test_page_walk_finds_an_older_gap_without_skipping_an_updated_run(self):
         with TemporaryDirectory() as tmp:
             config, control, seed, events = _fixture(Path(tmp))
@@ -29,6 +65,9 @@ class RunAuditPageTests(TestCase):
             ids = [f'run_zz_{number:03d}' for number in range(256)]
             for run_id in ids:
                 store.save({**seed, 'run_id': run_id})
+            # The gap must precede every member of the recent window, even across clock adjustments.
+            with store._writer() as db:
+                db.execute("update runs set updated_at='2000-01-01' where run_id=?", (gap,))
             control.store.append_audit_batch([{**event, 'run_id': run_id} for run_id in ids for event in events])
             recent = control.inspect_run_audit(summary_only=True)['summary']
             self.assertEqual((recent['run_count'], recent['attention_runs'], recent['truncated']), (258, 0, True))

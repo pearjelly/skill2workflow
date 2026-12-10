@@ -10,7 +10,7 @@ from unittest import TestCase
 from skill2workflow.compiler import compile_ir_to_workflow, validate_workflow_structured
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.dashboard import build_run_detail_from_control
-from skill2workflow.service_client import _validate_run_detail
+from skill2workflow.client.operations import _checked_detail
 from skill2workflow.decisions import condition_matches, data_context
 from skill2workflow.parser import parse_skill_text
 from skill2workflow.visualizer import workflow_to_litegraph, apply_litegraph_edits_to_workflow
@@ -125,7 +125,7 @@ class DecisionTests(TestCase):
                         self.assertEqual(event["branch_index"], expected_branch)
                         self.assertEqual(event["execution"], "enforced")
                         detail = build_run_detail_from_control(control, state["run_id"])
-                        _validate_run_detail(detail, state["run_id"])
+                        self.assertEqual(_checked_detail(detail, state["run_id"]).run.run_id, state["run_id"])
                         self.assertEqual(next(event for event in detail["events"] if event["type"] == "decision_evaluated")["branch_index"], expected_branch)
                         self.assertEqual(set(event), {"type", "node_id", "timestamp", "execution", "branch_index"})
                         if expected_branch is not None:
@@ -146,3 +146,21 @@ class DecisionTests(TestCase):
             server.shutdown()
             server.server_close()
             thread.join(2)
+
+
+class DependencyProjectionTests(TestCase):
+    def test_guard_reads_only_named_outputs_and_preserves_http_original(self):
+        from unittest.mock import patch
+        from skill2workflow.decisions import predicate_context
+        from skill2workflow.http_assertions import load_assertion_json
+        def n(body):
+            return {"status": "completed", "connector": {"id": "http"}, "output": {"body": body}}
+        state = {"node_results": {"a/b": n('{"value":"ok"}'), "unused": n("broken")}}
+        condition = {"and": [{"path": "/nodes/a~1b/output/body/value", "equals": "ok"},
+                             {"path": "/input", "exists": True}]}
+        with patch("skill2workflow.decisions.load_assertion_json", wraps=load_assertion_json) as decode:
+            context = predicate_context(state, [condition])
+            self.assertTrue(condition_matches(condition, context))
+            self.assertEqual(set(context["nodes"]), {"a/b"})
+            self.assertEqual(state["node_results"]["a/b"]["output"]["body"], '{"value":"ok"}')
+            decode.assert_called_once_with('{"value":"ok"}')

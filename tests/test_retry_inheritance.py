@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
+from tests.support.authoring import dsl_node, graph_node
 from skill2workflow.executor import LocalExecutor
 from skill2workflow.explain import build_workflow_explanation
 from skill2workflow.visualizer import apply_litegraph_edits_to_workflow, workflow_to_litegraph
@@ -14,11 +15,11 @@ class RetryInheritanceTests(TestCase):
     def test_first_tool_retry_round_trips_only_an_explicit_graph_declaration(self):
         for initial in ({}, {"retry": None}):
             workflow = _http_connector_workflow("https://example.invalid")
-            node = next(n for n in workflow["nodes"] if n["id"] == "call_api")
+            node = dsl_node(workflow, "call_api")
             node.pop("retry", None)
             node.update(initial)
             graph = workflow_to_litegraph(workflow)
-            props = next(n["properties"] for n in graph["nodes"] if n["properties"]["workflow_node_id"] == "call_api")
+            props = graph_node(graph, "call_api")["properties"]
             props["retry"] = {"max_attempts": 2, "unexpected_field": 7}
             for old_flag in (None, False, 1, "true"):
                 props["declare_retry"] = old_flag
@@ -26,7 +27,7 @@ class RetryInheritanceTests(TestCase):
             props["declare_retry"] = True
             edited = apply_litegraph_edits_to_workflow(workflow, graph)
             expected = copy.deepcopy(workflow)
-            next(n for n in expected["nodes"] if n["id"] == "call_api")["retry"] = {"max_attempts": 2}
+            dsl_node(expected, "call_api")["retry"] = {"max_attempts": 2}
             self.assertEqual(edited, expected)
             runtime = _SequenceConnectorRuntime([{"status": "failed", "error": "temporary", "output": {}}] * 2
                                                 + [{"status": "completed", "output": {}}])
@@ -35,7 +36,7 @@ class RetryInheritanceTests(TestCase):
                 self.assertEqual(runtime.calls, 3)
             props["retry"] = {"backoff_ms": 0}
             edited = apply_litegraph_edits_to_workflow(workflow, graph)
-            self.assertEqual(next(n["retry"] for n in edited["nodes"] if n["id"] == "call_api"), {"backoff_ms": 0})
+            self.assertEqual(dsl_node(edited, "call_api")["retry"], {"backoff_ms": 0})
             props["retry"]["backoff_ms"] = None
             self.assertEqual(apply_litegraph_edits_to_workflow(workflow, graph), workflow)
             props["retry"]["backoff_ms"] = True
@@ -48,7 +49,7 @@ class RetryInheritanceTests(TestCase):
         for node in workflow["nodes"]:
             if node["type"] != "tool_call":
                 node.pop("retry", None)
-                props = next(n["properties"] for n in graph["nodes"] if n["properties"]["workflow_node_id"] == node["id"])
+                props = graph_node(graph, node["id"])["properties"]
                 props.update(declare_retry=True, retry={"max_attempts": 4})
         self.assertEqual(apply_litegraph_edits_to_workflow(workflow, graph), workflow)
 
@@ -59,14 +60,14 @@ class RetryInheritanceTests(TestCase):
             with self.subTest(retry=retry), TemporaryDirectory() as tmp:
                 workflow = _http_connector_workflow("https://example.invalid")
                 workflow["policies"] = {"default_retry": {"max_attempts": 2, "backoff_ms": 125}}
-                node = next(n for n in workflow["nodes"] if n["id"] == "call_api")
+                node = dsl_node(workflow, "call_api")
                 node["retry"] = retry.copy()
                 graph = workflow_to_litegraph(workflow)
                 graph["nodes"][0]["pos"] = [20, 35]
                 edited = apply_litegraph_edits_to_workflow(workflow, graph)
-                self.assertEqual(next(n["retry"] for n in edited["nodes"] if n["id"] == "call_api"), retry)
+                self.assertEqual(dsl_node(edited, "call_api")["retry"], retry)
                 explanation = build_workflow_explanation(edited)
-                policy = next(n["retry"] for n in explanation["nodes"] if n["id"] == "call_api")
+                policy = dsl_node(explanation, "call_api")["retry"]
                 self.assertEqual(policy, {"max_attempts": count, "backoff_ms": delay})
                 runtime = _SequenceConnectorRuntime([{"status": "failed", "error": "temporary", "output": {}}] * count
                                                     + [{"status": "completed", "output": {}}])
@@ -78,13 +79,13 @@ class RetryInheritanceTests(TestCase):
 
     def test_write_back_rejects_non_integer_retry_and_node_timeout_edits(self):
         workflow = _http_connector_workflow("https://example.invalid")
-        next(n for n in workflow["nodes"] if n["id"] == "call_api")["retry"] = {"max_attempts": 0}
+        dsl_node(workflow, "call_api")["retry"] = {"max_attempts": 0}
         original = copy.deepcopy(workflow)
         for field in ("max_attempts", "backoff_ms", "timeout_ms"):
             for value in (True, False, 1.5, -0.5, []):
                 with self.subTest(field=field, value=value):
                     graph = workflow_to_litegraph(workflow)
-                    props = next(n["properties"] for n in graph["nodes"] if n["properties"]["workflow_node_id"] == "call_api")
+                    props = graph_node(graph, "call_api")["properties"]
                     (props if field == "timeout_ms" else props["retry"])[field] = value
                     with self.assertRaisesRegex(ValueError, field):
                         apply_litegraph_edits_to_workflow(workflow, graph)
@@ -92,10 +93,10 @@ class RetryInheritanceTests(TestCase):
 
     def test_portable_graph_text_is_exact_for_retry_and_both_timeouts(self):
         workflow = _http_connector_workflow("https://example.invalid")
-        node = next(n for n in workflow["nodes"] if n["id"] == "call_api")
+        node = dsl_node(workflow, "call_api")
         node["retry"] = {"max_attempts": 0}
         graph = workflow_to_litegraph(workflow)
-        props = next(n["properties"] for n in graph["nodes"] if n["properties"]["workflow_node_id"] == "call_api")
+        props = graph_node(graph, "call_api")["properties"]
         props["retry"].update(max_attempts="90071992547409910e-1", backoff_ms=".60E+5")
         props["timeout_ms"] = "86400000."
         props["connector"]["request"]["timeout_ms"] = "12500e-2"
@@ -124,15 +125,15 @@ class RetryInheritanceTests(TestCase):
 
     def test_return_to_inheritance_omits_overrides_instead_of_creating_new_nulls(self):
         workflow = _http_connector_workflow("https://example.invalid")
-        node = next(n for n in workflow["nodes"] if n["id"] == "call_api")
+        node = dsl_node(workflow, "call_api")
         node["retry"] = {"max_attempts": 0}
         workflow["policies"] = {"default_retry": {"max_attempts": 1, "backoff_ms": 200}}
         graph = workflow_to_litegraph(workflow)
-        props = next(n["properties"] for n in graph["nodes"] if n["properties"]["workflow_node_id"] == "call_api")
+        props = graph_node(graph, "call_api")["properties"]
         props["retry"].update(max_attempts=None, backoff_ms=None)
         edited = apply_litegraph_edits_to_workflow(workflow, graph)
-        self.assertEqual(next(n["retry"] for n in edited["nodes"] if n["id"] == "call_api"), {})
+        self.assertEqual(dsl_node(edited, "call_api")["retry"], {})
         self.assertEqual(node["retry"], {"max_attempts": 0})
         result = build_workflow_explanation(edited)
-        self.assertEqual(next(n["retry"] for n in result["nodes"] if n["id"] == "call_api"),
+        self.assertEqual(dsl_node(result, "call_api")["retry"],
                          {"max_attempts": 1, "backoff_ms": 200})

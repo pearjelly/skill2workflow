@@ -10,12 +10,11 @@ class DocumentationConsolidationTests(TestCase):
         text = (ROOT / 'ROADMAP.md').read_text(encoding='utf-8')
         self.assertLessEqual(len(text.splitlines()), 80)
         self.assertLessEqual(len(text.split()), 650)
-        for expected in ('Self-hosted Beta', '0.1.0', '0.2.0', 'decision', 'Agent',
-                         'Exit criteria', 'docs/loops/history.md'):
-            self.assertIn(expected, text)
+        from scripts.documentation_check import find_path
+        for guide in ("docs/durable-execution.md", "docs/installed-ui.md",
+                      "docs/architecture-refactor-status.md", "docs/loops/history.md"):
+            self.assertIsNotNone(find_path(ROOT, "ROADMAP.md", guide, max_hops=1), guide)
         self.assertNotRegex(text, r'(?m)^### Loop \d+')
-        self.assertGreaterEqual(len(re.findall(r'(?m)^\| [1-5] ', text)), 3)
-        self.assertLessEqual(len(re.findall(r'(?m)^\| [1-5] ', text)), 5)
 
     def test_archived_history_retains_every_completed_delivery_loop(self):
         text = (ROOT / 'docs/loops/history.md').read_text(encoding='utf-8')

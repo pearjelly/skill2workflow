@@ -7,18 +7,15 @@ import os
 import shlex
 from pathlib import Path
 from typing import Callable, Dict, Optional
-from urllib.parse import parse_qsl, urlsplit
 
+from .ops.bootstrap import write_new_file as _write_private_file
+from .state_layout import runtime_database
 from ._operator_text import operator_text
 from ._quickstart_preview import PREVIEW_VERSION, preview_checksum, validate_preview_checksum
 from ._skill_source import source_field_hint
 from .approval_review import local_approval_decision_argv, local_run_inspection_argv
-from .compiler import compile_ir_to_workflow, validate_workflow
-from .connectors import (
-    ConnectorExecutionError, MAX_HTTP_PAYLOAD_BYTES, MAX_HTTP_URL_BYTES, _BodyMappingOverlay, _MISSING,
-    _body_overlay_json_chunks, _bounded_query_url, _json_pointer_get, _json_pointer_tokens,
-    _query_string_value, _replace_query_parameter,
-)
+from .compiler import compile_checked_ir
+from .connectors import MAX_HTTP_PAYLOAD_BYTES, MAX_HTTP_URL_BYTES
 from .control_plane import LocalControlPlane, _current_waiting_sequence, normalize_expected_waiting_sequence
 from .example_skills import read_example_skill
 from .parser import parse_skill_text, read_skill_text
@@ -26,12 +23,14 @@ from .service_bootstrap import (
     _provision_service_workspace, validate_service_workspace_location,
 )
 from .schedules import RecurringScheduleStore
-from .input_schema import validate_trigger_input
-from .explain import MAX_WORKFLOW_EXPLANATION_BYTES, render_workflow_execution_notes
+from .explain import MAX_WORKFLOW_EXPLANATION_BYTES, _execution_notes
+from .explain import render_workflow_execution_notes as render_workflow_execution_notes
 from .preflight import (
-    HTTP_REQUEST_PREFLIGHT_ISSUES, _http_request_status, build_workflow_preflight, render_workflow_preflight_text,
+    HTTP_REQUEST_PREFLIGHT_ISSUES, _bounded_preflight_inputs, _http_mapping_failure, _http_request_status,
+    _input_report, _preflight_report,
+    render_workflow_preflight_text,
 )
-from .triggers import MAX_TRIGGER_INPUT_BYTES, normalize_trigger_input
+from .triggers import MAX_TRIGGER_INPUT_BYTES, normalize_trigger_input_with_size
 
 
 QUICKSTART_RESULT_SCHEMA_VERSION = "skill2workflow-quickstart-result-0.1.0"
@@ -137,7 +136,7 @@ def initialize_quickstart_workspace(
         workspace_state = Path(str(bootstrap["state_dir"]))
         RecurringScheduleStore(workspace_state)
         verify_workspace()
-        os.chmod(workspace_state / "scheduler.sqlite3", 0o600)
+        os.chmod(runtime_database(workspace_state, "scheduler.sqlite3"), 0o600)
         verify_workspace()
         control = LocalControlPlane(
             workspace_state, storage="sqlite"
@@ -226,7 +225,7 @@ def preview_quickstart_text(
         text += ("\nTo initialize, keep the same source, input and workspace settings; replace the preview-only options with:"
                  "\n  --expected-preview-checksum " + checksum + "\n")
     if execution_notes:
-        text += "\n" + render_workflow_execution_notes(workflow, include_plan=False)
+        text += "\n" + _execution_notes(workflow)
         if len(text.encode("utf-8")) > MAX_WORKFLOW_EXPLANATION_BYTES:
             raise ValueError(
                 f"quickstart preview with execution notes exceeds {MAX_WORKFLOW_EXPLANATION_BYTES} bytes"
@@ -243,28 +242,26 @@ def _prepare_quickstart(root, *, host, port, skill_path, example_name, trigger_i
         skill_text = read_example_skill(example_name)
     elif skill_path is not None:
         skill_text = read_skill_text(Path(skill_path))
-    workflow = compile_ir_to_workflow(
-        parse_skill_text(skill_text, source_path="SKILL.md")
-    )
-    if validate_workflow(workflow) or not _has_human_gate(workflow):
-        raise ValueError(
-            "quickstart SKILL must compile to a valid workflow with a human gate"
-        )
+    invalid = "quickstart SKILL must compile to a valid workflow with a human gate"
+    workflow = compile_checked_ir(parse_skill_text(skill_text, source_path="SKILL.md"), invalid=invalid)
+    if not any(node["type"] == "human_gate" for node in workflow["nodes"]):
+        raise ValueError(invalid)
     _require_pre_effect_gate(workflow)
     _require_configured_http_actions(workflow)
     try:
-        normalized_input = normalize_trigger_input({} if trigger_input is None else trigger_input)
-        json.dumps(normalized_input, ensure_ascii=False, allow_nan=False)
+        normalized_input, input_bytes = normalize_trigger_input_with_size({} if trigger_input is None else trigger_input)
     except (ValueError, TypeError, OverflowError, RecursionError) as error:
         raise ValueError(
             f"quickstart input must be a finite JSON object of at most {MAX_TRIGGER_INPUT_BYTES} UTF-8 bytes"
         ) from error
-    if not dry_run:
-        # Preserve existing value-free contract diagnostics for real admission.
-        validate_trigger_input(workflow.get('input_schema'), normalized_input)
-    readiness = build_workflow_preflight(
-        workflow, normalized_input, input_present=trigger_input is not None
-    )
+    input_present = trigger_input is not None
+    # Real admission reports input contract errors before checking the preview's
+    # size limits, and carries the resulting value-free report into preflight.
+    input_report = (None if dry_run else
+                    _input_report(workflow.get("input_schema"), normalized_input, input_present, require_valid=True))
+    nodes, effective_input = _bounded_preflight_inputs(workflow, normalized_input, input_present)
+    readiness = _preflight_report(workflow, nodes, effective_input, input_present=input_present,
+                                  input_bytes=input_bytes, input_report=input_report)
     if readiness['ready']:
         _require_static_http_request_readiness(workflow)
         _require_http_mapping_values(workflow, normalized_input)
@@ -312,59 +309,46 @@ def _require_text_handoff_argument(argument: str, *, encoding: Optional[str] = N
             raise ValueError("quickstart path cannot be printed; use UTF-8 output or a different path") from None
 
 
-def _write_private_file(path: Path, value: str) -> None:
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            descriptor = -1
-            handle.write(value)
-            handle.flush()
-            os.fsync(handle.fileno())
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-    os.chmod(path, 0o600)
-
-
-def _has_human_gate(workflow: Dict[str, object]) -> bool:
-    nodes = workflow.get("nodes")
-    return isinstance(nodes, list) and any(
-        isinstance(node, dict) and node.get("type") == "human_gate"
-        for node in nodes
-    )
-
 
 def _require_pre_effect_gate(workflow: Dict[str, object]) -> None:
-    """Bound the compiled success prefix before creating a service workspace."""
-    nodes = workflow['nodes']
-    indices = {node['id']: index for index, node in enumerate(nodes)}
-    current = workflow.get('entry')
-    visited = set()
-    while current in indices and current not in visited:
-        visited.add(current)
-        index = indices[current]
-        node = nodes[index]
-        if node.get('type') == 'human_gate':
-            return
-        connector = node.get('connector')
+    """Examine every initially executable path before provisioning the workspace."""
+    from .gate_preview import before_next_gate
+    nodes = {node['id']: node for node in workflow['nodes']}
+    indices = {key: index for index, key in enumerate(nodes)}
+    found_gate = False
+    for node, stop, repeated in before_next_gate(nodes, workflow['entry']):
+        index = indices[node['id']]
+        kind, connector = node['type'], node.get('connector')
+        if kind == 'human_gate':
+            found_gate = True
+        elif kind in ('timer', 'wait_signal', 'sub_workflow') or node.get('compensation'):
+            raise ValueError('quickstart SKILL cannot wait or invoke another workflow before the first human gate. '
+                             + source_field_hint(node, index))
         if connector and connector.get('id') != 'manual':
             raise ValueError('quickstart SKILL cannot execute a non-manual connector before the first human gate; '
                              'place an explicit approval step before this action. ' + source_field_hint(node, index))
-        current = node.get('on_success')
-    raise ValueError('quickstart SKILL must reach a human gate on its initial success path')
+        if repeated or (stop is None and kind in ('end', 'failure')):
+            raise ValueError('quickstart SKILL must reach a human gate on its initial success path')
+    if not found_gate:
+        raise ValueError('quickstart SKILL must reach a human gate on its initial success path')
 
 
 def _require_configured_http_actions(workflow: Dict[str, object]) -> None:
     """Refuse compiler-inferred HTTP placeholders before creating a workspace."""
-    for index, node in enumerate(workflow['nodes']):
-        connector = node.get('connector')
-        if (node.get('type') == 'tool_call' and isinstance(connector, dict)
-                and connector.get('id') == 'http'
+    for index, node, connector in _http_bindings(workflow):
+        if (node.get('type') == 'tool_call' and connector.get('id') == 'http'
                 and not isinstance(connector.get('request'), dict)):
             raise ValueError(
                 'quickstart SKILL contains an unconfigured HTTP action; use an explicit HTTP declaration. '
                 'Inferred shell commands are not executed. ' + source_field_hint(node, index, 'connector', 'request')
             )
+
+
+def _http_bindings(workflow):
+    for index, node in enumerate(workflow['nodes']):
+        connector = node.get('connector')
+        if isinstance(connector, dict) and connector.get('id') in ('http', 'http_assert'):
+            yield index, node, connector
 
 
 def _request_refusal(reason, node, index, *fields, mapping_index=None):
@@ -378,10 +362,8 @@ def _request_refusal(reason, node, index, *fields, mapping_index=None):
 
 def _require_static_http_request_readiness(workflow: Dict[str, object]) -> None:
     """Refuse deterministic request failures without changing the preview report."""
-    for index, node in enumerate(workflow['nodes']):
-        connector = node.get('connector')
-        if (node.get('type') != 'tool_call' or not isinstance(connector, dict)
-                or connector.get('id') not in ('http', 'http_assert')):
+    for index, node, connector in _http_bindings(workflow):
+        if node.get('type') != 'tool_call':
             continue
         status = _http_request_status(connector, None)
         if status == 'configured':
@@ -400,47 +382,18 @@ def _require_static_http_request_readiness(workflow: Dict[str, object]) -> None:
 
 def _require_http_mapping_values(workflow: Dict[str, object], value: Dict[str, object]) -> None:
     """Check deterministic input mapping failures without I/O or value copies."""
-    for index, node in enumerate(workflow['nodes']):
-        connector = node.get('connector')
-        if not isinstance(connector, dict) or connector.get('id') not in ('http', 'http_assert'):
-            continue
+    for index, node, connector in _http_bindings(workflow):
         request = connector.get('request')
-        mappings = request.get('input_mapping', []) if isinstance(request, dict) else []
-        body = request.get('body') if isinstance(request, dict) else None
-        overlay = _BodyMappingOverlay(body if isinstance(body, dict) else {})
-        has_body_mapping = False
-        has_query_mapping = any(mapping['to'].startswith('/query/') for mapping in (mappings or []))
-        query_url = urlsplit(request['url']) if has_query_mapping else None
-        query_parts = parse_qsl(query_url.query, keep_blank_values=True) if query_url is not None else []
-        for mapping_index, mapping in enumerate(mappings or []):
-            if mapping['to'].startswith('/body/'):
-                has_body_mapping = True
-            mapped = _json_pointer_get({'input': value}, mapping['from'])
-            if mapped is _MISSING:
-                continue  # The existing readiness report handles missing sources.
-            if mapping['to'].startswith('/query/'):
-                try:
-                    converted = _query_string_value(mapped)
-                    query_parts = _replace_query_parameter(query_parts, _json_pointer_tokens(mapping['to'])[1], converted)
-                except ConnectorExecutionError:
-                    raise _request_refusal('quickstart query input mapping must be a string, number, or boolean',
-                                           node, index, mapping_index=mapping_index) from None
-            elif not overlay.set(_json_pointer_tokens(mapping['to'])[1:], mapped):
-                raise _request_refusal('quickstart body mapping target parent must be an object',
-                                       node, index, mapping_index=mapping_index)
-        if query_url is not None:
-            try:
-                _bounded_query_url(query_url, query_parts)
-            except ConnectorExecutionError as error:
-                if str(error) == f'http connector request URL exceeds {MAX_HTTP_URL_BYTES} bytes':
-                    raise _request_refusal(f'quickstart HTTP request URL exceeds {MAX_HTTP_URL_BYTES} bytes',
-                                           node, index, 'connector', 'request') from None
-                raise _request_refusal('quickstart HTTP query mapping is invalid',
-                                       node, index, 'connector', 'request', 'input_mapping') from None
-        if has_body_mapping:
-            byte_count = 0
-            for chunk in _body_overlay_json_chunks(overlay):
-                byte_count += len(chunk.encode('utf-8'))
-                if byte_count > MAX_HTTP_PAYLOAD_BYTES:
-                    raise _request_refusal(f'quickstart HTTP request body exceeds {MAX_HTTP_PAYLOAD_BYTES} bytes',
-                                           node, index, 'connector', 'request')
+        if not request or not request.get('input_mapping'):
+            continue
+        issue, mapping = _http_mapping_failure(request, value)
+        if issue in (None, 'required_mapping_input_missing'):
+            continue  # The normal preflight report handles absent trigger inputs.
+        message = {
+            'http_query_value_invalid': 'quickstart query input mapping must be a string, number, or boolean',
+            'http_body_parent_invalid': 'quickstart body mapping target parent must be an object',
+            'http_url_too_large': f'quickstart HTTP request URL exceeds {MAX_HTTP_URL_BYTES} bytes',
+            'http_body_too_large': f'quickstart HTTP request body exceeds {MAX_HTTP_PAYLOAD_BYTES} bytes',
+        }.get(issue, 'quickstart HTTP query mapping is invalid')
+        fields = ('connector', 'request', 'input_mapping') if issue == 'http_mapping_invalid' else ('connector', 'request')
+        raise _request_refusal(message, node, index, *fields, mapping_index=mapping)

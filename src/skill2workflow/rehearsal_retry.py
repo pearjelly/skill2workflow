@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 
 from .control_plane import _current_waiting_sequence
 from .rehearsal import _FixtureHandler, _audit_choices, _bound_plan, _choice, _serving, _start
-from .run_http_results import build_run_http_results, render_run_http_results
+from .run_http_results import project_run_http_results, render_run_http_results
 
 
 def rehearse_operation_retry(stdin, stdout, stderr):
@@ -50,7 +50,7 @@ def rehearse_operation_retry(stdin, stdout, stderr):
             control.resume_published_run(run["run_id"], approved=approved, expected_waiting_sequence=sequence)
             _audit_choices(control, run["run_id"], [approved], stdout, observed)
             saved = control.get_run(run["run_id"])
-            report = build_run_http_results(saved)
+            report, details = project_run_http_results(saved, attempts=True)
             rows = report["nodes"]
             expected = (("completed", "response_received", 2, 200) if approved else ("failed", "no_result", None, None))
             if (len(rows) != 1 or rows[0]["node_id"] != post["id"]
@@ -58,7 +58,7 @@ def rehearse_operation_retry(stdin, stdout, stderr):
                     or responses != ([503, 200] if approved else [])
                     or writes != ({inputs["operation_id"]: inputs["title"]} if approved else {})):
                 raise ValueError("stored run and local provider do not confirm the expected result")
-            print(render_run_http_results(report, events=saved["events"]), end="", file=stdout)
+            print(render_run_http_results(report, details=details), end="", file=stdout)
             observed()
             if approved:
                 print("The provider recorded the key before returning 503. Its key check prevented a second write.", file=stdout)

@@ -1,11 +1,9 @@
 # Stability Boundaries
 
-CLI commands with `--storage` now default to `sqlite`, aligning local commands
-with the self-hosted production persistence baseline. Use `--storage json` on
-every command accessing an existing JSON workspace. JSON run files are not
-migrated; the existing SQLite control-store import of a JSON registry/audit
-tail remains unchanged. JSON stays supported for examples and evaluation.
-Python library storage defaults remain compatible.
+CLI commands and Python entry points use SQLite by default. The historical
+`--storage json` spelling selects SQLite for fresh workspaces. Import a
+historical JSON workspace into a new directory before resuming its runs.
+The [state migration guide](upgrade-migration.md) describes JSON import and export.
 
 Contributor demo, pilot and qualification helpers are checkout-only under
 `scripts/skill2workflow_testing`; their Python module paths are not runtime API.
@@ -50,6 +48,10 @@ publication; published Workflow DSL is never recompiled automatically.
 the `0.1.x` compatibility line, while Production Baseline work and the internals
 listed below remain experimental. This document separates those contracts from
 implementation details that may still change.
+
+## Durable runtime edition
+
+Workflow DSL 0.3.0 adds structured fan-out, bounded iteration, sub-workflows, guarded transitions, form approvals, signals, timers and restartable operations. Published 0.1.0 and 0.2.0 workflows retain their existing execution rules. Grouped CLI commands and the legacy top-level spellings are available together through v1.0. The generated API contract is available at `/openapi.json`. The SQLite service upgrades earlier workspaces by copying them to a new layout destination. See the [durable execution guide](durable-execution.md) and [state migration procedure](upgrade-migration.md).
 
 ## Stable For 0.1.x
 
@@ -161,9 +163,11 @@ These surfaces should remain compatible during the `0.1.x` line:
   socket, and exception text is not persisted in connector failure results;
   intentionally retained full response bodies remain governed by
   `response_mode`
-- SQLite run-state documents use the same fixed 8 MiB UTF-8 persistence bound
-  as the JSON backend across save, load, recovery, cancellation, deadline
-  expiry, and startup summary repair, documented in
+- SQLite run-state documents use a fixed 8 MiB UTF-8 persistence bound across
+  save, load, recovery, cancellation, deadline expiry, and startup summary
+  repair. Historical JSON run reads and imports use the same byte limit,
+  documented in [the legacy JSON run-state boundary](json-run-state-boundary.md).
+  See the live storage contract in
   [`sqlite-run-state-boundary.md`](sqlite-run-state-boundary.md)
 - Local audit events use a fixed 1 MiB UTF-8 JSON-object envelope across JSONL
   and SQLite writes, bounded JSONL line reads, SQLite payload decoding, and
@@ -304,21 +308,15 @@ These surfaces should remain compatible during the `0.1.x` line:
   DSL** use it before download; it neither reflects submitted values, node
   names, paths, or messages nor accesses service state, credentials,
   publication, or execution.
-- The installed live UI can start only a preflight-ready empty trigger for an
-  exact published version through the fixed `/api/v1/workflow-empty-triggers`
-  proxy. The proxy fixes `source` to `live-ui` and input to `{}`, requires an
-  explicit confirmation and an opaque idempotency key, and never accepts
-  aliases or business input.
-- The installed live UI can stage one bounded non-secret JSON object, obtain a
-  value-free preflight, and explicitly start only the exact published version
-  through fixed input-preflight/input-trigger proxies. Input remains durable run
-  context rather than a secret store; values are not rendered and a retry keeps
-  the same staged object and idempotency key.
-- After an accepted live trigger, the installed UI can hand its already
-  validated compact receipt to the existing bounded redacted run-detail route.
-  It does not accept a user-supplied run id, re-trigger work, refresh state, or
-  reconcile a provider outcome; established human-gate and cancel controls
-  remain the only run mutations.
+- The installed workspace stages a non-secret JSON object, preflights the exact
+  published version and starts it after confirmation through
+  `POST /api/v1/triggers/{workflow_id}/{version}?wait_ms=3000`. The request
+  carries the same staged input, source `live-ui` and idempotency key. A 202
+  response exposes the job ID for subsequent status checks.
+- Run review uses the redacted service detail, stored event sequence and
+  published topology. Approvals submit the displayed waiting sequence and any
+  required form. Cancellation is cooperative.
+
 - Protected `POST /api/v1/workflow-promotions` and `service-workflow-promote` reuse the fixed `skill2workflow-workflow-promotion-0.1.0` redacted CAS promotion contract with a 1 MiB request bound, transactional SQLite alias mutation, and no artifact-path disclosure documented in [`remote-workflow-promotion.md`](api-reference.md#remote-workflow-promotion)
 - Protected `GET /api/v1/workflow-diffs/{workflow_id}/{from_version}/{to_version}` and `service-workflow-diff` reuse the fixed `skill2workflow-workflow-diff-0.1.0` value-free structural review contract with a 64 KiB response bound and no state mutation documented in [`remote-workflow-diff.md`](api-reference.md#remote-workflow-diff)
 - Protected `GET /api/v1/workflow-explanations/{workflow_id}/{version}` and `service-workflow-explain` reuse the fixed `skill2workflow-workflow-explanation-0.1.0` side-effect-free plan contract with a 64 KiB response bound and no connector, credential, instruction, or trigger-input values documented in [`workflow-explanation.md`](workflow-explanation.md)
@@ -355,15 +353,7 @@ These surfaces should remain compatible during the `0.1.x` line:
   committed SQLite state mutation with missing control-plane audit evidence
   without replaying workflow execution or a human decision; this is a retry
   recovery contract, not a distributed transaction or provider compensation
-- JSON storage as an explicitly selected local backend (`--storage json`)
-- Local JSON run-state documents use the fixed 8 MiB regular-file/no-follow,
-  device/inode-bound read and write contract documented in
-  [`json-run-state-boundary.md`](json-run-state-boundary.md); the JSON state
-  shape and SQLite service requirement remain unchanged
-- The local JSON control-plane index uses the fixed 8 MiB regular-file/
-  no-follow, device/inode-bound read and write contract documented in
-  [`json-control-index-boundary.md`](json-control-index-boundary.md); registry
-  shape and the JSON-to-SQLite import path remain compatible
+- Historical JSON run documents and registry files can be imported into a new SQLite workspace. Each is read through an identity-bound regular-file descriptor with an 8 MiB limit.
 - SQLite storage as the default CLI persistence mode
 - Built-in connector runtime boundaries documented in `docs/connectors.md`
 - Built-in HTTP connector request/response payloads are bounded to 1 MiB with fixed overflow and invalid-UTF-8 failures, as documented in `docs/connectors.md`
@@ -378,7 +368,7 @@ These surfaces should remain compatible during the `0.1.x` line:
 - Local trigger run-context shape documented in `docs/triggers.md`
 - Shared 1 MiB canonical UTF-8 JSON-object trigger-input limit and fixed oversize failure boundary documented in `docs/triggers.md`
 - Optional bounded declarative `input_schema` trigger contracts, publication validation, and pre-idempotency runtime rejection documented in `docs/workflow-dsl-contract.md` and `docs/triggers.md`
-- Fixed process-local business-request admission of 16 active handlers, `429`/`Retry-After` rejection, and probe availability documented in `docs/service.md`
+- In-flight business request counts, independent read and execution capacity, and probe availability are documented in [runtime observability](observability.md).
 - Exact `Content-Length` request-body reads with a fixed five-second socket deadline, stable `408` `request timed out` and `400` `request body incomplete` errors, and no partial-trigger execution for the service and loopback webhook adapter, without changing connector execution deadlines
 - The authenticated service converts unexpected request-dispatch exceptions into the fixed `503` `service unavailable` response, suppresses exception details and second writes after connection aborts, and treats telemetry/event logging as best-effort across both request and lifecycle paths
 - Service startup and teardown always close the listener and publish `stopped` after scheduler cleanup attempts, while preserving the original scheduler failure for the caller
@@ -431,7 +421,7 @@ These surfaces should remain compatible during the `0.1.x` line:
 - Retention policies `skill2workflow-retention-policy-0.1.0`, `skill2workflow-retention-policy-0.2.0`, and `skill2workflow-retention-policy-0.3.0`, aggregate plan/apply summaries, and protected state semantics documented in `docs/data-retention.md`
 - Additive SQLite `run_executions` ownership tickets, terminal `interrupted` run state, and no-replay recovery semantics documented in `docs/interrupted-recovery.md`
 - Long-running SQLite service interrupted-run takeover fences foreign active executions in fixed 100-row transactions and renews the lease between full batches; fencing, audit reconciliation, returned recovered states, and no-replay semantics remain unchanged
-- Interrupted-run audit reconciliation streams interrupted states and checks one `(run_id,event_type)` projection at a time; the long-running service repairs fixed 100-row cursor pages and renews the lease between full pages, while startup recovery no longer enumerates the complete run table or audit history
+- Interrupted-run audit reconciliation reads durable event markers in 100-row cursor pages, checks their audit keys in a batch and renews the scheduler lease between full pages
 - File-backed single-team Bearer and execution-time directory credential contracts documented in `docs/security-boundary.md`
 - Durable recurring schedule input contract `skill2workflow-schedule-0.2.0` and its published JSON Schema
 - New schedule writes validate the actual trigger key; recurring prefixes leave room for the occurrence timestamp. Legacy stored definitions stay readable and can be corrected explicitly without changing existing keys, cursor or history on upgrade.
@@ -450,7 +440,7 @@ These surfaces should remain compatible during the `0.1.x` line:
 - SQLite audit-chain verification counts events and streams the ordered rows; legacy-chain rebuilds use the same cursor path without changing the fixed result contract
 - Local `schedule-run-due --max-items` accepts a 1-100 side-effect batch budget and leaves unclaimed due schedules for later invocations; omission preserves complete-batch compatibility
 - Bounded one-shot due discovery lazily enumerates schedule files, retains at most the requested full-definition window, and selects earliest normalized `(run_at, schedule.id)` records; compact `schedules --limit` likewise avoids materializing the full path list
-- The long-running SQLite service scheduler uses a fixed 100-dispatch batch per polling pass, leaving remaining due schedules for later passes without changing lease, claim, or uncertain-outcome semantics
+- The long-running SQLite service scheduler processes up to 100 recurring occurrences per dispatch pass. Remaining due occurrences stay eligible for later passes under the same lease, claim, and uncertain-outcome rules
 - State layout marker `skill2workflow-state-layout-marker-0.1.0`, fail-closed compatibility preflight, and legacy-to-current copy-on-write migration documented in `docs/upgrade-migration.md`
 - Bounded body/query HTTP connector input mapping and response retention mode documented in `docs/connectors.md`
 - Minimum connector manifest contract documented in `docs/connectors.md`
@@ -531,6 +521,6 @@ When changing experimental surfaces:
 
 ## Dependency Policy
 
-Runtime code currently uses the Python standard library. New runtime dependencies should be added only when they directly support a spec-backed capability and the PR explains why standard-library code is insufficient.
+The runtime requires Python 3.10 or newer. Direct runtime dependencies are listed in `requirements-runtime.in`, and the wheelhouse resolves them against the hashes in `requirements-runtime.txt`. PostgreSQL, OIDC and OpenTelemetry have separate installation extras.
 
-Development-only tools may be introduced later, but the fresh-checkout path should remain simple.
+Explain the spec-backed capability in a PR that adds a dependency. Keep development tooling in `requirements-dev.txt`.

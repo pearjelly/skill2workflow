@@ -17,7 +17,7 @@ skill2workflow workflow-artifacts \
 ```
 
 The command prints the `skill2workflow-workflow-artifact-report-0.1.0`
-contract from [`schemas/workflow-artifact-report-0.1.0.schema.json`](../schemas/workflow-artifact-report-0.1.0.schema.json).
+contract from [`schemas/workflow-artifact-report-0.1.0.schema.json`](reference.md#standalone-json-schemas "workflow-artifact-report-0.1.0.schema.json").
 It reports counts and at most 256 value-free issue records. It never prints
 workflow titles, instructions, connector requests, input values, checksums, or
 credential material.

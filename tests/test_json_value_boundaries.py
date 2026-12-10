@@ -3,7 +3,7 @@
 import json
 import math
 from contextlib import redirect_stderr, redirect_stdout
-from io import BytesIO, StringIO
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -192,12 +192,9 @@ class JsonValueBoundaryTests(TestCase):
                     transport.assert_not_called()
 
     def test_http_finite_body_bytes_are_unchanged(self):
-        class Response(BytesIO):
-            status = 200
-            headers = {"Content-Type": "application/json"}
 
         body = {"国际": [False, None, 1.5, 9007199254740993], "NaN": "Infinity"}
-        with patch("skill2workflow.connectors._open_http_request", return_value=Response(b"{}")) as transport:
+        with patch("skill2workflow.connectors._open_http_request", return_value=(200, {'Content-Type': 'application/json'}, b"{}")) as transport:
             result = execute_connector(http_node(body))
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(transport.call_args.args[0].data, json.dumps(body, ensure_ascii=False).encode("utf-8"))
+        self.assertEqual(transport.call_args.kwargs['body'], json.dumps(body, ensure_ascii=False).encode("utf-8"))

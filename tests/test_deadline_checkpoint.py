@@ -12,7 +12,7 @@ from skill2workflow.rehearsal import _FixtureHandler, _serving
 from skill2workflow.run_event_page import build_event_page, render_event_page
 from tests.test_approval_preconditions import _service
 from tests.test_approval_review import _invoke
-from tests.test_executor import _TestClock
+from tests.support.connector_runtime import WorkflowClock
 from tests.test_http_json_admission import _post
 from tests.test_service import AUTH_TOKEN
 
@@ -40,10 +40,37 @@ def _plan(origin, code, *, gated=False, retry=False):
 
 
 class DeadlineCheckpointTests(TestCase):
+    def test_waiting_deadline_preserves_the_original_evidence_for_its_writer(self):
+        for writer in ("sweeper", "resume"):
+            with self.subTest(writer=writer), TemporaryDirectory() as tmp:
+                control = LocalControlPlane(Path(tmp), storage="sqlite", execution_owner="lease-owner")
+                self.addCleanup(control.close)
+                clock = WorkflowClock()
+                control.executor._clock = clock
+                control.publish_workflow(_plan("http://127.0.0.1:1", "workflow_timeout", gated=True))
+                waiting = control.run_published_workflow("slow", "0.1.0")
+                run_id = waiting["run_id"]
+                waiting["execution"].update(node_id="historical", node_timeout_ms=99, node_started_at=clock())
+                control.executor.store.save(waiting)
+                clock.advance(5)
+                if writer == "sweeper":
+                    self.assertEqual(control.expire_workflow_deadlines(now=clock())["expired_count"], 1)
+                else:
+                    control.resume_published_run(run_id, approved=True)
+                saved = control.executor.get_run(run_id)
+                marker = saved["events"][-1]
+                self.assertEqual((saved["status"], marker["type"], marker["error_code"], marker["timeout_ms"]),
+                                 ("failed", "run_failed", "workflow_timeout", 5))
+                self.assertEqual(marker.get("source"), "deadline_sweeper" if writer == "sweeper" else None)
+                execution = saved["execution"]
+                self.assertEqual((execution["workflow_deadline_at"], execution["deadline_at"]), ("", ""))
+                self.assertEqual(execution["node_id"], "historical" if writer == "sweeper" else "")
+                self.assertEqual(control.inspect_run_audit(run_id)["status"], "clean")
+
     def test_node_deadline_before_work_records_no_attempt(self):
         with TemporaryDirectory() as tmp:
             c = LocalControlPlane(Path(tmp), storage="sqlite", execution_owner="lease-owner")
-            clock = _TestClock()
+            clock = WorkflowClock()
             c.executor._clock = clock
             start = c.executor._start_node_window
 
@@ -65,7 +92,7 @@ class DeadlineCheckpointTests(TestCase):
     def test_post_attempt_priority_when_multiple_budgets_expire(self):
         for workflow_ms, code in ((5, "workflow_timeout"), (60000, "node_timeout")):
             with self.subTest(code=code), TemporaryDirectory() as tmp:
-                clock = _TestClock()
+                clock = WorkflowClock()
                 c = LocalControlPlane(Path(tmp), storage="sqlite", execution_owner="lease-owner")
                 c.executor._clock = clock
                 w = _plan("http://127.0.0.1:1", "node_timeout")
@@ -80,12 +107,13 @@ class DeadlineCheckpointTests(TestCase):
                 self.assertEqual(final["node_results"]["write"]["error_code"], code)
 
     def test_service_decision_reports_settled_failure_after_one_real_provider_write(self):
-        clock, posts = _TestClock(), []
+        clock, posts = WorkflowClock(), []
+        node_budget_ms = 5000
 
         class Receiver(_FixtureHandler):
             def do_POST(self):
                 posts.append(self.path)
-                clock.advance(10)
+                clock.advance(node_budget_ms + 1)
                 self.reply(201, b'{"private":"response"}')
 
         with TemporaryDirectory() as tmp, _service(Path(tmp)) as (svc, _, _, cfg), _serving(Receiver) as origin:
@@ -93,7 +121,9 @@ class DeadlineCheckpointTests(TestCase):
             c.executor._clock = clock
             c.executor.connector_runtime = ConnectorRuntime(http_allowed_origins=[origin])
             w = _plan(origin, "node_timeout", gated=True)
-            # Only the node budget is relevant in this simulated clock.
+            # The provider advances the executor clock. Give the real loopback
+            # transport time to deliver the request before that deadline fires.
+            next(node for node in w["nodes"] if node["id"] == "write")["timeout_ms"] = node_budget_ms
             w["policies"].pop("workflow_timeout_ms")
             c.publish_workflow(w)
             first = c.run_published_workflow("slow", "0.1.0")
@@ -116,12 +146,12 @@ class DeadlineCheckpointTests(TestCase):
             rc, text, err = _invoke(["service-run-events", rid, "--explain-stop", "--format", "text",
                                      "--service-url", url, "--auth-token-file", str(cfg.auth_token_file)])
             self.assertEqual((rc, err), (0, ""))
-            self.assertIn("node execution deadline (node.timeout_ms), 5 ms", text)
+            self.assertIn(f"node execution deadline (node.timeout_ms), {node_budget_ms} ms", text)
             self.assertIn("No connector finish recorded", text)
             rc, trace, err = _invoke(["show", rid, "--gate-trace", str(seq), "--format", "text",
                                       "--state-dir", str(cfg.state_dir), "--storage", "sqlite"])
             self.assertEqual((rc, err), (0, ""))
-            self.assertIn("node execution deadline (node.timeout_ms), 5 ms", trace)
+            self.assertIn(f"node execution deadline (node.timeout_ms), {node_budget_ms} ms", trace)
             self.assertIn("outcome unconfirmed", trace)
             self.assertEqual(_post(svc.server_address, route, body, token=AUTH_TOKEN),
                              (409, {"error": "run is not waiting"}))
@@ -134,7 +164,7 @@ class DeadlineCheckpointTests(TestCase):
             for code in ("workflow_timeout", "execution_timeout", "node_timeout"):
                 for backoff in (False, True):
                     with self.subTest(storage=storage, owner=owner, code=code, backoff=backoff), TemporaryDirectory() as tmp:
-                        clock, calls = _TestClock(), []
+                        clock, calls = WorkflowClock(), []
                         class Runtime:
                             def execute_connector(self, node, *, backoff=backoff, calls=calls, clock=clock, **kwargs):
                                 calls.append(node["id"])
@@ -173,7 +203,7 @@ class DeadlineCheckpointTests(TestCase):
         for owner in ("", "lease-owner"):
             for backoff in (False, True):
                 with self.subTest(owner=owner, backoff=backoff), TemporaryDirectory() as tmp:
-                    clock, calls = _TestClock(), []
+                    clock, calls = WorkflowClock(), []
                     class Runtime:
                         def execute_connector(self, node, *, backoff=backoff, calls=calls, clock=clock, **kwargs):
                             calls.append(node["id"])

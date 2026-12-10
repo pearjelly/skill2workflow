@@ -15,7 +15,7 @@ new cryptographically random token in the same directory and publishes it
 with an atomic `os.replace` after rechecking the original file identity and
 metadata. The replacement remains owner-only (`0600`), and the parent must
 remain a private, non-symlink directory. The old token is not returned and is
-invalid on the next request. The running service rereads the file per request,
+invalid on the next request. The running service checks file identity and permissions per request,
 so no restart is required.
 
 Use a trusted, stable local directory on a host that supports directory locks

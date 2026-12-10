@@ -18,7 +18,11 @@ as the ordinary Python installation. You do not need to mount a checkout to use 
 
 Run these Bash or Zsh commands as a **dedicated non-root Linux account** with
 access to the local Docker Engine. Docker daemon access is host-privileged;
-protect that account accordingly. Work from the repository root:
+protect that account accordingly. Work from the repository root. The default
+multi-stage build compiles the locked frontend directly from source. If the
+workspace has already been prepared, BuildKit can reuse those checked bundles
+with `--build-arg WORKSPACE=prepared`. The final image includes the same public
+assets in both cases and runs without npm or Node.
 
 ```bash
 umask 077
@@ -61,7 +65,9 @@ docker run --rm --network host --user "$S2W_USER" --read-only \
 
 Doctor must report `ready`. Keep the generated `config/` and `secrets/`
 directories owner-only. Do not use a broad shared mount, a Docker socket mount,
-or a second service instance against the same SQLite state.
+or a second service instance against the same SQLite state. The SQLite timer
+watcher uses the filesystem backing the writable state mount. Local ext4 supports
+the native watcher. A shared filesystem such as virtiofs uses indexed checks.
 
 ## Start and verify
 
@@ -162,8 +168,9 @@ stopped directory; do not remove the guard to bypass a cutover refusal.
 
 Review the restored state, then follow the [restore cutover contract](backup-restore.md)
 before starting exactly one service against it. Stop the original container
-first; mount the restored `state/` at the same container path and re-run
-readiness and authenticated go-live checks. Never overwrite the current
+first. A running container stays bound to the original directory if its host
+path is renamed. Mount the restored `state/` at the same container path for
+the new service and re-run readiness and authenticated go-live checks. Never overwrite the current
 `state/` directory with a restore or start two containers on the same state.
 Use the held-dispatch review below for the initial inspection before enabling
 automatic recurring work.

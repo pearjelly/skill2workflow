@@ -6,7 +6,25 @@ release; Roadmap loop completion alone does not publish a new version.
 
 ## [Unreleased]
 
+### Changed
+
+- Source checkouts prepare the browser workspace with `python scripts/workspace_assets.py` before previewing or building a package. Wheel and sdist releases include the verified assets for offline installation.
+
 ### Added
+
+- Workflow DSL 0.3 adds parallel execution, bounded iteration, published sub-workflows,
+  compensation, durable waits and structured approval forms with authenticated voters.
+- The ASGI service supports isolated workspaces, role-based keys, optional OIDC,
+  SSE, OpenTelemetry and pooled PostgreSQL replicas. SQLite workspaces use a single WAL
+  database. Operators can copy legacy SQLite state or import a JSON workspace into a new directory.
+- The packaged offline editor supports topology changes, preflight, publishing and
+  approval. Native model and MCP adapters support operator-configured providers.
+  [Execution guide](docs/durable-execution.md) · [Refactor acceptance](docs/architecture-refactor-status.md)
+
+- An offline `state backup --include-workspace-files` includes local one-shot
+  schedules and the connector inventory. Offline retention and JSON export
+  read those files from the same sealed snapshot as the database.
+  [Backup and restore guide](docs/backup-restore.md#offline-backup-with-workspace-files)
 
 - Quickstart can bind a reviewed preview to the exact Skill, compiled workflow,
   business input and workspace settings. A changed preview is refused before
@@ -1406,6 +1424,10 @@ release; Roadmap loop completion alone does not publish a new version.
   existing immutable publication transaction remains authoritative.
 
 ### Fixed
+
+- Audit evidence export checks that the staged JSON file still matches the
+  descriptor it wrote before publishing. A substituted staging file causes
+  export to fail.
 
 - The editor now shows line breaks in imported HTTP URLs instead of displaying
   a different, apparently valid address. Removing the break updates the draft

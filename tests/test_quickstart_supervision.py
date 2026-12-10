@@ -2,33 +2,21 @@ import contextlib
 import io
 import os
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 
 from scripts.skill2workflow_testing import quickstart_smoke as smoke
+from tests.support.processes import LOOPBACK_CHILD, probe_owned_listener
 
 
 ROOT = Path(__file__).resolve().parents[1]
 POSIX_GROUPS = os.name == 'posix' and callable(getattr(os, 'killpg', None))
-LISTENER = '''import pathlib,socket,sys
-server=socket.socket();server.bind(('127.0.0.1',0));server.listen();server.settimeout(5)
-pathlib.Path(sys.argv[1]).write_text(str(server.getsockname()[1]))
-try:
-    connection,_=server.accept();connection.settimeout(2)
-    with connection:
-        if connection.recv(16)==b'probe':
-            connection.sendall(b'owned-listener')
-            connection.recv(16)
-finally:
-    server.close()
-'''
-
 
 @skipUnless(POSIX_GROUPS, 'requires owned POSIX process groups')
 class QuickstartSupervisionTests(TestCase):
@@ -126,9 +114,11 @@ class QuickstartSupervisionTests(TestCase):
             process.returncode = 0
             return 0
         process.wait.side_effect = reap
+        selector = Mock()
+        selector.select.return_value = [(SimpleNamespace(fileobj=process.stdout, data='stdout'), None)]
         with patch.object(smoke.time, 'monotonic', side_effect=[0, 0, .1, .2, smoke.PACKAGE_QUALIFICATION_TIMEOUT_SECONDS + 1]), \
              patch.object(smoke.subprocess, 'Popen', return_value=process), \
-             patch.object(smoke.selectors, 'DefaultSelector'), \
+             patch.object(smoke.selectors, 'DefaultSelector', return_value=selector), \
              patch.object(smoke.os, 'read', return_value=b''), \
              patch.object(smoke.os, 'killpg') as stop:
             with self.assertRaises(smoke._PackageCleanupError):
@@ -186,9 +176,9 @@ class QuickstartSupervisionTests(TestCase):
         observed = []
         real_popen = subprocess.Popen
         if parent_exits:
-            parent = 'import subprocess,sys; subprocess.Popen([sys.executable,"-c",sys.argv[1],sys.argv[2]])'
+            parent = 'import subprocess,sys; subprocess.Popen([sys.executable,"-c",*sys.argv[1:]])'
         else:
-            parent = ('import subprocess,sys,time; subprocess.Popen([sys.executable,"-c",sys.argv[1],sys.argv[2]],'
+            parent = ('import subprocess,sys,time; subprocess.Popen([sys.executable,"-c",*sys.argv[1:]],'
                       'stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL);time.sleep(30)')
 
         def launch(command, **kwargs):
@@ -196,7 +186,7 @@ class QuickstartSupervisionTests(TestCase):
             # Isolate even the old implementation so the reproduction never
             # signals the test runner's process group during its own cleanup.
             kwargs['start_new_session'] = True
-            process = real_popen([sys.executable, '-c', parent, LISTENER, str(ready)], **kwargs)
+            process = real_popen([sys.executable, '-c', parent, LOOPBACK_CHILD, str(ready), 'probe'], **kwargs)
             observed[-1]['process'] = process
             deadline = time.monotonic() + 3
             while not ready.exists() and time.monotonic() < deadline:
@@ -210,20 +200,11 @@ class QuickstartSupervisionTests(TestCase):
         return launch, observed
 
     def assert_listener_stopped(self, ready):
-        connection = None
         try:
-            try:
-                connection = socket.create_connection(('127.0.0.1', int(ready.read_text())), timeout=.3)
-                connection.sendall(b'probe')
-                alive = connection.recv(64) == b'owned-listener'
-            except OSError:
-                alive = False
-            self.assertFalse(alive, 'timed-out package left an owned listener alive')
-        finally:
-            if connection is not None:
-                with contextlib.suppress(OSError):
-                    connection.sendall(b'stop')
-                connection.close()
+            alive = probe_owned_listener(int(ready.read_text()), b'probe', timeout=.3)
+        except OSError:
+            alive = False
+        self.assertFalse(alive, 'timed-out package left an owned listener alive')
 
     def cleanup_reproduction(self, observed):
         for entry in observed:

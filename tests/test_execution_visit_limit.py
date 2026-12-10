@@ -12,6 +12,7 @@ from skill2workflow.dashboard import build_run_detail_from_control
 from skill2workflow.rehearsal import _FixtureHandler, _serving
 from skill2workflow.storage import ExecutionFencedError
 from skill2workflow.service_client import fetch_run_detail
+from tests.support.storage_layout import split_layout
 from tests.test_approval_preconditions import _service
 from tests.test_approval_review import _invoke
 from tests.test_http_json_admission import _post
@@ -186,6 +187,7 @@ class ExecutionVisitLimitTests(TestCase):
 
     def test_repair_of_a_lost_audit_append_uses_the_saved_failure_timestamp_only_once(self):
         with TemporaryDirectory() as root:
+            split_layout(root)
             c = LocalControlPlane(Path(root), storage="sqlite")
             w = _cycle("http://127.0.0.1:1")
             w["nodes"][1]["type"] = "step"
@@ -209,7 +211,7 @@ class ExecutionVisitLimitTests(TestCase):
     def test_legacy_markerless_failure_never_appends_a_clock_based_terminal_row(self):
         for storage in ("json", "sqlite"):
             with self.subTest(storage=storage), TemporaryDirectory() as root:
-                c = LocalControlPlane(Path(root), storage=storage)
+                c = LocalControlPlane(Path(root) / "writer", storage=storage)
                 w = _cycle("http://127.0.0.1:1")
                 w["nodes"][1]["type"] = "step"
                 del w["nodes"][1]["connector"]
@@ -219,13 +221,18 @@ class ExecutionVisitLimitTests(TestCase):
                 saved = c.resume_published_run(rid, expected_waiting_sequence=seq)
                 saved["events"] = [e for e in saved["events"] if e["type"] != "run_failed"]
                 saved.pop("error_code", None)
-                c.executor.store.save(saved)
+                # Seed the legacy history as its own run. A current checkpoint cannot discard a committed event.
                 audit = c.list_audit_events(run_id=rid)
+                state_dir = Path(root) / "legacy"
+                c = LocalControlPlane(state_dir, storage=storage)
+                c.publish_workflow(w)
+                c.executor.store.save(saved)
+                c.store.append_audit_batch(audit)
                 for options in ({}, {"expected_waiting_sequence": seq}):
                     with self.assertRaisesRegex(ValueError, "terminal failure evidence"):
                         c.resume_published_run(rid, **options)
                 self.assertEqual(c.get_run(rid), saved)
                 self.assertEqual(c.list_audit_events(run_id=rid), audit)
-                args = ["show", rid, "--storage", storage, "--state-dir", root]
+                args = ["show", rid, "--storage", storage, "--state-dir", str(state_dir)]
                 self.assertEqual(_invoke([*args, "--gate-trace", str(seq)])[:2], (1, ""))
                 self.assertEqual(json.loads(_invoke([*args, "--list-gates"])[1])["visits"][0]["status"], "approved")

@@ -32,7 +32,7 @@ class GuardedRestoreAuditTests(TestCase):
             destination = root / 'restore-target'
             create_state_backup(config.state_dir, backup)
             self.assertEqual(verify_state_backup(backup)['status'], 'valid')
-            main_files = ['runs.sqlite3', 'control.sqlite3', 'scheduler.sqlite3', 'manifest.json']
+            main_files = ['state.sqlite3', 'manifest.json']
             before = {name: (backup / name).read_bytes() for name in main_files}
 
             with patch.object(SqliteRunStore, '_read_run_audit_page', wraps=SqliteRunStore._read_run_audit_page) as read:
@@ -78,7 +78,9 @@ class GuardedRestoreAuditTests(TestCase):
             self.assertFalse(destination.exists())
             self.assertFalse(list(root.glob('.guarded.restore-*')))
 
+            from skill2workflow.persistence import snapshot_shapes
             with control.executor.store._connection() as connection:
+                snapshot_shapes.discard(connection)
                 connection.execute('drop table run_summaries')
             missing = root / 'missing-projection'
             create_state_backup(config.state_dir, missing)

@@ -45,7 +45,7 @@ skill2workflow control-run-page \
 ```
 
 This command uses the same
-[0.2.0 page contract](../schemas/run-list-0.2.0.schema.json) as the authenticated
+[0.2.0 page contract](reference.md#standalone-json-schemas "run-list-0.2.0.schema.json") as the authenticated
 filtered route below. Use `--workflow-id` to narrow the search, and pass
 `window.next_cursor` as `--cursor` with the same filters to continue.
 `--max-items` accepts 1–100 (default 100). One SQLite read snapshot keeps
@@ -76,7 +76,7 @@ Authorization: Bearer <service-ingress-token>
 ```
 
 The response follows
-[`schemas/run-list-0.1.0.schema.json`](../schemas/run-list-0.1.0.schema.json)
+[`schemas/run-list-0.1.0.schema.json`](reference.md#standalone-json-schemas "run-list-0.1.0.schema.json")
 and is versioned as `skill2workflow-run-list-0.1.0`. It contains at most the
 latest 100 compact run summaries plus fixed status counts. Each summary
 contains only the run ID, workflow reference, status, current node, event
@@ -114,7 +114,7 @@ Authorization: Bearer <service-ingress-token>
 ```
 
 The response follows
-[`schemas/run-list-0.2.0.schema.json`](../schemas/run-list-0.2.0.schema.json)
+[`schemas/run-list-0.2.0.schema.json`](reference.md#standalone-json-schemas "run-list-0.2.0.schema.json")
 and returns the same redacted summaries with explicit `filters` and a bounded
 `window.next_cursor`. Pass that opaque cursor back as `cursor` to continue the
 same filtered view. Pages are ordered by durable update time and run ID; the

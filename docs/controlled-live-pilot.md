@@ -29,7 +29,7 @@ Only confirmation booleans are recorded. Do not enter a customer name, price, pa
 From the source checkout, run the exact init command for the approved engagement window:
 
 ```bash
-python3 scripts/controlled_lark_pilot.py init \
+python3 archive/lark-pilot/controlled_lark_pilot.py init \
   --work-dir "$PRIVATE_PILOT" \
   --starts-on 2026-07-18 \
   --expires-on 2026-08-15 \
@@ -54,7 +54,7 @@ The rehearsal must complete in `dry_run` mode. A dry-run failure stops the pilot
 Create the owner-only empty template without placing business values on the command line:
 
 ```bash
-python3 scripts/controlled_lark_pilot.py case-template \
+python3 archive/lark-pilot/controlled_lark_pilot.py case-template \
   --work-dir "$PRIVATE_PILOT" \
   --name day-1 \
   --case-id case-001
@@ -106,9 +106,9 @@ Protect the case before start:
 
 ```bash
 chmod 600 "$PRIVATE_PILOT/private/cases/day-1.json"
-python3 scripts/controlled_lark_pilot.py preflight \
+python3 archive/lark-pilot/controlled_lark_pilot.py preflight \
   --input "$PRIVATE_PILOT/private/cases/day-1.json"
-python3 scripts/controlled_lark_pilot.py start \
+python3 archive/lark-pilot/controlled_lark_pilot.py start \
   --work-dir "$PRIVATE_PILOT" \
   --input "$PRIVATE_PILOT/private/cases/day-1.json"
 ```
@@ -127,7 +127,7 @@ Only an approved, inspected waiting run may receive the live switch and App Secr
 export LARK_APP_ID="your-approved-feishu-app-id"
 vibe vault run --env LARK_APP_SECRET -- \
   env SKILL2WORKFLOW_LARK_TASK_LIVE=1 \
-  python3 scripts/controlled_lark_pilot.py decide \
+  python3 archive/lark-pilot/controlled_lark_pilot.py decide \
     --work-dir "$PRIVATE_PILOT" \
     --run-id "$APPROVED_RUN_ID" \
     --approve \
@@ -142,7 +142,7 @@ Rejection neither needs nor permits live confirmation. After inspecting a separa
 
 ```bash
 env -u SKILL2WORKFLOW_LARK_TASK_LIVE -u LARK_BOT_ACCESS_TOKEN -u LARK_APP_ID -u LARK_APP_SECRET \
-  python3 scripts/controlled_lark_pilot.py decide \
+  python3 archive/lark-pilot/controlled_lark_pilot.py decide \
     --work-dir "$PRIVATE_PILOT" \
     --run-id "$REJECTED_RUN_ID" \
     --reject
@@ -155,7 +155,7 @@ The result must report `gate_decision: rejected` and `connector_invoked: false`.
 After every approved, rejected, or failed run, regenerate the complete private evidence pack:
 
 ```bash
-python3 scripts/controlled_lark_pilot.py evidence \
+python3 archive/lark-pilot/controlled_lark_pilot.py evidence \
   --work-dir "$PRIVATE_PILOT"
 ```
 
@@ -169,11 +169,11 @@ Run both safe exercises with live variables removed:
 
 ```bash
 env -u SKILL2WORKFLOW_LARK_TASK_LIVE -u LARK_BOT_ACCESS_TOKEN -u LARK_APP_ID -u LARK_APP_SECRET \
-  python3 scripts/controlled_lark_pilot.py exercise-failure \
+  python3 archive/lark-pilot/controlled_lark_pilot.py exercise-failure \
     --work-dir "$PRIVATE_PILOT"
 
 env -u SKILL2WORKFLOW_LARK_TASK_LIVE -u LARK_BOT_ACCESS_TOKEN -u LARK_APP_ID -u LARK_APP_SECRET \
-  python3 scripts/controlled_lark_pilot.py exercise-rollback \
+  python3 archive/lark-pilot/controlled_lark_pilot.py exercise-rollback \
     --work-dir "$PRIVATE_PILOT"
 ```
 
@@ -185,7 +185,7 @@ After the five-day gate and exercises are complete, run:
 
 ```bash
 env -u SKILL2WORKFLOW_LARK_TASK_LIVE -u LARK_BOT_ACCESS_TOKEN \
-  python3 scripts/controlled_lark_pilot.py verify \
+  python3 archive/lark-pilot/controlled_lark_pilot.py verify \
     --work-dir "$PRIVATE_PILOT"
 ```
 
@@ -219,7 +219,7 @@ The decision file must be an owner-only regular file outside the repository, not
 Run the exact finalize command from the repository root:
 
 ```bash
-python3 scripts/controlled_lark_pilot.py finalize \
+python3 archive/lark-pilot/controlled_lark_pilot.py finalize \
   --work-dir "$PRIVATE_PILOT" \
   --decision-file "$PRIVATE_PILOT/private/decision.json" \
   --output-dir docs/pilot-evidence/loop-40

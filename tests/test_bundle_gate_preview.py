@@ -1,18 +1,16 @@
 """A review previews only this gate's declared continuation, without deciding."""
 
 import json
-import threading
-from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from skill2workflow.bundles import create_workflow_bundle
+from tests.support.bundles import start_reviewed_bundle
 from skill2workflow.compiler import compile_ir_to_workflow
 from skill2workflow.gate_preview import build_gate_preview, render_gate_preview
 from skill2workflow.parser import parse_skill_text
-from tests.http_fixtures import HTTPServer
+from tests.support.http import recorded_action_posts
 from tests.test_approval_review import _invoke
 
 
@@ -26,18 +24,9 @@ def _two_stage():
 
 
 def _start(case, root, storage, workflow, *, payload=None):
-    bundle, inputs, review = (root / name for name in ("example.s2w", "input.json", "gate.json"))
-    create_workflow_bundle(workflow, bundle)
-    inputs.write_text(json.dumps({"case_id": PRIVATE} if payload is None else payload), encoding="utf-8")
-    args = ["--storage", storage, "--state-dir", str(root / "state")]
-    code, out, err = _invoke(["bundle-run", str(bundle), *args, "--allow-side-effects",
-                              "--input", str(inputs), "--summary"])
-    case.assertEqual((code, err), (0, ""))
-    summary = json.loads(out)
-    case.assertEqual(summary["status"], "waiting")
-    review.write_text(out, encoding="utf-8")
-    bundle.unlink()
-    return summary, args, ["resume", summary["run_id"], *args, "--reviewed-bundle-summary", str(review)]
+    summary, review, args = start_reviewed_bundle(case, root, storage, workflow,
+                                                  {"case_id": PRIVATE} if payload is None else payload, consent=True)
+    return summary, args, ["resume", summary["run_id"], *args, *review]
 
 
 def _routes(*, cycle=False):
@@ -70,6 +59,98 @@ def _routes(*, cycle=False):
 
 
 class BundleGatePreviewTests(TestCase):
+    def test_approval_preview_follows_parallel_iteration_and_decision_routes(self):
+        from skill2workflow.gate_preview import gate_effects
+        from tests.test_dag_runner import dag
+        review = {"current_node": "approve", "workflow_id": "fan", "workflow_version": "1"}
+        for kind, ids in (("parallel", ["left", "right"]), ("for_each", ["left"])):
+            flow = dag(kind)
+            flow["nodes"][0]["on_success"] = "approve"
+            flow["nodes"].append({"id": "approve", "title": "Approve", "type": "human_gate",
+                                  "on_success": "choose", "on_failure": "failure"})
+            flow["nodes"].append({"id": "choose", "title": "Choose", "type": "decision", "default": "end",
+                                  "branches": [{"when": {"path": "/input/go", "equals": True},
+                                                "to": "collect"}]})
+            flow["edges"][0]["to"] = "approve"
+            for src, target in (("approve", "choose"), ("approve", "failure"), ("choose", "collect"), ("choose", "end")):
+                label = ("branch_0" if target == "collect" else "default") if src == "choose" else "next"
+                flow["edges"].append({"id": src + "_" + target, "from": src, "to": target, "label": label})
+            from skill2workflow.compiler import validate_workflow_structured
+            self.assertEqual(validate_workflow_structured(flow), [])
+            with self.subTest(kind=kind):
+                branches = gate_effects(flow, review)
+                self.assertEqual([row["node_id"] for row in branches["approve"]["connector_nodes"]], ids)
+                self.assertEqual(branches["approve"]["may_repeat_nodes"], kind == "for_each")
+                self.assertEqual(branches["reject"]["connector_nodes"], [])
+
+    def test_parallel_continuation_waits_for_a_gate_in_every_required_branch(self):
+        from skill2workflow.gate_preview import gate_effects
+        from tests.test_dag_runner import dag
+        flow = dag()
+        flow["nodes"][0].update(type="human_gate", on_failure="failure")
+        flow["edges"].append({"id": "decline", "from": "start", "to": "failure"})
+        left, join = flow["nodes"][2], flow["nodes"][4]
+        left.update(type="human_gate")
+        del left["connector"]
+        join.update(type="tool_call", connector={"id": "downstream", "kind": "tool"})
+        review = {"current_node": "start", "workflow_id": "fan", "workflow_version": "1"}
+        branch = gate_effects(flow, review)["approve"]
+        self.assertEqual(branch["next_gates"], ["left"])
+        self.assertEqual([item["node_id"] for item in branch["connector_nodes"]], ["right"])
+        self.assertNotIn("completed", branch["terminal_states"])
+
+    def test_many_parallel_continuations_keep_join_reachability_bounded(self):
+        import tracemalloc
+        from skill2workflow.gate_preview import _gate_routes
+
+        # Sequential groups each contribute another reachable join to every
+        # prior continuation. A late approval must still stop its parent.
+        nodes = {"done": {"type": "end"}}
+        for index in reversed(range(240)):
+            group, next_group = f"group_{index}", f"group_{index + 1}"
+            left, right, join = f"left_{index}", f"right_{index}", f"join_{index}"
+            nodes[group] = {"type": "parallel", "branches": [left, right], "on_success": join}
+            nodes[left] = {"type": "step", "on_success": join}
+            nodes[right] = {"type": "step", "on_success": join}
+            nodes[join] = {"type": "step", "on_success": "done" if index == 239 else next_group}
+        nodes["right_237"]["type"] = "human_gate"
+
+        tracemalloc.start()
+        try:
+            routes = _gate_routes(nodes)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        self.assertEqual(routes["group_236"], ["join_236"])
+        self.assertEqual(routes["group_237"], [])
+        self.assertEqual(routes["group_238"], ["join_238"])
+        self.assertLess(peak, 2 * 1024 * 1024)
+
+    def test_child_definition_and_compensation_are_explicit_in_effects_and_selected_http_checks(self):
+        from skill2workflow.gate_preview import gate_effects, render_gate_effect_lines, require_gate_http_ready, GateHttpRequestBlocked
+        from tests.test_dag_runner import dag
+        flow = dag()
+        review = {"current_node": "gate", "workflow_id": "fan", "workflow_version": "1"}
+        gate = {"type": "human_gate", "id": "gate", "title": "Gate", "on_success": "collect", "on_failure": "failure"}
+        flow["nodes"][0]["on_success"] = "gate"
+        flow["edges"][0]["to"] = "gate"
+        flow["nodes"].append(gate)
+        flow["edges"] += [{"id": "gate_" + target, "from": "gate", "to": target} for target in ("collect", "failure")]
+        left = flow["nodes"][2]
+        left.update(type="sub_workflow", workflow_id="child", version="1")
+        del left["connector"]
+        branches = gate_effects(flow, review)
+        self.assertEqual(branches["approve"]["referenced_workflows"], [{"node_id": "left", "role": "sub_workflow"}])
+        self.assertNotIn("referenced_workflows", branches["reject"])
+        require_gate_http_ready(flow, review, approved=False, saved_input={})
+        with self.assertRaisesRegex(GateHttpRequestBlocked, "approve"):
+            require_gate_http_ready(flow, review, approved=True, saved_input={})
+        left["compensation"] = {"workflow_id": "undo", "version": "1"}
+        branches = gate_effects(flow, review)
+        self.assertEqual(branches["reject"]["referenced_workflows"], [{"node_id": "left", "role": "compensation"}])
+        self.assertIn("Possible compensation at left", "\n".join(render_gate_effect_lines(branches)))
+
     def test_opt_in_http_checks_use_saved_input_and_only_this_gates_connectors(self):
         for backend in ("json", "sqlite"):
             with self.subTest(backend=backend), TemporaryDirectory() as temp:
@@ -94,9 +175,8 @@ class BundleGatePreviewTests(TestCase):
                 with patch.object(preflight, "_http_request_status", wraps=preflight._http_request_status) as checked, \
                         patch("skill2workflow.bundle_runs.LocalExecutor") as executor, \
                         patch("skill2workflow.bundle_runs._decision_lock") as lock:
-                    code, out, err = _invoke([*decide, "--dry-run", "--http-request-checks",
-                                              "--credential-file", "absent", "--connector-fixture", "absent"])
-                    self.assertEqual((code, err), (0, ""))
+                    out = _invoke([*decide, "--dry-run", "--http-request-checks",
+                                              "--credential-file", "absent", "--connector-fixture", "absent"]).checked_stdout(self)
                     self.assertEqual(checked.call_count, 3)
                     executor.assert_not_called()
                     lock.assert_not_called()
@@ -110,8 +190,7 @@ class BundleGatePreviewTests(TestCase):
                     {"node_id": "backup", "status": "blocked", "issue": "http_query_value_invalid"},
                     {"node_id": "notify", "status": "passed", "issue": None},
                 ])
-                code, shown, err = _invoke([*decide, "--dry-run", "--http-request-checks", "--format", "text"])
-                self.assertEqual((code, err), (0, ""))
+                shown = _invoke([*decide, "--dry-run", "--http-request-checks", "--format", "text"]).checked_stdout(self)
                 self.assertIn("workflow HTTP origin policy", shown)
                 self.assertIn("string, number, or boolean", shown)
                 self.assertIn("passed", shown)
@@ -127,8 +206,7 @@ class BundleGatePreviewTests(TestCase):
         gate["on_failure"] = edge["to"] = gate["on_success"]
         with TemporaryDirectory() as temp:
             _, _, decide = _start(self, Path(temp), "json", workflow)
-            code, out, err = _invoke([*decide, "--dry-run", "--http-request-checks"])
-            self.assertEqual((code, err), (0, ""))
+            out = _invoke([*decide, "--dry-run", "--http-request-checks"]).checked_stdout(self)
             self.assertEqual(json.loads(out)["http_request_checks"], [
                 {"node_id": gate["on_success"], "status": "passed", "issue": None}])
             with patch("skill2workflow.preflight.MAX_HTTP_MAPPING_PREFLIGHT_WORK_BYTES", 1), \
@@ -157,13 +235,11 @@ class BundleGatePreviewTests(TestCase):
                 summary, args, decide = _start(self, Path(temp), "sqlite", workflow,
                                                payload={"case_id": [PRIVATE]})
                 with patch("skill2workflow.connectors._open_http_request") as transport:
-                    code, out, err = _invoke([*decide, "--dry-run", "--http-request-checks"])
-                    self.assertEqual((code, err), (0, ""))
+                    out = _invoke([*decide, "--dry-run", "--http-request-checks"]).checked_stdout(self)
                     self.assertEqual(json.loads(out)["http_request_checks"], [
                         {"node_id": first["id"], "status": "blocked", "issue": issue}])
                     self.assertEqual(json.loads(_invoke(["show", summary["run_id"], *args])[1])["status"], "waiting")
-                    code, outcome, err = _invoke(decide)
-                    self.assertEqual((code, err), (0, ""))
+                    outcome = _invoke(decide).checked_stdout(self)
                     self.assertEqual(json.loads(outcome)["status"], "failed")
                     state = json.loads(_invoke(["show", summary["run_id"], *args])[1])
                     self.assertEqual(state["node_results"][first["id"]]["status"], "failed")
@@ -180,9 +256,8 @@ class BundleGatePreviewTests(TestCase):
                         patch("skill2workflow.bundle_runs._decision_lock") as lock, \
                         patch("skill2workflow.cli._connector_runtime") as runtime, \
                         patch("skill2workflow.cli._credential_provider") as credentials:
-                    code, out, err = _invoke([*decide, "--dry-run", "--credential-file", "absent",
-                                              "--connector-fixture", "absent"])
-                    self.assertEqual((code, err), (0, ""))
+                    out = _invoke([*decide, "--dry-run", "--credential-file", "absent",
+                                              "--connector-fixture", "absent"]).checked_stdout(self)
                     report = json.loads(out)
                     schema = json.loads((ROOT / "schemas/bundle-gate-preview-0.1.0.schema.json").read_bytes())
                     self.assertEqual(set(report), set(schema["required"]))
@@ -204,8 +279,7 @@ class BundleGatePreviewTests(TestCase):
                     self.assertEqual(approve["terminal_states"], ["failed"])
                     self.assertEqual(reject, {"starts_at": "failure", "connector_nodes": [], "next_gates": [],
                                               "terminal_states": ["failed"], "may_repeat_nodes": False})
-                    code, text, err = _invoke([*decide, "--dry-run", "--reject", "--format", "text"])
-                    self.assertEqual((code, err), (0, ""))
+                    text = _invoke([*decide, "--dry-run", "--reject", "--format", "text"]).checked_stdout(self)
                     self.assertIn("Reject (selected)", text)
                     self.assertIn("HTTP POST", text)
                     self.assertIn(approve["next_gates"][0], text)
@@ -239,8 +313,7 @@ class BundleGatePreviewTests(TestCase):
         for cycle in (False, True):
             with self.subTest(cycle=cycle), TemporaryDirectory() as temp:
                 summary, _, decide = _start(self, Path(temp), "json", _routes(cycle=cycle))
-                code, out, err = _invoke([*decide, "--reject", "--dry-run", "--format", "json"])
-                self.assertEqual((code, err), (0, ""))
+                out = _invoke([*decide, "--reject", "--dry-run", "--format", "json"]).checked_stdout(self)
                 report = json.loads(out)
                 self.assertEqual(report["selected_decision"], "reject")
                 approve, reject = report["branches"]["approve"], report["branches"]["reject"]
@@ -303,62 +376,38 @@ class BundleGatePreviewTests(TestCase):
         }
         with TemporaryDirectory() as temp:
             _, _, decide = _start(self, Path(temp), "json", workflow)
-            code, out, err = _invoke([*decide, "--dry-run", "--format", "text"])
-            self.assertEqual((code, err), (0, ""))
+            out = _invoke([*decide, "--dry-run", "--format", "text"]).checked_stdout(self)
             self.assertIn("HTTP GET (JSON assertion)", out)
             for value in ("/check", PRIVATE, "X-Case"):
                 self.assertNotIn(value, out)
 
     def test_next_gate_needs_a_fresh_preview_and_both_previews_match_real_loopback_dispatch(self):
-        requests = []
-
-        class Provider(BaseHTTPRequestHandler):
-            def do_POST(self):
-                requests.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
-                self.send_response(200)
-                self.send_header("Content-Length", "2")
-                self.end_headers()
-                self.wfile.write(b"{}")
-
-            def log_message(self, *args):
-                pass
-
-        with HTTPServer(("127.0.0.1", 0), Provider) as provider, TemporaryDirectory() as temp:
-            server = threading.Thread(target=provider.serve_forever, daemon=True)
-            server.start()
-            try:
-                origin = "http://127.0.0.1:" + str(provider.server_port)
-                skill = (ROOT / "examples/skills/two-stage-http/SKILL.md").read_text(encoding="utf-8")
-                workflow = compile_ir_to_workflow(parse_skill_text(skill.replace("https://example.invalid", origin)))
-                first, args, decide = _start(self, Path(temp), "sqlite", workflow)
-                for index, target in enumerate(("prepare", "commit")):
-                    with self.subTest(stage=target):
-                        code, out, err = _invoke([*decide, "--dry-run"])
-                        self.assertEqual((code, err), (0, ""))
-                        preview = json.loads(out)
-                        effects = preview["branches"]["approve"]["connector_nodes"]
-                        self.assertEqual(len(effects), 1)
-                        code, detail, err = _invoke([*decide, "--dry-run", "--http-request-checks"])
-                        self.assertEqual((code, err), (0, ""))
-                        self.assertEqual(json.loads(detail)["http_request_checks"], [
-                            {"node_id": effects[0]["node_id"], "status": "passed", "issue": None}])
-                        self.assertEqual(len(requests), index)
-                        self.assertNotIn(origin, out)
-                        self.assertNotIn(PRIVATE, out)
-                        code, receipt, err = _invoke(decide)
-                        self.assertEqual((code, err), (0, ""))
-                        self.assertEqual(json.loads(receipt)["status"], "waiting" if index == 0 else "completed")
-                        raw = json.loads(_invoke(["show", first["run_id"], *args])[1])
-                        admitted = [e["node_id"] for e in raw["events"][preview["waiting_event_sequence"]:]
-                                    if e["type"] == "connector_started"]
-                        self.assertEqual(admitted, [effects[0]["node_id"]])
-                        self.assertEqual(requests[-1], ("/" + target, {"case_id": PRIVATE, "stage": target}))
-                        self.assertEqual(_invoke([*decide, "--dry-run"])[:2], (1, ""))
-                        self.assertEqual(_invoke([*decide, "--dry-run", "--http-request-checks"])[:2], (1, ""))
-                        self.assertEqual(len(requests), index + 1)
-                        review = Path(temp) / "next.json"
-                        review.write_text(receipt, encoding="utf-8")
-                        decide = ["resume", first["run_id"], *args, "--reviewed-bundle-summary", str(review)]
-            finally:
-                provider.shutdown()
-                server.join(3)
+        with recorded_action_posts() as (origin, requests), TemporaryDirectory() as temp:
+            skill = (ROOT / "examples/skills/two-stage-http/SKILL.md").read_text(encoding="utf-8")
+            workflow = compile_ir_to_workflow(parse_skill_text(skill.replace("https://example.invalid", origin)))
+            first, args, decide = _start(self, Path(temp), "sqlite", workflow)
+            for index, target in enumerate(("prepare", "commit")):
+                with self.subTest(stage=target):
+                    out = _invoke([*decide, "--dry-run"]).checked_stdout(self)
+                    preview = json.loads(out)
+                    effects = preview["branches"]["approve"]["connector_nodes"]
+                    self.assertEqual(len(effects), 1)
+                    detail = _invoke([*decide, "--dry-run", "--http-request-checks"]).checked_stdout(self)
+                    self.assertEqual(json.loads(detail)["http_request_checks"], [
+                        {"node_id": effects[0]["node_id"], "status": "passed", "issue": None}])
+                    self.assertEqual(len(requests), index)
+                    self.assertNotIn(origin, out)
+                    self.assertNotIn(PRIVATE, out)
+                    receipt = _invoke(decide).checked_stdout(self)
+                    self.assertEqual(json.loads(receipt)["status"], "waiting" if index == 0 else "completed")
+                    raw = json.loads(_invoke(["show", first["run_id"], *args])[1])
+                    admitted = [e["node_id"] for e in raw["events"][preview["waiting_event_sequence"]:]
+                                if e["type"] == "connector_started"]
+                    self.assertEqual(admitted, [effects[0]["node_id"]])
+                    self.assertEqual(requests[-1], ("/" + target, {"case_id": PRIVATE, "stage": target}))
+                    self.assertEqual(_invoke([*decide, "--dry-run"])[:2], (1, ""))
+                    self.assertEqual(_invoke([*decide, "--dry-run", "--http-request-checks"])[:2], (1, ""))
+                    self.assertEqual(len(requests), index + 1)
+                    review = Path(temp) / "next.json"
+                    review.write_text(receipt, encoding="utf-8")
+                    decide = ["resume", first["run_id"], *args, "--reviewed-bundle-summary", str(review)]

@@ -14,10 +14,10 @@ Accept: application/json
 ```
 
 The response follows
-[`schemas/support-bundle-0.1.0.schema.json`](../schemas/support-bundle-0.1.0.schema.json)
+[`schemas/support-bundle-0.1.0.schema.json`](reference.md#standalone-json-schemas "support-bundle-0.1.0.schema.json")
 and is versioned as `skill2workflow-support-bundle-0.1.0`. It contains only:
 
-- lifecycle, readiness, SQLite, and scheduler-lease booleans;
+- service lifecycle, storage backend (`sqlite` or `postgres`), readiness and scheduler lease ownership;
 - fixed aggregate workflow, run, dispatch, audit, schedule, uptime, and HTTP
   counters; and
 - the existing `skill2workflow-run-list-0.1.0` projection with at most 100
@@ -28,7 +28,7 @@ input, node-result payloads, connector responses, credential values, raw
 errors, audit event payloads, or request headers. The route is read-only: it
 does not append audit events, does not acquire the scheduler lease, or change run state.
 It remains available while the service is starting, draining, or standby when
-the authenticated SQLite state is readable.
+the configured state backend is readable.
 
 The support-bundle `0.1.0` HTTP matrix is intentionally fixed: newer read-only
 routes such as `audit_consistency`, `recurring_schedule_list`,

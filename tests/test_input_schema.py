@@ -1,12 +1,12 @@
 import json
 import sqlite3
-from contextlib import closing, redirect_stderr, redirect_stdout
-from io import StringIO
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from skill2workflow.cli import main
+from scripts.skill2workflow_testing.service import linear_workflow
+
 from skill2workflow.compiler import validate_workflow, validate_workflow_structured
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.input_schema import (
@@ -15,9 +15,48 @@ from skill2workflow.input_schema import (
     validate_input_schema_contract,
     validate_trigger_input,
 )
+from tests.support.cli import invoke_cli
 
 
 class InputSchemaTests(TestCase):
+    def test_nested_contract_errors_keep_diagnostic_order_and_caller_root(self):
+        schema = {"type": "object", "unknown": None, "properties": {
+            "size": {"type": "string", "maxLength": -1, "minLength": 3},
+            "items": {"type": "array", "items": {"type": "integer", "minimum": True}},
+        }, "required": ["absent"], "additionalProperties": 1}
+        root = ["nodes", 2, "form_schema"]
+        errors = validate_input_schema_contract(schema, path=root)
+        self.assertEqual([(issue["code"], issue["path"][len(root):]) for issue in errors], [
+            ("input_schema_keyword_unsupported", ["unknown"]),
+            ("input_schema_keyword_invalid", ["properties", "size", "maxLength"]),
+            ("input_schema_length_range_invalid", ["properties", "size"]),
+            ("input_schema_keyword_invalid", ["properties", "items", "items", "minimum"]),
+            ("input_schema_required_unknown", ["required"]),
+            ("input_schema_additional_properties_invalid", ["additionalProperties"]),
+        ])
+        self.assertTrue(all(issue["path"][:len(root)] == root for issue in errors))
+
+    def test_nested_input_failure_uses_required_then_closed_properties_then_value_order(self):
+        child = {"type": "object", "properties": {"x/y": {"type": "string", "minLength": 2}},
+                 "required": ["x/y"], "additionalProperties": False}
+        schema = {"type": "object", "properties": {"items": {"type": "array", "items": child}}}
+        for value, code, key in (({"z": 1}, "input_required", "x/y"), ({"x/y": 0, "z": 1}, "input_unknown_property", "z"),
+                                 ({"x/y": "a"}, "input_string_too_short", "x/y")):
+            with self.subTest(code=code), self.assertRaises(InputSchemaValidationError) as refused:
+                validate_trigger_input(schema, {"items": [value, {"x/y": False}]})
+            self.assertEqual((refused.exception.code, refused.exception.path), (code, ["input", "items", 0, key]))
+            self.assertIn("/input/items/0/" + key.replace("/", "~1"), str(refused.exception))
+
+    def test_nested_form_enum_distinguishes_booleans_from_numbers(self):
+        expected = {"checks": [1, {"approved": False}]}
+        schema = {"type": "object", "enum": [expected]}
+        validate_trigger_input(schema, {"checks": [1.0, {"approved": False}]})
+        for rejected in ({"checks": [True, {"approved": False}]}, {"checks": [1, {"approved": 0}]}):
+            with self.subTest(rejected=rejected):
+                with self.assertRaises(InputSchemaValidationError) as caught:
+                    validate_trigger_input(schema, rejected)
+                self.assertEqual(caught.exception.code, "input_enum")
+
     def test_integer_and_number_contracts_compare_large_integer_bounds_exactly(self):
         limit = 10**400 + 7
         for kind in ("integer", "number"):
@@ -68,17 +107,17 @@ class InputSchemaTests(TestCase):
                 payload.write_text(json.dumps({"amount": value}), encoding="utf-8")
                 args = ["preflight", str(path), "--input", str(payload)]
                 for output_format in ("json", "text"):
-                    out, err = StringIO(), StringIO()
-                    with self.subTest(code=expected, output_format=output_format), redirect_stdout(out), redirect_stderr(err):
-                        self.assertEqual(main(args + ["--format", output_format]), expected)
-                    self.assertEqual(err.getvalue(), "")
-                    self.assertNotIn(str(value), out.getvalue())
+                    with self.subTest(code=expected, output_format=output_format):
+                        code, out, err = invoke_cli(*args, "--format", output_format)
+                        self.assertEqual(code, expected)
+                    self.assertEqual(err, "")
+                    self.assertNotIn(str(value), out)
                     if output_format == "json":
-                        report = json.loads(out.getvalue())
+                        report = json.loads(out)
                         self.assertIs(report["ready"], expected == 0)
                         self.assertEqual(report["input"]["error_code"], "input_number_too_large" if expected else None)
                     elif expected:
-                        self.assertIn('Use a number at or below the declared maximum at "/amount".', out.getvalue())
+                        self.assertIn('Use a number at or below the declared maximum at "/amount".', out)
 
     def test_remote_release_preflight_and_trigger_preserve_the_exact_large_integer(self):
         from skill2workflow.service_client import (
@@ -190,7 +229,7 @@ class InputSchemaTests(TestCase):
                 )
 
             self.assertEqual(control.list_runs(), [])
-            with closing(sqlite3.connect(state_dir / "control.sqlite3")) as connection:
+            with closing(sqlite3.connect(state_dir / "state.sqlite3")) as connection:
                 self.assertEqual(
                     connection.execute("select count(*) from trigger_idempotency").fetchone()[0],
                     0,
@@ -263,22 +302,8 @@ def _amount_schema(limit):
 
 
 def _workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_input_contract",
-            "name": "Input contract",
-            "description": "Input contract test fixture",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "end"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "edge_start_end", "from": "start", "to": "end", "condition": None, "label": "next"}
-        ],
-        "input_schema": _input_schema(),
-    }
+    workflow = linear_workflow("workflow_input_contract", "Input contract")
+    workflow["workflow"]["description"] = "Input contract test fixture"
+    workflow["edges"][0]["condition"] = None
+    workflow["input_schema"] = _input_schema()
+    return workflow

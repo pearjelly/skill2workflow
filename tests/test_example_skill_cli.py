@@ -11,6 +11,7 @@ from unittest.mock import patch
 from skill2workflow import cli, example_skills
 from skill2workflow.compiler import compile_ir_to_workflow
 from skill2workflow.parser import parse_skill_text
+from tests.support.review import HTTP_CREDENTIALS, HTTP_SEND, no_calls
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -71,8 +72,7 @@ class ExampleSkillTests(TestCase):
                 self.assertNotIn(b"private-", result.stderr)
 
     def test_required_fields_can_be_repaired_together_from_the_named_preview(self):
-        with TemporaryDirectory() as directory, patch('skill2workflow.connectors._open_http_request') as request, \
-                patch('skill2workflow.connectors._apply_http_credentials') as credentials:
+        with TemporaryDirectory() as directory, no_calls(HTTP_SEND, HTTP_CREDENTIALS):
             parent = Path(directory)
             root, source = parent / 'unused', parent / 'input.json'
             args = ['quickstart', '--example', 'http-action-flow', '--root', str(root), '--dry-run']
@@ -95,8 +95,6 @@ class ExampleSkillTests(TestCase):
                     self.assertNotIn('http_mapping_check=', out.getvalue())
                     self.assertNotIn('private-', out.getvalue())
                 self.assertFalse(root.exists())
-            request.assert_not_called()
-            credentials.assert_not_called()
 
     def test_named_quickstart_uses_the_same_preview_and_refusals_as_the_canonical_skill(self):
         def preview(root, *options):
@@ -105,8 +103,7 @@ class ExampleSkillTests(TestCase):
                 status = cli.main(['quickstart', '--root', str(root), '--dry-run', *options])
             return status, out.getvalue(), err.getvalue()
 
-        with TemporaryDirectory() as directory, patch('skill2workflow.connectors._open_http_request') as request, \
-                patch('skill2workflow.connectors._apply_http_credentials') as credentials:
+        with TemporaryDirectory() as directory, no_calls(HTTP_SEND, HTTP_CREDENTIALS):
             root = Path(directory) / 'workspace'
             for name in example_skills.EXAMPLE_SKILL_NAMES:
                 with self.subTest(name=name):
@@ -124,8 +121,6 @@ class ExampleSkillTests(TestCase):
                                 self.assertEqual((status, json.loads(out)["ready"], err),
                                                  (1 if requires_input else 0, not requires_input, ""))
             self.assertFalse(root.exists())
-            request.assert_not_called()
-            credentials.assert_not_called()
 
     def test_installed_named_http_example_stops_at_approval_with_exact_source_and_dsl(self):
         with TemporaryDirectory() as directory:

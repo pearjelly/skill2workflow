@@ -2,7 +2,7 @@
 
 Loop 43 adds persistent interval scheduling to the authenticated self-hosted service. The contract is `skill2workflow-schedule-0.2.0`, stored in SQLite and executed by the same published-workflow trigger boundary used by CLI and webhook runs. Workflow DSL remains the execution source of truth.
 
-This is the supported single-team, single-state-directory scheduler. It is not a distributed queue and it is not exactly-once delivery.
+The service writes each occurrence and its queued job in the same transaction that advances the schedule cursor. The lease holder's worker pool can run independent occurrences concurrently within the configured worker limit. After takeover, jobs still queued can start under the new lease. Jobs that started execution without a confirmed result become `uncertain` for operator review. A manual `schedule-run-due` invocation returns its results synchronously.
 
 ## Schedule Contract
 
@@ -60,7 +60,50 @@ prefix changes subsequent idempotency keys, so review the consequences and use
 the existing controlled update and recovery procedures. Do not assume an
 external effect did or did not occur merely from a failed dispatch.
 
-The public JSON Schema is [`schemas/recurring-schedule-0.2.0.schema.json`](../schemas/recurring-schedule-0.2.0.schema.json).
+The public JSON Schema, `recurring-schedule-0.2.0.schema.json`, is available in the [standalone schema export](reference.md#standalone-json-schemas).
+
+### Cron calendars
+
+Use `skill2workflow-schedule-0.3.0` for a calendar definition. Supply `cron` and `timezone` in the `schedule` object, omitting `interval_seconds`. All other author-controlled fields and trigger inputs follow the interval contract. For example, `"cron": "15 9 * * MON-FRI", "timezone": "Asia/Shanghai"` runs at 09:15 local time on weekdays. Each expression has five standard fields. Numeric ranges, lists, steps and English weekday/month abbreviations are supported.
+
+The first occurrence is the first matching instant at or after `starts_at`. The durable cursor and occurrence key use UTC. A local time inside a daylight-saving gap fires at the first valid instant after the gap. A repeated local time in a fall-back fold yields two distinct UTC occurrences. Calendar edits preserve the pending occurrence. The new expression controls subsequent occurrences. Redacted responses include `cron`, `timezone` and an `interval_seconds` value of zero.
+
+`jitter_seconds` sets a stable per-schedule delay of up to 59 seconds. The scheduler hashes the schedule ID to select the delay within this range. The stored UTC cursor includes that delay. Editing the jitter shifts the pending cursor by the change in delay.
+
+`concurrency_policy` defaults to `allow`. With `forbid`, an earlier active run skips the new occurrence. With `replace`, the dispatcher requests cancellation of the earlier runs and admits the replacement once all have reached a terminal state. A cancellation still in progress skips that occurrence. Both guarded policies fence an unresolved earlier claim with unknown effects.
+
+The HTTP service waits for the earlier of the next enabled recurring occurrence and the next durable workflow timer, including retry backoff. The worker loop keeps only the earliest indexed deadline from each source in its wakeup heap. Operator edits wake the local scheduler after commit. SQLite normally checks the indexed recurring deadline during lease renewal and the workflow timer deadline during worker maintenance.
+
+On macOS, a service using a unified WAL database and compatible SQLite can watch its workspace with FSEvents. A filesystem hint waits for the writer to finish. In-process timer updates also signal after commit. The heartbeat checks SQLite’s connection-local `data_version` before refreshing both indexed deadlines. Each renewal samples the same version, which recovers a missed notification. A healthy, idle owner makes no deadline-index queries. A commit from another connection can refresh both deadlines even if a logical timer value stayed the same. The database schema and offline JSON archives keep their existing format.
+
+On Linux with a unified SQLite WAL on local ext4, the service watches an owner-only,
+empty `.skill2workflow-timer-notice` file with inotify. A compatible process that
+changes a recurring deadline or a workflow timer signals by closing this file after
+the database transaction. Services sharing the workspace can then refresh their
+deadlines. The file stays in the workspace across service restarts. Older writers,
+raw SQL, and writers that exit after commit but before notification are detected
+during the next successful scheduler lease renewal, normally one third of the lease
+duration. Each renewal performs a SQLite `data_version` read. A quiet trusted owner
+reads neither deadline index.
+
+A recovered SQLite owner can also suspend worker job claims and recovery checks
+after an indexed read confirms that all jobs are terminal. Each unchanged commit
+version keeps this observation valid until the earlier of scheduler lease expiry
+and two scheduler renewal periods after the version read. The usual checks
+resume at that deadline if confirmations stop. This optimization requires room
+for three scheduler renewals within one worker maintenance period. Any queued,
+leased or running job keeps the usual claim and recovery path active.
+
+SQLite standbys, split databases and unsupported mounts or platforms use indexed
+maintenance. A reported queue overflow, replacement of a watched file, or a failed
+macOS writer barrier also restores indexed maintenance. A service restart reconnects
+the watcher. A silent missed hint is reconciled at the next successful lease renewal.
+
+PostgreSQL sends workspace notifications when transactions commit changes to either timer index. With psycopg 3.2.4 or later, each committed renewal of the recurring scheduler lease also sends its expiry through the same channel. While that delivery is current, service and worker maintenance continue with zero idle timer-index reads. The worker bounds confirmation by the lease expiry and by ten seconds on its local monotonic clock.
+
+If the listener disconnects or confirmation expires, maintenance resumes both index checks. On reconnect the worker subscribes before reading both deadlines. A fresh lease notification after a delivery gap also prompts a read of both indexes. Older drivers retain the maintenance checks throughout.
+
+The [standalone schema export](reference.md#standalone-json-schemas) includes `recurring-schedule-0.3.0.schema.json`.
 
 ## Missed-run Policy
 
@@ -92,7 +135,9 @@ the trigger request. A stable alias is still resolved at trigger admission;
 use an exact version when an occurrence must target that version.
 
 After acquiring the scheduler lease and before admitting new work, the service
-or manual runner moves leftover `claimed` records to `uncertain`. This includes
+or manual runner moves previously started and historical unconfirmed claims to
+`uncertain`. The service can resume a queued occurrence whose durable job has
+not yet started. Recovery of an unconfirmed execution includes
 records whose individual claim expiry is later than the former owner's global
 lease. They are not retried automatically because the external effect might
 already have happened. Inspect workflow and provider evidence before taking a
@@ -122,6 +167,10 @@ restart recovery into one unbounded lease-held write or unbounded source read.
 The `uncertain` transition never authorizes an automatic retry.
 
 This design suppresses duplicate claims in one SQLite state directory, but it is not exactly-once. A crash can leave execution outcome uncertain, and a downstream system can still accept a duplicate if an operator retries. Use provider-native idempotency for effectful connectors and treat `schedule-dispatches` as the recovery ledger.
+
+## Failed dispatches
+
+`skill2workflow schedule-dispatches --state-dir STATE --dead-letters` lists the newest 100 unacknowledged trigger failures. Use `--schedule-id` and `--limit` to narrow the list. After reviewing a failure, `skill2workflow schedule-dispatches --state-dir STATE --acknowledge DISPATCH_ID` stores the acknowledgement timestamp. The original failure remains visible in the dispatch ledger.
 
 ## SQLite Lease And Standby
 
@@ -224,11 +273,9 @@ Unadmitted claims are conservatively recorded as `uncertain` when possible.
 These checks are not atomic with external requests: a previously admitted
 request can still start or finish after lease loss and can have provider effects.
 
-The long-running service scheduler applies the same fixed `1` through `100`
-batch boundary on every polling pass. A larger due backlog remains eligible
-for the next pass, so claim memory and side-effect admission stay bounded
-without changing the CLI's complete-batch compatibility when `--max-items` is
-omitted.
+The long-running service scheduler admits up to 100 due recurring occurrences
+per dispatch batch. Remaining due occurrences stay eligible for the next batch.
+The CLI processes the complete due set when `--max-items` is omitted.
 
 ## Workflow Deadline Sweep
 
@@ -389,7 +436,7 @@ PYTHONPATH=src python3 -m skill2workflow.cli schedule-run-due \
   --now 2026-08-11T00:00:00Z
 ```
 
-The legacy `skill2workflow-schedule-0.1.0` format remains a local one-shot JSON schedule for evaluation and compatibility. Each one-shot document is capped at a fixed 2 MiB UTF-8 envelope on save and every read path; an oversized or growing file fails closed before JSON normalization. The long-running service dispatches only the durable `0.2.0` SQLite contract.
+The legacy `skill2workflow-schedule-0.1.0` format remains a local one-shot JSON schedule for evaluation and compatibility. Each one-shot document is capped at a fixed 2 MiB UTF-8 envelope on save and every read path; an oversized or growing file fails closed before JSON normalization. The long-running service dispatches the durable interval and calendar SQLite contracts.
 
 New recurring definitions, including remote creates, reject an id already
 occupied by a one-shot file, even if that file is corrupt or a dangling
@@ -425,4 +472,4 @@ The smoke starts and stops real authenticated service processes and proves recur
 
 ## Deferred Boundaries
 
-Loop 43 does not add cron expressions, calendars, time-zone daylight-saving rules, distributed queues, network-filesystem locking, multi-tenant scheduler isolation, automatic retry of uncertain effects, dispatch retention, or exactly-once execution. Backup/restore, schema migration, bounded observability, and offline terminal-record retention are documented separately; automatic retention scheduling and broader fault-drill evidence remain Production Baseline work.
+Loop 43 does not add distributed queues, network-filesystem locking, multi-tenant scheduler isolation, automatic retry of uncertain effects, dispatch retention, or exactly-once execution. Backup/restore, schema migration, bounded observability, and offline terminal-record retention are documented separately; automatic retention scheduling and broader fault-drill evidence remain Production Baseline work.

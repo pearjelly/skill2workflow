@@ -3,14 +3,13 @@
 import json
 from collections import deque
 
-from ._gate_evidence import bounded_text, declared_nodes, saved_events
+from ._gate_evidence import TERMINAL_EVENTS, bounded_text, declared_nodes, saved_events
+from .models import RUN_STATES
 from ._operator_text import operator_text
 
 
 _INVALID = "gate history unavailable: inconsistent or unsupported saved evidence"
 _LIMIT = "gate history exceeds the local review limit"
-_STOP = {"run_cancelled": "cancelled", "run_failed": "failed", "run_interrupted": "interrupted",
-         "run_completed": "completed"}
 _PAGE_SIZE = 10
 
 
@@ -19,7 +18,7 @@ def build_gate_history(state, before=None):
     events = saved_events(state, _INVALID, _LIMIT)
     nodes = declared_nodes(state, _INVALID, _LIMIT)
     run_status, current = state.get("status"), state.get("current_node")
-    if (run_status not in ("created", "running", "waiting", *_STOP.values())
+    if (run_status not in RUN_STATES
             or not isinstance(current, str) or current not in nodes
             or (before is not None and (type(before) is not int or not 1 <= before <= 10**9))):
         raise ValueError(_INVALID)
@@ -55,8 +54,8 @@ def build_gate_history(state, before=None):
             if pending != (seq - 1, key) or type(event.get("approved")) is not bool:
                 raise ValueError(_INVALID)
             record("approved" if event["approved"] else "rejected", seq)
-        elif tag in _STOP:
-            if seq != len(events) or _STOP[tag] != run_status or current != key:
+        elif tag in TERMINAL_EVENTS:
+            if seq != len(events) or TERMINAL_EVENTS[tag] != run_status or current != key:
                 raise ValueError(_INVALID)
             if pending is not None:
                 if key != pending[1] or tag == "run_completed":

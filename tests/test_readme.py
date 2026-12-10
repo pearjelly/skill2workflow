@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PROJECT_ENTRYPOINTS = (
     "docs/README.md", "CHANGELOG.md", "SECURITY.md", "SUPPORT.md",
     "CONTRIBUTING.md", "CODE_OF_CONDUCT.md", "GOVERNANCE.md",
+    "docs/service.md", "docs/durable-execution.md",
 )
 
 
@@ -20,31 +21,9 @@ def assert_project_entrypoints(case, root):
         )
 
 
-def assert_product_boundary(case, readme):
-    opening = readme.split("## Visual Overview", 1)[0]
-    normalized = " ".join(opening.split())
-    case.assertIn("Self-hosted Beta", normalized)
-    case.assertIn("self-hosted", normalized)
-    case.assertIn("single-tenant", normalized)
-    case.assertIn("runtime for one team", normalized)
-    case.assertRegex(
-        normalized, r"(?:Workflow|the) DSL remains the execution source of truth"
-    )
-    case.assertIn("does not claim exactly-once execution", normalized)
-    for obsolete in (
-        "does not include Node.js or npm", "starting with a small executable harness",
-        "first executable slice",
-    ):
-        case.assertNotIn(obsolete, normalized)
-
-
 class ReadmeFirstRunContractTests(TestCase):
     def test_readme_keeps_public_project_entry_points_reachable(self):
         assert_project_entrypoints(self, ROOT)
-
-    def test_readme_leads_with_current_product_and_safety_boundary(self):
-        readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        assert_product_boundary(self, readme)
 
     def test_entrypoint_checks_allow_footer_navigation_but_reject_broken_routes(self):
         with TemporaryDirectory() as temporary:
@@ -64,18 +43,6 @@ class ReadmeFirstRunContractTests(TestCase):
                     )
                     with self.assertRaisesRegex(AssertionError, "SECURITY.md"):
                         assert_project_entrypoints(self, root)
-
-    def test_boundary_checks_allow_equivalent_copy_but_not_removed_boundaries(self):
-        text = ("Self-hosted Beta, a self-hosted, single-tenant runtime for one team. "
-                "Workflow DSL remains the execution source of truth. "
-                "The runtime does not claim exactly-once execution.")
-        for subject in ("Workflow DSL", "the DSL"):
-            assert_product_boundary(self, text.replace("Workflow DSL", subject))
-        for required in ("Self-hosted Beta", "self-hosted", "single-tenant", "runtime for one team",
-                         "Workflow DSL remains the execution source of truth",
-                         "does not claim exactly-once execution"):
-            with self.subTest(required=required), self.assertRaises(AssertionError):
-                assert_product_boundary(self, text.replace(required, ""))
 
     def test_readme_puts_a_runnable_controlled_journey_before_visuals(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")

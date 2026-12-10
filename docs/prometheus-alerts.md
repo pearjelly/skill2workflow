@@ -23,8 +23,8 @@ The rules intentionally use only the service's fixed labels:
 - `Skill2WorkflowUncertainDispatch` fires when durable dispatch evidence reports
   an uncertain external outcome. Operators must follow the recovery procedure;
   the alert is not permission to replay the task.
-- `Skill2WorkflowBusinessRequestSaturation` fires when all 16 fixed request
-  admission slots remain occupied for five minutes.
+- `Skill2WorkflowBusinessRequestSaturation` fires when at least 16 business requests
+  remain in flight for five minutes.
 - `Skill2WorkflowDeadlineSweepBacklog` fires on the lease owner after one
   minute with more than one batch of due runs, or with due runs and no
   successful sweep for over ten seconds. Check the due count, sweep age,
@@ -43,9 +43,8 @@ unknown external outcome; use the documented dispatch inspection and operator
 retry semantics before taking any business action. The rule file contains no
 credentials, workflow values, run identifiers, or provider payloads.
 
-The fixed request-admission threshold is 16, matching
-`MAX_CONCURRENT_BUSINESS_REQUESTS`. If a future compatible release changes that
-constant, update this starter pack and its operator review together.
+The starter concurrency threshold is 16. Tune it to typical execution times and
+observed request pressure for your deployment.
 The deadline backlog threshold matches the 256-run sweep batch; adjust the
 alert duration for the deployment without treating it as a per-run SLA.
 

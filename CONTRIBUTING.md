@@ -110,16 +110,19 @@ optional first-page consistency checks with historical compatibility.
 
 Requirements:
 
-- Python 3.9 or newer
+- Python 3.10 or newer
+- Node 22.12+ and npm for preparing the workspace from source
 - Git
 - A shell that can run the commands below
 
-This bootstrap harness intentionally uses the Python standard library for runtime code. No runtime dependency install is required for tests.
+Install the pinned runtime wheels into a virtual environment with
+`python -m pip install --require-hashes -r requirements-runtime.txt` before running tests. Prepare the source workspace once with
+`python scripts/workspace_assets.py` for the full suite and local package builds.
 
 Development checks run separately from the runtime matrix. Use Python 3.10+
 to install `requirements-dev.txt`, then run `ruff check src scripts tests` and
 `mypy`. The latter checks parser, compiler, executor and connectors against the
-Python 3.9 target, including unannotated function bodies. Shared `TypedDict`
+Python 3.10 target, including unannotated function bodies. Shared `TypedDict`
 contracts in `models.py` describe Skill IR, Workflow DSL and RunState; JSON
 extension maps remain dynamic and runtime validation stays authoritative.
 Ruff enables E/F/B rules. Long serialized protocol/example lines are exempt
@@ -127,11 +130,16 @@ from E501; checkout bootstrappers have scoped E402 exceptions. Exact test
 callback reads with iteration-scoped lifetimes carry local B023 explanations.
 Do not expand those exceptions to runtime callbacks or undefined-name checks.
 Run `PYTHONPATH=src python -m unittest tests.test_schema_conformance -v` in that
-development environment when changing DSL fields. The dependency-free suite
-skips this optional-tool check if jsonschema is absent; CI's development job
+development environment when changing DSL fields. The runtime-only installation
+skips this optional-tool check when jsonschema is absent. CI's development job
 installs it and always executes the conformance cases.
 
-The full suite also builds and tests an installed wheel. If you are working
+Use `PYTHONPATH=src python scripts/test_suite.py --workers 4` for isolated parallel unit tests.
+CI partitions each interpreter’s discovered modules across two runners. To repeat one partition locally, append `--shard 1 2` or `--shard 2 2`. A separate job merges both Python 3.14 coverage files before comparing branch counts.
+`python scripts/refactor_gates.py --coverage REPORT.json` compares those counts
+with the pre-refactor baseline. Add `--require-size` to enforce the delivery-size gates.
+
+Run the installed wheel journey with `PYTHONPATH=src python -m unittest tests.e2e.test_installed_quickstart`. If you are working
 offline, [prepare and check the two build-tool wheels](docs/release-artifact-qualification.md#check-build-tools-before-an-offline-run)
 before starting discovery; the nested Quickstart test uses the same local files.
 
@@ -150,8 +158,9 @@ Connector/credential helper imports needed for HTTP declaration validation
 remain; this is not a new sandbox or a no-network-library guarantee.
 Tests also cover known file refusals, real execution after partial loading and
 CLI-level patches before/after the transition. All nine startup cases are
-required against the installed wheel. Keep the real per-command installed help checks in package
-qualification; do not replace them with cached output or relax their deadlines.
+required against the installed wheel. Package qualification invokes the installed
+entry point for every required command's help in one isolated interpreter.
+Top-level help and version also run through the installed console executable.
 
 CLI validation regressions in `tests.test_cli` also run against the installed
 wheel. Decoded non-object roots must produce `workflow_not_object` without
@@ -380,15 +389,27 @@ of the cause. Keep the unredacted failure log private.
 See [private diagnostics](docs/production-baseline-evidence.md#private-unit-test-failure-diagnostics);
 the option does not reduce the suite or extend its budgets.
 
-Editor renderer/export changes also run the dependency-free JavaScript behavior
-tests with Node.js (development only, not a Python runtime dependency). Graph
-export tests use the real bundled LiteGraph and invoke the Python write-back CLI:
+For a source checkout, prepare the workspace once with Node 22.12+ and the
+active Python runtime environment. The command installs the frontend lockfile,
+generates API types, runs the frontend tests and type checker, builds the Vite
+assets and checks their SHA-256 fingerprints.
 
-```bash
-node --test tests/test_*.cjs
+```sh
+python scripts/workspace_assets.py
 ```
 
-The release artifact CI job runs these checks alongside wheel qualification.
+A populated npm cache supports `python scripts/workspace_assets.py --offline`;
+set `npm_config_cache` to select a specific cache. Start the static preview or
+build wheels and source distributions after preparation. A wheel or published
+sdist already carries the workspace and supports offline Python installation.
+After an intentional frontend change, `npm run build --prefix web` refreshes
+the release fingerprints. Review them with the source change and run
+`npm run verify --prefix web`. CI builds the bundles from the current revision
+and compares every released byte in the installed workspace.
+See the [installed workspace guide](docs/installed-ui.md).
+Use the [standalone contract export](docs/reference.md#standalone-json-schemas)
+to inspect versioned response schemas. Run `python scripts/export_contracts.py`
+to refresh the tracked contract fingerprints after an intentional model change.
 
 Documentation tests protect the product/safety boundary and real, bounded
 navigation paths, not one exact README phrase or the position of community
@@ -437,10 +458,9 @@ and the release artifact's strict public-member allowlist.
 These module tests do not launch a browser. For native input, focus and
 download behavior, use the [real-browser HTTP draft check](#real-browser-http-draft-check).
 
-CI repeats the full release-relevant checks on Python 3.9 and 3.14, covering
-the supported floor and the primary runtime baseline. The Python 3.9 matrix
-entry and release preflight use Ubuntu 24.04 because `setup-python` does not
-provide Python 3.9 for Ubuntu 26.04; Python 3.14 continues on `ubuntu-latest`.
+CI runs core tests on Python 3.10, 3.12 and 3.14. The supported floor uses
+Ubuntu 24.04. The artifact job runs the installed quickstart and reuses its
+qualified wheel environment for the remaining installed CLI and UI drills.
 Each matrix entry also
 runs the security-boundary, observability, and service restart-continuity
 smokes, while a dedicated Python 3.14 job runs the backup, migration,
@@ -453,8 +473,8 @@ endpoints.
 Use a real interpreter for the supported floor, not only an AST grammar check:
 
 ```bash
-PYTHONPATH=src python3.9 -m unittest discover -s tests -v
-python3.9 scripts/quickstart_smoke.py --work-dir /tmp/skill2workflow-python39-quickstart --package-diagnostics
+PYTHONPATH=src python3.10 -m unittest discover -s tests -v
+python3.10 scripts/quickstart_smoke.py --work-dir /tmp/skill2workflow-python310-quickstart --package-diagnostics
 ```
 
 Use a fresh dedicated work directory and protect the optional private diagnostics.
@@ -480,13 +500,11 @@ documented [frontmatter subset](docs/skill-input-boundary.md#frontmatter-identit
 is not full YAML support; do not add constructors, alias resolution or a runtime
 dependency as an incidental parser fix.
 
-Run `tests.test_skill_compile_diagnostics` and
-`node --test tests/test_skill_compile_recovery.cjs` for safe refusal wording,
-legacy/opt-in boundaries, draft retention and stale-request fencing. The
-installed package gate requires 30 CLI/API recovery cases, including 12
-diagnostic checks, two legacy checks and 11 CLI checks; the artifact CI
-also requires real installed reports rendered through the served editor and
-pinned vendor modules, not source markers:
+Run `tests.test_skill_compile_diagnostics` and `npm test --prefix web` for compiler
+diagnostics and the editor’s source and input handling. The installed package
+gate exercises 30 CLI/API recovery cases, including 12 diagnostic checks,
+two legacy checks and 11 CLI checks. To check the installed JavaScript
+bundle alongside these cases, run
 
 ```bash
 python3 scripts/skill_compile_recovery_smoke.py --executable /path/to/installed/skill2workflow --browser-module-tests
@@ -495,12 +513,10 @@ python3 scripts/skill_compile_recovery_smoke.py --executable /path/to/installed/
 Node is development qualification only, not a runtime dependency. Keep error
 evidence source-free and preserve the library's fixed `ValueError` text.
 
-Editor raw-JSON admission also requires the full ownership and HTTP-inspector
-Node suites against installed module bytes. Keep duplicate-key detection scoped
-per object, escape-equivalent name equality, string-token safety, iterative deep
-containers, stale failure fencing and pending-edit download refusal. Do not
-replace or weaken the existing numeric precision scan or prototype-key rules;
-legitimate unique-key examples must still round-trip unchanged.
+The native workspace keeps raw JSON text until submission. Cover duplicate
+and escape-equivalent keys, prototype-shaped keys, large integers, decimals
+and negative zero when changing the parser. The HTTP precision test exercises
+the same input across preflight, release and trigger requests.
 
 Versioned Skill iteration is covered by `tests.test_skill_workflow_version` and
 the installed-only package gate. Run the full synthetic two-version journey:
@@ -519,16 +535,6 @@ Run `tests.test_bundle_service_release` for the portable-archive handoff to an
 authenticated service. Installed qualification exercises archive replacement,
 both review pins, service policy, DSL transport bounds and immutable publication
 against loopback fixtures; it needs no external service or credentials.
-
-Run `node --test tests/test_draft_load_ownership.cjs` for latest-intent import
-ownership, cross-source cancellation, edit/snapshot fencing, fallback suppression
-and fixed JSON recovery. The existing installed
-`scripts/skill_compile_recovery_smoke.py --executable … --browser-module-tests`
-qualification now requires both recovery and ownership suites against the actual
-served app/vendor modules. That flag remains mandatory in artifact CI; Node is
-development-only and ordinary Python installation remains unchanged. The Python
-gate test verifies both suites are required without adding Node to the unit-suite
-requirements.
 
 Run `python3 scripts/preflight_input_boundary_smoke.py` for canonical trigger-
 input admission parity. Its `--executable /path/to/installed/skill2workflow`
@@ -568,8 +574,8 @@ python3 scripts/reproducible_build.py --work-dir /tmp/skill2workflow-reproducibl
 
 The same run emits `release-artifact-manifest.json` and
 `release-artifact-sbom.json`, public value-free archive/member integrity and
-SPDX inventory companions for release review. The dedicated CI artifact gate
-repeats this package qualification on Python 3.14.
+SPDX inventory companions for release review. The CI artifact gate requires both
+parts of the Python 3.14 qualification to pass on the same wheel.
 
 For a packaged data change, record the new complete layout in
 `scripts/release_manifest.py` and run `tests.test_release_manifest`.
@@ -613,7 +619,8 @@ mocked checks do not replace the installed container exercise.
 The dedicated Linux CI job runs the same drill. See the
 [Docker self-hosting guide](docs/docker-self-host.md) for deployment commands.
 
-To reproduce the production-boundary CI drills locally:
+CI runs the security, observability and service boundary drills through its
+unittest shards. Run any of the drills directly when investigating a failure.
 
 ```bash
 python3 scripts/security_boundary_smoke.py --work-dir /tmp/skill2workflow-security-ci
@@ -758,7 +765,7 @@ PYTHONPATH=src python3 -m unittest tests.test_interrupted_recovery tests.test_in
 python3 scripts/interrupted_recovery_smoke.py --work-dir /tmp/skill2workflow-interrupted-loop49
 ```
 
-Open the web editor:
+Open the web editor after the one-time workspace preparation above:
 
 ```bash
 python3 -m http.server 4173
@@ -782,101 +789,23 @@ Then visit:
 http://localhost:4173/web/control.html
 ```
 
-### Real-browser HTTP draft check
+### Installed browser qualification
 
-Run this optional check from the checkout with the Python from a virtual
-environment containing the candidate wheel (not an editable install).
-Provision Playwright CLI and its Chrome browser first (see
-`playwright-cli install-browser --help`); this was tested with
-`@playwright/cli` 0.1.25. Neither is a package or unit-test dependency.
+Build and install the candidate wheel into an isolated virtual environment.
+From the checkout, install the pinned development tools, launch the packaged
+UI on an ephemeral loopback port and exercise the offline editor in Chromium.
 
 ```bash
-/path/to/wheel-venv/bin/python -I scripts/editor_http_browser_smoke.py
+npm ci --prefix web
+web/node_modules/.bin/playwright-cli install-browser chrome
+/path/to/wheel-venv/bin/python -I scripts/editor_http_browser_smoke.py --playwright-cli web/node_modules/.bin/playwright-cli --bundle-handoff
 ```
 
-Use `--playwright-cli /path/to/playwright-cli` if it isn't on PATH, or
-`--headed` to watch. The check loads the installed Sales Follow-Up example on
-an ephemeral loopback port. It focuses the missing URL by keyboard, fills
-and clears it without blurring, and discards an unfinished form both before
-and after the URL is configured. It checks keyboard focus, blocked and ready
-preflight results, and both downloaded DSL/graph pairs against the expected workflow.
-It runs the installed `write-back --check-export` on each pair against the
-original DSL. Pairing the corrected graph with the older DSL is refused, as
-is a separate copy of the graph with one input disconnected from its link.
-The browser also opens that disconnected copy, checks the local refusal at
-390, 640 and 1280 pixels, saves a recovery graph, reconnects missing ports
-by keyboard, and verifies the repaired downloads with the installed CLI.
-It rejects unexpected page HTTP requests, uses no service credentials, and closes
-only its own browser session. A mixed action/assertion draft checks that a
-picker choice previews the assertion's source without leaving the action,
-Tab and Enter reach its read-only endpoint with the correct source location
-in Chrome's accessibility tree even after previewing another request,
-and that repairing the action leaves the read-only assertion as the target.
-The same check opens a sparse gate graph that the CLI refuses as a review
-artifact. The inspector must show the inherited approval prompt and node
-timeout, and graph downloads from both before and after selecting the gate
-must agree with the saved DSL.
-It also checks that a missing workflow label is restored on download and a
-conflicting version cannot replace an edited approval. A legacy gate with
-only an instruction is saved first without edits, then with its first
-approval prompt. The installed CLI checks the two downloads agree and the
-browser reopens the graph with both fields intact. A separate draft checks a
-query mapping: pressing Enter on **Inspect** must select the second mapping's
-source in the read-only inspector, editing the input must clear the result,
-and checking the corrected declaration must pass. The smoke also imports a
-graph with a different mapping: the installed export-pair check must reject
-its recovery download, locate the mapping in both files with
-`--explain-mismatch`, and accept the repaired graph while keeping its URL edit.
-It separately checks a graph with two conflicting connectors. The CLI must
-reject the recovery graph's credential handle and the partially repaired
-graph's assertion criterion, then accept the final pair with the URL edit intact.
-For a legacy graph that shows zero retries while the HTTP action inherits two,
-the CLI must reject the recovery graph and accept the separate cleaned download,
-with no change to the saved DSL, layout or open draft.
-The browser also selects an HTTP node with a malformed deadline and exact
-numeric text in its retry fields. Selection must not repair the deadline;
-after an explicit correction, the installed CLI must verify the downloaded pair.
-The smoke compares the visible retry limit and inherited delay with
-`skill2workflow explain` on the downloaded DSL. Entering zero, clearing the
-count and leaving an unfinished edit must update the preview without sending
-the request or inserting inherited values into the saved workflow.
-Fixing the missing HTTP
-URL must clear its notice without changing either approval field. Success prints JSON
-with `"real_browser": true`, `"verified_choice_preview": true`, `"verified_approval_handoff": true`,
-`"verified_workflow_header": true`, `"verified_first_approval_prompt": true`,
-`"verified_mapping_review": true`, `"verified_mapping_handoff": true`, `"verified_connector_handoff": true`,
-`"verified_retry_handoff": true`, `"verified_retry_preview": true`,
-`"verified_export_pairs": 2` for the original and corrected HTTP drafts,
-and `"verified_port_repair": true` for the reconnected downloads.
-
-`"verified_example_input": true` checks that the installed CLI's exported
-sample yields the same HTTP report in the editor and on the command line.
-`"verified_canvas_capacity": true` checks that a 997-step Skill reaches the
-1,000-node canvas boundary, exports both DSL and graph, and survives a
-refused 1,001-node import. The CLI independently validates the larger DSL
-and verifies write-back of the accepted graph. Keep step and link wiring
-linear: run `tests.test_authoring_scale` and `node --test tests/test_graph_projection_scale.cjs`.
-`"verified_input_parity": true` compares all three input-check profiles and
-a blocked bound against the installed CLI using the downloaded DSL and the
-same raw 310-digit integer. The keyboard-opened file picker stages a local
-fixture; both CLI `--input` and `--input-stdin` must reproduce the report.
-Repeated fields or malformed text must be reported in the browser without
-submitting the input or overwriting a previously loaded object.
-
-The same browser also exercises the packaged public assets on a plain
-loopback Python static server. Compiling a selected Skill, validating or
-saving DSL, and checking input, mappings or HTTP requests must produce **zero
-POSTs** at that server. Both DSL downloads must be labeled **local checks**,
-never a compiler-backed result. The
-installed CLI must validate both downloads and distinguish the original
-blocked request from the corrected one. Success reports
-`"verified_static_handoff": true` and `"static_helper_posts": 0`.
-
-Add `--bundle-handoff` to exercise receipt and repair: create a Bundle,
-pin its archive digest, export its DSL, load that file through **Load JSON**,
-and package the browser's corrected download. The comparison must name just
-the edited HTTP node; the final HTTP check uses the candidate archive digest
-from that comparison. Success also reports `"verified_bundle_handoff": true`.
+The browser imports a workflow, checks two input preflights, edits an HTTP
+action, inserts a node and reroutes its transition. It downloads three DSL
+and LiteGraph pairs. The installed CLI checks their wiring, writes the edited
+graph back, validates the result and, with `--bundle-handoff`, packs and reviews
+the final candidate. See [the installed workspace guide](docs/installed-ui.md).
 
 ## Contribution Lanes
 

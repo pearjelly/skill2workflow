@@ -9,18 +9,30 @@ permissions:
 
 jobs:
   test:
-    name: test (Python ${{ matrix.python-version }})
+    needs: workspace-assets
+    name: test (Python ${{ matrix.python-version }}, shard ${{ matrix.shard }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      PYTHONFAULTHANDLER: "1"
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.14"]
+        python-version: ["3.10", "3.12", "3.14"]
+        shard: [1, 2]
         include:
-          # Python 3.9 has no setup-python build for Ubuntu 26.04.
-          - python-version: "3.9"
+          - python-version: "3.12"
+            os: ubuntu-latest
+          - python-version: "3.10"
             os: ubuntu-24.04
+          - python-version: "3.10"
+            shard: 2
+            os: ubuntu-24.04
+            start_method_arg: --start-method=spawn
           - python-version: "3.14"
+            os: ubuntu-latest
+          - python-version: "3.14"
+            shard: 3
             os: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -29,17 +41,68 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: ${{ matrix.python-version }}
-      - run: PYTHONPATH=src python -m unittest discover -s tests -v
-      - run: python scripts/skill_corpus_benchmark.py --min-accuracy 1 --max-false-human-gates 0 --min-enforced-ratio 0.25
-      - run: python -m py_compile src/skill2workflow/*.py
-      - run: python scripts/package_smoke.py --work-dir /tmp/skill2workflow-package-smoke
-      - run: python scripts/security_boundary_smoke.py --work-dir /tmp/skill2workflow-security-ci
-      - run: python scripts/observability_smoke.py --work-dir /tmp/skill2workflow-observability-ci
-      - run: python scripts/observability_rules_smoke.py
-      - run: python scripts/observability_dashboard_smoke.py
-      - run: python scripts/service_boundary_smoke.py --work-dir /tmp/skill2workflow-service-boundary-ci
-      - run: python scripts/secret_hygiene.py examples/workflows
-      - run: python scripts/secret_hygiene.py --repository-root .
+      - run: python -m pip install --require-hashes -r requirements-runtime.txt
+      - run: python -m pip install -r requirements-dev.txt
+      - uses: ./.github/actions/checkout-workspace
+      - if: matrix.python-version != '3.14'
+        run: PYTHONPATH=src python scripts/test_suite.py --workers 4 --shard ${{ matrix.shard }} 2 ${{ matrix.start_method_arg }}
+      - if: matrix.python-version == '3.14'
+        name: Unit tests and branch coverage
+        env:
+          PYTHONPATH: src
+          COVERAGE_FILE: ${{ runner.temp }}/branch-coverage
+        run: |
+          python -m pip install '.[otel,oidc,postgres]'
+          python scripts/test_suite.py --workers 4 --shard ${{ matrix.shard }} 3 --coverage-file "$COVERAGE_FILE"
+          python -m coverage combine "${{ runner.temp }}"
+          mv "$COVERAGE_FILE" "$COVERAGE_FILE.${{ matrix.shard }}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: matrix.python-version == '3.14'
+        with:
+          name: branch-data-${{ matrix.shard }}
+          path: ${{ runner.temp }}/branch-coverage.${{ matrix.shard }}
+          if-no-files-found: error
+          retention-days: 1
+      - if: matrix.shard == 1
+        name: Skill corpus and source compilation
+        run: |
+          python scripts/skill_corpus_benchmark.py --min-accuracy 1 --max-false-human-gates 0 --min-enforced-ratio 0.25
+          python -m compileall -q src/skill2workflow
+      - if: matrix.shard == 2
+        name: Observability assets and repository hygiene
+        run: |
+          python scripts/observability_rules_smoke.py
+          python scripts/observability_dashboard_smoke.py
+          python scripts/secret_hygiene.py examples/workflows
+          python scripts/secret_hygiene.py --repository-root .
+
+  branch-coverage:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: branch-data-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/shards
+      - run: python -m pip install "$(grep '^coverage==' requirements-dev.txt)"
+      - name: Verify combined branch coverage against the baseline
+        env:
+          COVERAGE_FILE: ${{ runner.temp }}/branch-coverage
+        run: |
+          test -s "${{ runner.temp }}/shards/branch-coverage.1"
+          test -s "${{ runner.temp }}/shards/branch-coverage.2"
+          test -s "${{ runner.temp }}/shards/branch-coverage.3"
+          python -m coverage combine "${{ runner.temp }}/shards"
+          python -m coverage json -o "${{ runner.temp }}/branches.json"
+          python scripts/refactor_gates.py --coverage "${{ runner.temp }}/branches.json"
 
   code-quality:
     name: lint and core types
@@ -52,10 +115,57 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.14"
+      - run: python -m pip install --require-hashes -r requirements-runtime.txt
       - run: python -m pip install -r requirements-dev.txt
       - run: ruff check src scripts tests
       - run: mypy
+      - name: Verify and export the versioned standalone contracts
+        run: python scripts/export_contracts.py --verify-before-export --output-directory "${{ runner.temp }}/public-contracts"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: skill2workflow-openapi
+          path: ${{ runner.temp }}/public-contracts/openapi.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: skill2workflow-contracts
+          path: ${{ runner.temp }}/public-contracts/
+          if-no-files-found: error
       - run: PYTHONPATH=src python -m unittest tests.test_schema_conformance -v
+
+  integrations:
+    needs: workspace-assets
+    name: PostgreSQL failover, OIDC and traced crash recovery
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: workflow_test
+          POSTGRES_USER: workflow_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      HALFBEAK_TEST_POSTGRES_DSN: postgresql://workflow_test@127.0.0.1/workflow_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --require-hashes -r requirements-runtime.txt
+      - uses: ./.github/actions/checkout-workspace
+      - run: python -m pip install '.[postgres,otel,oidc]'
+      - run: >-
+          python -m unittest -v tests.test_postgres_jobs tests.test_postgres_timer_notifications tests.test_timer_job_recovery
+          tests.test_api_access tests.test_trace_context tests.e2e.test_assisted_workflow tests.e2e.test_checkpoint_recovery
+          tests.test_service_schedule_jobs.ServiceScheduleJobTests.test_postgres_workers_execute_independent_cron_jobs
+          tests.test_service_schedule_jobs.ServiceScheduleJobTests.test_postgres_new_scheduler_resumes_only_the_never_started_job
+          tests.test_service_schedule_jobs.ServiceScheduleJobTests.test_listening_postgres_standby_takes_over_an_existing_queued_job
 
   systemd-verify:
     name: systemd unit verification
@@ -68,9 +178,11 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.14"
+      - run: python -m pip install --require-hashes -r requirements-runtime.txt
       - run: python scripts/systemd_service_smoke.py --work-dir /tmp/skill2workflow-systemd-service-ci --systemd-analyze-verify
 
   docker-service:
+    needs: workspace-assets
     name: single-service Docker verification
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -78,7 +190,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/checkout-workspace
       - run: python3 scripts/docker_service_smoke.py
+        env:
+          S2W_PREPARED_WORKSPACE: "1"
 
   operational-gates:
     name: recovery and state-safety gates
@@ -91,6 +206,7 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.14"
+      - run: python -m pip install --require-hashes -r requirements-runtime.txt
       - run: python scripts/backup_restore_smoke.py --work-dir /tmp/skill2workflow-backup-ci
       - run: python scripts/state_upgrade_smoke.py --work-dir /tmp/skill2workflow-state-upgrade-ci
       - run: python scripts/retention_smoke.py --work-dir /tmp/skill2workflow-retention-ci
@@ -102,6 +218,7 @@ jobs:
       - run: python scripts/service_soak_smoke.py --work-dir /tmp/skill2workflow-service-soak-ci --cycles 3 --triggers-per-cycle 6
 
   user-journey-gates:
+    needs: workspace-assets
     name: local user journey gates
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -112,15 +229,55 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.14"
+      - run: python -m pip install --require-hashes -r requirements-runtime.txt
+      - uses: ./.github/actions/checkout-workspace
       - run: python scripts/pilot_playbook_smoke.py --work-dir /tmp/skill2workflow-pilot-ci
       - run: python scripts/pilot_scenario_pack_smoke.py --work-dir /tmp/skill2workflow-pilot-pack-ci
       - run: python scripts/external_connector_smoke.py --work-dir /tmp/skill2workflow-external-connector-ci
-      - run: python scripts/quickstart_smoke.py --work-dir /tmp/skill2workflow-quickstart-ci
       - run: python scripts/authoring_delivery_smoke.py --work-dir /tmp/skill2workflow-authoring-delivery-ci
       - run: python scripts/skill_version_smoke.py
 
-  artifact-gates:
-    name: release artifact gates
+  workspace-assets:
+    name: offline workspace build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --prefix web --no-audit --no-fund
+      - run: npm run bundle:verify --prefix web
+      - name: Verify remaining tracked browser assets
+        run: |
+          git diff --exit-code -- web/assets
+          test -z "$(git ls-files --others --exclude-standard -- web/assets)"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: workspace-${{ github.sha }}
+          path: |
+            web/assets/workspace.js
+            web/assets/vendor.js
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  artifact-qualification:
+    name: release wheel ${{ matrix.checks }}
+    needs: reproducibility
+    strategy:
+      fail-fast: false
+      matrix:
+        checks: [runtime, operator]
+        include:
+          - checks: runtime
+            receipt: package/qualification.json
+          - checks: operator
+            receipt: smoke/package/qualification.json
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -130,10 +287,150 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.14"
-      - run: node --test tests/test_*.cjs
-      - run: python scripts/package_smoke.py --work-dir /tmp/skill2workflow-package-artifact-ci
-      - run: python scripts/agent_connector_smoke.py --executable /tmp/skill2workflow-package-artifact-ci/venv/bin/skill2workflow
-      - run: python scripts/draft_input_ui_smoke.py --executable /tmp/skill2workflow-package-artifact-ci/venv/bin/skill2workflow --browser-module-tests
-      - run: python scripts/skill_compile_recovery_smoke.py --executable /tmp/skill2workflow-package-artifact-ci/venv/bin/skill2workflow --browser-module-tests
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: skill2workflow-wheelhouse-linux
+          path: ${{ runner.temp }}/prepared-release
+      - uses: ./.github/actions/checkout-workspace
+      - if: matrix.checks == 'runtime'
+        name: Qualify installed runtime
+        run: python scripts/package_smoke.py --from-release "$RUNNER_TEMP/prepared-release" --checks runtime --work-dir "$RUNNER_TEMP/package"
+      - if: matrix.checks == 'operator'
+        name: Qualify installed operator paths and quickstart
+        run: PYTHONPATH=src python -m unittest tests.e2e.test_installed_quickstart -v
+        env:
+          SKILL2WORKFLOW_QUICKSTART_E2E_PARENT: ${{ runner.temp }}
+          SKILL2WORKFLOW_QUICKSTART_RELEASE: ${{ runner.temp }}/prepared-release
+          SKILL2WORKFLOW_QUICKSTART_CHECKS: operator
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: package-qualification-${{ matrix.checks }}
+          path: ${{ runner.temp }}/${{ matrix.receipt }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  artifact-gates:
+    name: release artifact gates
+    needs: artifact-qualification
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require both qualification jobs to pass
+        env:
+          QUALIFICATION_RESULT: ${{ needs.artifact-qualification.result }}
+        run: test "$QUALIFICATION_RESULT" = success
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: package-qualification-*
+          path: ${{ runner.temp }}/qualification
+      - name: Verify both receipts qualify the same release wheel
+        run: |
+          python3 - "$RUNNER_TEMP/qualification" <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          digests = set()
+          for scope in ("runtime", "operator"):
+              receipt = json.loads((root / f"package-qualification-{scope}" / "qualification.json").read_bytes())
+              digest = receipt.get("release_artifact_sha256")
+              if receipt != {"schema_version": "skill2workflow-package-qualification-0.1.0",
+                             "scope": scope, "status": "passed", "release_artifact_sha256": digest}:
+                  raise SystemExit(f"invalid qualification receipt for {scope}")
+              if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+                  raise SystemExit(f"missing wheel digest for {scope}")
+              digests.add(digest)
+          if len(digests) != 1:
+              raise SystemExit("qualification receipts refer to different wheels")
+          PY
+
+  installed-journeys:
+    name: installed ${{ matrix.suite }} journeys
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [enterprise, browser]
+    needs: reproducibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: skill2workflow-wheelhouse-linux
+          path: ${{ runner.temp }}/prepared-release
+      - uses: ./.github/actions/checkout-workspace
+      - name: Verify and install the shared release offline
+        run: python scripts/package_smoke.py --from-release "${{ runner.temp }}/prepared-release" --install-only --work-dir "${{ runner.temp }}/installed-drills"
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        if: matrix.suite == 'browser'
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - if: matrix.suite == 'browser'
+        run: npm ci --prefix web
+      - if: matrix.suite == 'browser'
+        name: Check generated TypeScript contracts, frontend tests and types
+        run: PATH="${{ runner.temp }}/installed-drills/venv/bin:$PATH" npm run check:source --prefix web
+      - if: matrix.suite == 'enterprise'
+        name: Exercise the installed assisted-workflow and crash-recovery journey
+        run: '"${{ runner.temp }}/installed-drills/venv/bin/python" -I tests/compat/installed.py enterprise'
+      - if: matrix.suite == 'browser'
+        name: Prepare Chrome for the installed workspace
+        run: |
+          if ! node --input-type=module <<'JS'
+          import { chromium } from "./web/node_modules/playwright/index.mjs";
+          const browser = await chromium.launch({ channel: "chrome", headless: true });
+          await browser.close();
+          JS
+          then
+            web/node_modules/.bin/playwright-cli install-browser --with-deps chrome
+          fi
+      - if: matrix.suite == 'browser'
+        name: Verify the installed workspace with a real browser
+        run: |
+          "${{ runner.temp }}/installed-drills/venv/bin/python" -I scripts/editor_http_browser_smoke.py \
+            --playwright-cli "$GITHUB_WORKSPACE/web/node_modules/.bin/playwright-cli" --bundle-handoff
+          SKILL2WORKFLOW_PLAYWRIGHT_MODULE="$GITHUB_WORKSPACE/web/node_modules/playwright/index.mjs" \
+            "${{ runner.temp }}/installed-drills/venv/bin/python" -I tests/compat/installed.py browser
+      - if: matrix.suite == 'enterprise'
+        name: Exercise the installed connector and check repository secret hygiene
+        run: |
+          bin="${{ runner.temp }}/installed-drills/venv/bin"
+          "$bin/python" scripts/agent_connector_smoke.py --executable "$bin/skill2workflow"
+          "$bin/python" scripts/secret_hygiene.py --repository-root .
+
+  reproducibility:
+    needs: workspace-assets
+    name: independent fixed-epoch wheel builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - uses: ./.github/actions/checkout-workspace
       - run: python scripts/reproducible_build.py --work-dir /tmp/skill2workflow-reproducible-build-ci
-      - run: python scripts/secret_hygiene.py --repository-root .
+      - name: Assemble the offline release from the reproducible wheel
+        run: python scripts/package_smoke.py --prepare-wheel /tmp/skill2workflow-reproducible-build-ci/build-1/skill2workflow-*.whl --work-dir "${{ runner.temp }}/prepared-release"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: skill2workflow-wheelhouse-linux
+          path: |
+            ${{ runner.temp }}/prepared-release/wheelhouse/
+            ${{ runner.temp }}/prepared-release/release-artifact-sbom.json
+            ${{ runner.temp }}/prepared-release/release-artifact-manifest.json
+          if-no-files-found: error

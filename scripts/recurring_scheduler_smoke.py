@@ -3,15 +3,8 @@
 
 from __future__ import annotations
 
-import argparse
-import json
-import os
-import socket
-import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -24,9 +17,15 @@ if str(SRC) not in sys.path:
 from skill2workflow.control_plane import LocalControlPlane
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from scripts.skill2workflow_testing._smoke_workspace import run_smoke_workspace_cli
+from scripts.skill2workflow_testing.service import (
+    service_credentials,
+    write_config as _write_config, request_json, linear_workflow,
+    available_port as _available_port,
+    start_service as _start_service,
+    stop_service,
+)
+from scripts.skill2workflow_testing._smoke_workspace import run_evidence_drill
 from skill2workflow.schedules import RecurringScheduleDispatcher, RecurringScheduleStore
-from skill2workflow.service import SERVICE_SCHEMA_VERSION
 
 
 AUTH_TOKEN = "recurring-scheduler-smoke-token-0123456789abcdef"
@@ -35,29 +34,20 @@ SCHEDULE_ID = "schedule_recurring_scheduler_smoke"
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--work-dir", type=Path, required=True)
-    args = parser.parse_args(argv)
-
-    return run_smoke_workspace_cli(ROOT, args.work_dir, kind='recurring-scheduler', exercise=_run_in_workspace)
+    return run_evidence_drill(argv, ROOT, __doc__, kind="recurring-scheduler", exercise=_run_in_workspace)
 
 
 def _run_in_workspace(work_dir: Path) -> dict:
     state_dir = work_dir / "state"
-    credential_dir = work_dir / "credentials"
-    credential_dir.mkdir(parents=True)
-    credential_dir.chmod(0o700)
-    token_file = work_dir / "ingress.token"
-    token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-    token_file.chmod(0o600)
+    token_file, credential_dir = service_credentials(work_dir, AUTH_TOKEN)
 
     first_port = _available_port()
     standby_port = _available_port()
     first_config = _write_config(
-        work_dir / "active.json", state_dir, credential_dir, token_file, first_port
+        work_dir / "active.json", state_dir, token_file, credential_dir, first_port
     )
     standby_config = _write_config(
-        work_dir / "standby.json", state_dir, credential_dir, token_file, standby_port
+        work_dir / "standby.json", state_dir, token_file, credential_dir, standby_port
     )
 
     LocalControlPlane(state_dir, storage="sqlite").publish_workflow(_workflow())
@@ -83,19 +73,18 @@ def _run_in_workspace(work_dir: Path) -> dict:
     active = _start_service(first_config)
     try:
         _wait_for_readiness(first_port, active, expected_status=200)
-        first_dispatches = _wait_for_dispatches(state_dir, minimum=1)
+        first_record = _wait_for_first_dispatch(state_dir)
     finally:
         graceful_exits.append(_stop_service(active))
 
+    # A final dispatch may complete while SIGTERM drains the first process.
+    prior_ids = {row["dispatch_id"] for row in RecurringScheduleStore(state_dir).list_dispatches(SCHEDULE_ID)}
     time.sleep(2.1)
     restarted = _start_service(first_config)
     standby = None
     try:
         _wait_for_readiness(first_port, restarted, expected_status=200)
-        recovered_dispatches = _wait_for_dispatches(
-            state_dir, minimum=len(first_dispatches) + 1
-        )
-        recovered_record = recovered_dispatches[-1]
+        recovered_record = _wait_for_first_dispatch(state_dir, prior_ids)
 
         standby = _start_service(standby_config)
         _wait_for_health(standby_port, standby)
@@ -111,12 +100,10 @@ def _run_in_workspace(work_dir: Path) -> dict:
 
     uncertain = _stale_claim_evidence(work_dir / "stale-claim-state")
     final_dispatches = RecurringScheduleStore(state_dir).list_dispatches(SCHEDULE_ID)
-    evidence = {
-        "schema_version": "skill2workflow-recurring-scheduler-evidence-0.1.0",
-        "status": "passed",
+    return {
         "checks": {
-            "recurring_dispatch": len(first_dispatches) >= 1,
-            "restart_recovery": len(recovered_dispatches) > len(first_dispatches),
+            "recurring_dispatch": first_record["status"] == "completed",
+            "restart_recovery": recovered_record["status"] == "completed",
             "latest_missed_run_coalesced": int(recovered_record["coalesced_occurrences"]) >= 1,
             "single_owner_readiness": standby_before == 503,
             "standby_takeover": standby_after == 200,
@@ -128,13 +115,6 @@ def _run_in_workspace(work_dir: Path) -> dict:
         ),
         "uncertain_dispatches": 1 if uncertain else 0,
     }
-    if not all(evidence["checks"].values()):
-        evidence["status"] = "failed"
-    evidence_path = work_dir / "recurring-scheduler-smoke.json"
-    evidence_path.write_text(
-        json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    return evidence
 
 
 def _stale_claim_evidence(state_dir: Path) -> bool:
@@ -177,69 +157,18 @@ def _stale_claim_evidence(state_dir: Path) -> bool:
     )
 
 
-def _write_config(
-    path: Path,
-    state_dir: Path,
-    credential_dir: Path,
-    token_file: Path,
-    port: int,
-) -> Path:
-    path.write_text(
-        json.dumps(
-            {
-                "schema_version": SERVICE_SCHEMA_VERSION,
-                "service": {"host": "127.0.0.1", "port": port},
-                "runtime": {"state_dir": str(state_dir), "storage": "sqlite"},
-                "auth": {
-                    "provider": "bearer_token_file",
-                    "token_file": str(token_file),
-                },
-                "credentials": {
-                    "provider": "directory",
-                    "directory": str(credential_dir),
-                },
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    return path
-
-
-def _start_service(config_path: Path):
-    environment = dict(os.environ)
-    environment["PYTHONPATH"] = str(SRC) + (
-        os.pathsep + environment["PYTHONPATH"]
-        if environment.get("PYTHONPATH")
-        else ""
-    )
-    return subprocess.Popen(
-        [sys.executable, "-m", "skill2workflow.cli", "service", "--config", str(config_path)],
-        cwd=str(ROOT),
-        env=environment,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-
-
 def _stop_service(process) -> int:
-    if process.poll() is None:
-        process.terminate()
-    try:
-        return process.wait(timeout=5)
-    except subprocess.TimeoutExpired as error:
-        process.kill()
-        process.wait(timeout=5)
-        raise RuntimeError("scheduler service did not stop after SIGTERM") from error
+    return stop_service(process)[0]
 
 
-def _wait_for_dispatches(state_dir: Path, minimum: int):
+def _wait_for_first_dispatch(state_dir: Path, prior_ids=()):
+    """Wait for the first new occurrence even when a later dispatch settles first."""
     deadline = time.monotonic() + 6
     while time.monotonic() < deadline:
         records = RecurringScheduleStore(state_dir).list_dispatches(SCHEDULE_ID)
-        if len(records) >= minimum and records[-1]["status"] == "completed":
-            return records
+        record = next((row for row in records if row["dispatch_id"] not in prior_ids), None)
+        if record is not None and record["status"] != "claimed":
+            return record
         time.sleep(0.05)
     raise RuntimeError("recurring dispatch timed out")
 
@@ -275,16 +204,8 @@ def _readiness_status(port: int) -> int:
     return _request_json(port, "/readyz")[0]
 
 
-def _request_json(port: int, path: str):
-    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method="GET")
-    try:
-        with urllib.request.urlopen(request, timeout=2) as response:
-            return response.status, json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        try:
-            return error.code, json.loads(error.read().decode("utf-8"))
-        finally:
-            error.close()
+def _request_json(port, path):
+    return request_json(f"http://127.0.0.1:{port}{path}")
 
 
 def _raise_if_stopped(process) -> None:
@@ -293,30 +214,8 @@ def _raise_if_stopped(process) -> None:
         raise RuntimeError(f"service stopped unexpectedly: {stderr}")
 
 
-def _available_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 def _workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": WORKFLOW_ID,
-            "name": "Recurring scheduler smoke",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "end"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "edge_start_end", "from": "start", "to": "end", "label": "next"}
-        ],
-    }
+    return linear_workflow(WORKFLOW_ID, "Recurring scheduler smoke")
 
 
 if __name__ == "__main__":

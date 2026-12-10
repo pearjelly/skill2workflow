@@ -1,18 +1,17 @@
 import copy
 import json
 import tempfile
-from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
 from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 
-from skill2workflow.cli import main
 from skill2workflow.compiler import compile_ir_to_workflow
 from skill2workflow.parser import parse_skill_text
 from skill2workflow.preflight import build_workflow_preflight
 from skill2workflow.service_client import fetch_workflow_preflight
 from skill2workflow.triggers import MAX_TRIGGER_INPUT_BYTES, normalize_trigger_input
+from tests.support.cli import invoke_cli
+from tests.support.smoke import assert_installed_receipts
 
 
 SKILL = "---\nname: input-boundary\n---\n## Steps\n1. Review <!-- skill2workflow: human_gate -->\n2. Finish\n"
@@ -35,24 +34,12 @@ class PreflightInputBoundaryTests(TestCase):
         from scripts.preflight_input_boundary_smoke import CHECKS
 
         complete = {"ok": True, "installed": True, "checks": {name: True for name in CHECKS}}
-        for result in (
-            complete,
-            dict(complete, installed=False),
-            dict(complete, checks={}),
+        rejected = (
+            dict(complete, installed=False), dict(complete, checks={}),
             dict(complete, checks=dict(complete["checks"], numeric_expansion=False)),
-        ):
-            with self.subTest(result=result), patch("scripts.package_smoke._run", return_value=json.dumps(result)):
-                if result == complete:
-                    self.assertTrue(
-                        package_smoke._qualify_installed_preflight_inputs(
-                            Path("/repo"), Path("/installed/skill2workflow"), Path("/isolated")
-                        )
-                    )
-                else:
-                    with self.assertRaisesRegex(RuntimeError, "qualification failed"):
-                        package_smoke._qualify_installed_preflight_inputs(
-                            Path("/repo"), Path("/installed/skill2workflow"), Path("/isolated")
-                        )
+        )
+        assert_installed_receipts(self, package_smoke._qualify_installed_preflight_inputs, complete, rejected,
+                                 root="/repo", cli="/installed/skill2workflow", cwd="/isolated")
 
     def test_exact_canonical_limit_matches_trigger_input_for_ascii_and_unicode(self):
         for character in ("x", "界"):
@@ -105,13 +92,10 @@ class PreflightInputBoundaryTests(TestCase):
             workflow.write_text(json.dumps(self.workflow))
             supplied = root / "input.json"
             supplied.write_text(json.dumps({"private-canary": "x" * MAX_TRIGGER_INPUT_BYTES}))
-            output = StringIO()
-            errors = StringIO()
-            with redirect_stdout(output), redirect_stderr(errors):
-                status = main(["preflight", str(workflow), "--input", str(supplied)])
+            status, output, errors = invoke_cli("preflight", str(workflow), "--input", str(supplied))
             self.assertEqual(status, 1)
-            self.assertEqual(output.getvalue(), "")
-            self.assertEqual(errors.getvalue().strip(), ERROR)
+            self.assertEqual(output, "")
+            self.assertEqual(errors.strip(), ERROR)
 
     def test_remote_client_rejects_invalid_input_before_token_or_network_access(self):
         for value in (

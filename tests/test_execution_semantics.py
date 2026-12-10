@@ -1,4 +1,3 @@
-import json
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -10,11 +9,24 @@ from skill2workflow.compiler import compile_ir_to_workflow
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.dashboard import build_run_detail_from_control
 from skill2workflow.executor import LocalExecutor
+from tests.support.schemas import load_schema
+from tests.support.sqlite import install_run_fixture
 from skill2workflow.parser import parse_skill_text
-from skill2workflow.service_client import _validate_run_detail, ServiceActionError
+from skill2workflow.client.operations import _checked_detail, ServiceActionError
 
 
 class ExecutionSemanticsTests(TestCase):
+    def test_event_clock_preserves_utc_microseconds_across_second_and_clock_changes(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import patch
+        from skill2workflow.executor import _now
+
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        readings = (0, 1, 1000, 999_999_999, 1_000_000_000, -1, 1_709_251_200_123_456_789)
+        with patch("skill2workflow.executor.time.time_ns", side_effect=readings):
+            self.assertEqual([_now() for _ in readings],
+                             [(epoch + timedelta(microseconds=n // 1000)).isoformat() for n in readings])
+
     def test_legacy_unlabelled_completions_do_not_require_new_audit_events(self):
         workflow = compile_ir_to_workflow(parse_skill_text('## Steps\n1. Draft report\n'))
         for storage in ("json", "sqlite"):
@@ -26,7 +38,7 @@ class ExecutionSemanticsTests(TestCase):
                     event.pop("execution", None)
                 for result in state["node_results"].values():
                     result.pop("execution", None)
-                control.executor.store.save(state)
+                install_run_fixture(control.executor.store, state)
                 control._append_audit_batch([
                     {"type": kind, "run_id": state["run_id"], "workflow_id": state["workflow_id"],
                      "workflow_version": state["workflow_version"], "timestamp": state["events"][0]["timestamp"]}
@@ -71,10 +83,10 @@ class ExecutionSemanticsTests(TestCase):
                 detail = build_run_detail_from_control(control, state["run_id"])
                 self.assertEqual(detail["schema_version"], "skill2workflow-run-detail-0.2.0")
                 self.assertEqual(detail["run"]["node_overlays"][gate]["execution"], "enforced")
-                _validate_run_detail(detail, state["run_id"])
+                self.assertEqual(_checked_detail(detail, state["run_id"]).run.run_id, state["run_id"])
                 detail["run"]["node_overlays"][gate]["execution"] = "incorrect"
                 with self.assertRaises(ServiceActionError):
-                    _validate_run_detail(detail, state["run_id"])
+                    _checked_detail(detail, state["run_id"])
                 stdout = StringIO()
                 with redirect_stdout(stdout):
                     self.assertEqual(main(["control-run", state["run_id"], "--state-dir", temporary, "--storage", storage]), 0)
@@ -84,8 +96,7 @@ class ExecutionSemanticsTests(TestCase):
                 self.assertTrue(all(event.get("execution") == "enforced" for event in resumed["events"] if event["node_id"] == gate))
 
     def test_remote_schema_versions_preserve_the_legacy_closed_contract(self):
-        root = Path(__file__).resolve().parents[1] / "schemas"
-        old = json.loads((root / "run-detail-0.1.0.schema.json").read_text())
-        new = json.loads((root / "run-detail-0.2.0.schema.json").read_text())
+        old = load_schema("run-detail-0.1.0.schema.json")
+        new = load_schema("run-detail-0.2.0.schema.json")
         self.assertNotIn("execution", old["$defs"]["overlay"]["properties"])
         self.assertIn("execution", new["$defs"]["overlay"]["properties"])

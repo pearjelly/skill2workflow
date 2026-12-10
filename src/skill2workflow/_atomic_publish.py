@@ -7,7 +7,7 @@ import os
 import stat
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 
@@ -18,24 +18,31 @@ _UNSUPPORTED = {errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, err
 
 
 @contextmanager
-def staged_file(destination: Path, payload: bytes, *, mode=None):
-    """Yield a closed, flushed sibling; remove any unused staging name on return."""
+def staged_file(destination: Path, payload, *, mode=None, encoding=None, best_effort_cleanup=False):
+    """Stage bytes or stream a document through a writer callback before publication."""
     staged = None
     # Even a requested name that looks like a tempfile must stay absent until commit.
     prefix = ".s2w-tmp-" if destination.name.casefold().startswith(".s2w-stage-") else ".s2w-stage-"
     try:
-        with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=prefix, delete=False) as handle:
+        text_mode = {"mode": "w", "encoding": encoding} if encoding is not None else {}
+        with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=prefix, delete=False, **text_mode) as handle:
             staged = Path(handle.name)
-            if handle.write(payload) != len(payload):
+            if callable(payload):
+                payload(handle)
+            elif handle.write(payload) != len(payload):
                 raise OSError(errno.EIO, "incomplete staging write")
             handle.flush()
             if mode is not None:
-                os.chmod(staged, mode)
+                if hasattr(os, "fchmod"):
+                    os.fchmod(handle.fileno(), mode)
+                else:
+                    os.chmod(staged, mode)
             os.fsync(handle.fileno())
         yield staged
     finally:
         if staged is not None:
-            staged.unlink(missing_ok=True)
+            with suppress(OSError if best_effort_cleanup else FileNotFoundError):
+                staged.unlink()
 
 
 def publish_authoring_output(destination: Path, payload: bytes, protected_sources) -> None:
@@ -82,8 +89,17 @@ def _file_version(info):
     return (info.st_dev, info.st_ino, info.st_nlink, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def publish_new_file(staged: Path, destination: Path) -> None:
+def publish_new_file(staged: Path, destination: Path, *, prefer_rename: bool = False) -> None:
     """Install a complete sibling file only at a free name. Caller cleans up staging."""
+    if prefer_rename:
+        # Unlinking the temporary name after link() updates the published inode's
+        # ctime. Immutable artifact readers validate that timestamp during reads.
+        try:
+            _rename_noreplace(staged, destination)
+            return
+        except OSError as error:
+            if error.errno not in _UNSUPPORTED:
+                raise
     try:
         os.link(staged, destination)
         return

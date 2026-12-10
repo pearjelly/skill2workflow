@@ -1,0 +1,248 @@
+{
+  "source_revision": "7521fde41fbfac9ff3a05988f64924abc317dbe2",
+  "assets": {
+    "vendor.js": "97569cfeff5994f3ebab97a775c3268c631dfe0b105d8f740d7ca606bbafba25",
+    "workspace.js": "b008e2a1f47de6602737c3af9ab4a57c849c6744859bd62b6649ebdf6a6c4797"
+  },
+  "native_control_wheel_sha256": "dcabe3763cf39d6f18c7b319e6a84f281d7aeb5cf38c7fd9ab504a318d3cd070",
+  "trace_revision": "0e9bf308911c77cbc1df0b73de89d1ed99b56b18",
+  "raw_frame_trace_sha256": "cc7d4470caf9b938049c8cc753726dfa5aa3e8d3fbf9431ef0a28c5b2d1e70a0",
+  "trace_observer": "See the 400-row follow-up in workspace-filter-attribution.json for the raw capture fingerprint.",
+  "script_sha256": "9ba055ae6ea12ec04b6f1721f172df20dd77e6d010053fea58115a82fa2a3ee6",
+  "rows": 400,
+  "keys_per_round": 14,
+  "input_cadence_ms": 8,
+  "query": "run_bench_0042",
+  "chromium": "158.0.8127.108",
+  "measured_frame_ms": 16.666,
+  "historical_ms": 19.15,
+  "target_ms": 0.9574999999999999,
+  "installed_untraced_ms": {
+    "baseline": {
+      "settled_ms": 375.1,
+      "first_key_to_result_ms": 359.2,
+      "last_key_to_result_ms": 6.2,
+      "last_key_to_matching_dom_ms": 3.5,
+      "input_to_frame_median_ms": 19.15,
+      "input_to_frame_p95_ms": 20.1,
+      "main_thread_ms": 283.516,
+      "script_ms": 126.428
+    },
+    "candidate": {
+      "settled_ms": 160.2,
+      "first_key_to_result_ms": 148,
+      "last_key_to_result_ms": 5.7,
+      "last_key_to_matching_dom_ms": 0.4,
+      "input_to_frame_median_ms": 7.25,
+      "input_to_frame_p95_ms": 18.6,
+      "main_thread_ms": 16.524,
+      "script_ms": 2.217
+    },
+    "native": {
+      "input_to_frame_median_ms": 8.45,
+      "input_to_frame_p95_ms": 17.3,
+      "main_thread_ms": 18.652,
+      "script_ms": 0.274
+    }
+  },
+  "measured_frame_counts": {
+    "0": 29,
+    "1": 69
+  },
+  "ordered_input_diagnostics": [
+    {
+      "round": 1,
+      "key_offsets_us": [
+        0,
+        10825,
+        21589,
+        31668,
+        42439,
+        53069,
+        63922,
+        74736,
+        85462,
+        96368,
+        107246,
+        118013,
+        130767,
+        142319
+      ],
+      "median_interinput_ms": 10.814,
+      "best_median_ms": 6.256,
+      "max_keys_meeting_target": 2
+    },
+    {
+      "round": 2,
+      "key_offsets_us": [
+        0,
+        10929,
+        21695,
+        32392,
+        43160,
+        53228,
+        64015,
+        74846,
+        85721,
+        96494,
+        107336,
+        118195,
+        130832,
+        142625
+      ],
+      "median_interinput_ms": 10.831,
+      "best_median_ms": 6.3055,
+      "max_keys_meeting_target": 2
+    },
+    {
+      "round": 3,
+      "key_offsets_us": [
+        0,
+        10747,
+        21825,
+        32625,
+        43427,
+        54041,
+        63793,
+        74709,
+        85639,
+        96543,
+        107481,
+        118220,
+        130628,
+        142240
+      ],
+      "median_interinput_ms": 10.904,
+      "best_median_ms": 6.201,
+      "max_keys_meeting_target": 3
+    },
+    {
+      "round": 4,
+      "key_offsets_us": [
+        0,
+        10808,
+        21488,
+        32313,
+        43114,
+        53841,
+        64865,
+        76005,
+        86822,
+        97810,
+        109955,
+        120997,
+        134833,
+        146736
+      ],
+      "median_interinput_ms": 10.988,
+      "best_median_ms": 6.0855,
+      "max_keys_meeting_target": 3
+    },
+    {
+      "round": 5,
+      "key_offsets_us": [
+        0,
+        11051,
+        21776,
+        32359,
+        43264,
+        54632,
+        65528,
+        76321,
+        86965,
+        97798,
+        108669,
+        120311,
+        132980,
+        144295
+      ],
+      "median_interinput_ms": 10.896,
+      "best_median_ms": 6.1645,
+      "max_keys_meeting_target": 3
+    },
+    {
+      "round": 6,
+      "key_offsets_us": [
+        0,
+        10077,
+        20747,
+        31710,
+        43363,
+        54107,
+        65049,
+        76945,
+        87785,
+        97681,
+        108485,
+        119351,
+        132520,
+        144197
+      ],
+      "median_interinput_ms": 10.866,
+      "best_median_ms": 5.791,
+      "max_keys_meeting_target": 4
+    },
+    {
+      "round": 7,
+      "key_offsets_us": [
+        0,
+        10727,
+        21829,
+        32536,
+        43271,
+        53842,
+        63324,
+        74462,
+        85210,
+        95023,
+        105714,
+        116654,
+        129199,
+        140477
+      ],
+      "median_interinput_ms": 10.735,
+      "best_median_ms": 6.333,
+      "max_keys_meeting_target": 3
+    }
+  ],
+  "median_best_median_ms": 6.201,
+  "round_best_median_range_ms": [
+    5.791,
+    6.333
+  ],
+  "observed_clock_model": "Fix each recorded round’s relative native input timestamps. Let the 16.666ms frame clock start at any phase and let application work take zero time. Compute wait to the next frame for all 14 inputs, using the original average-of-middle-two median. Take the minimum over all phases per round; this is a bound for that model only. Actual event spacing and display rate can differ on another run or system. Native callbacks can execute later within the same BeginFrame, so this is not time to physical presentation.",
+  "trace_task_summary": {
+    "all": {
+      "keys": 98,
+      "input_to_raf_ms": 7.682,
+      "renderer_task_ms": 0.197,
+      "outside_task_ms": 7.519,
+      "crossed_extra_begin": 0,
+      "above_one_interval": 2,
+      "reported_dropped": 0
+    },
+    "unchanged_prefix": {
+      "keys": 77,
+      "input_to_raf_ms": 7.729,
+      "renderer_task_ms": 0.148,
+      "outside_task_ms": 7.536,
+      "crossed_extra_begin": 0,
+      "above_one_interval": 2,
+      "reported_dropped": 0
+    },
+    "last_three": {
+      "keys": 21,
+      "input_to_raf_ms": 6.327,
+      "renderer_task_ms": 0.647,
+      "outside_task_ms": 5.426,
+      "crossed_extra_begin": 0,
+      "above_one_interval": 0,
+      "reported_dropped": 0
+    }
+  },
+  "keys_exceeding_target_ms": {
+    "input_to_raf_ms": 85,
+    "outside_task_ms": 81
+  },
+  "reproduction": "In each row, take each of the 14 key_offsets_us in turn as a possible frame phase. For each phase compute the median of (phase - offset) modulo 16666 over that row. Divide the lowest median by 1000 to recover best_median_ms."
+}

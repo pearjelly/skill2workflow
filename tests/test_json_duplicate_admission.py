@@ -3,12 +3,11 @@
 import hashlib
 import json
 import zipfile
-from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
+from tests.support.cli import invoke_cli
 from skill2workflow import cli
 from skill2workflow.authoring_artifacts import (
     create_authoring_artifacts, load_verified_authoring_workflow,
@@ -34,10 +33,7 @@ def duplicated(raw, key=None):
 
 
 def invoke(arguments):
-    output, error = StringIO(), StringIO()
-    with redirect_stdout(output), redirect_stderr(error):
-        status = cli.main(arguments)
-    return status, output.getvalue(), error.getvalue()
+    return invoke_cli(*arguments)
 
 
 class JsonDuplicateAdmissionTests(TestCase):

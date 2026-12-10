@@ -24,7 +24,7 @@ skill2workflow audit-consistency \
 ```
 
 The command prints the `skill2workflow-run-audit-report-0.1.0` contract from
-[`schemas/run-audit-report-0.1.0.schema.json`](../schemas/run-audit-report-0.1.0.schema.json).
+[`schemas/run-audit-report-0.1.0.schema.json`](reference.md#standalone-json-schemas "run-audit-report-0.1.0.schema.json").
 It is bounded to 256 runs and 64 event-type counters per run. Global inspection
 counts the durable run rows/files and reads only the newest 256 summaries; it
 does not load the complete run history into memory. A `--run-id` inspection
@@ -49,12 +49,11 @@ can leave `run_started` and connector audit events missing even after takeover
 records `run_interrupted`. The scan reports `attention` in that case; it
 remains read-only and does not infer provider outcomes.
 
-Loop 75 also emits each run lifecycle/runtime audit batch in one control-store
-transaction. SQLite therefore cannot commit `run_started` while losing the
-terminal event because a later append failed. The cross-database boundary
-still exists: the diagnostic must be run after restart or before incident
-closure when a process may have stopped after run-state persistence. It never
-repairs, deletes, or rewrites audit history.
+In current SQLite workspaces and on PostgreSQL, a published run checkpoint and
+its audit events commit together. Each diagnostic request compares run and audit
+rows in one transaction snapshot. Separate page requests can observe later commits.
+Historical split SQLite workspaces retain independent run and control databases.
+After an interruption, inspect the evidence in both files before closing the incident.
 
 ## Scan a stopped restored copy
 

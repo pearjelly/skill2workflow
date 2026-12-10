@@ -17,17 +17,24 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "sqlite_lock_probe.py"
 
 
+CLI = ("-m", "skill2workflow.cli", "sqlite-lock-probe")
+SCRIPT_ENTRY = (str(SCRIPT),)
+
+
+def _run(*args, entry=SCRIPT_ENTRY, cwd=ROOT):
+    return subprocess.run([sys.executable, *entry, *args], cwd=cwd, env=dict(os.environ, PYTHONPATH=str(ROOT / "src")),
+                          capture_output=True, text=True, timeout=25)
+
+
 class SQLiteLockProbeTests(TestCase):
     def test_wal_profile_reports_cold_and_live_read_only_checks_independently(self):
         schema = json.loads((ROOT / 'schemas/sqlite-wal-read-probe-0.1.0.schema.json').read_text(encoding='utf-8'))
-        for entry in ([sys.executable, '-m', 'skill2workflow.cli', 'sqlite-lock-probe'],
-                      [sys.executable, str(SCRIPT)]):
+        for entry in (CLI, SCRIPT_ENTRY):
             with self.subTest(entry=entry), tempfile.TemporaryDirectory(prefix='wal-private-parent-') as temporary:
                 parent = Path(temporary)
                 marker = parent / 'keep'
                 marker.write_text('untouched', encoding='utf-8')
-                result = subprocess.run([*entry, '--wal-read', '--temp-dir', str(parent)], cwd=ROOT,
-                                        capture_output=True, text=True, timeout=25)
+                result = _run('--wal-read', '--temp-dir', str(parent), entry=entry)
                 self.assertEqual(result.stderr, '')
                 report = json.loads(result.stdout)
                 self.assertEqual(report['schema_version'], 'skill2workflow-sqlite-wal-read-probe-0.1.0')
@@ -55,7 +62,7 @@ class SQLiteLockProbeTests(TestCase):
             finally:
                 connection.close()
             with self.assertRaisesRegex(ValueError, 'reader stopped'):
-                with sqlite_lock_probe._wal_writer(database, sqlite_lock_probe._set_wal_counter):
+                with sqlite_lock_probe._wal_writer(database):
                     raise ValueError('reader stopped')
         self.assertEqual({child.pid for child in multiprocessing.active_children()}, before)
 
@@ -76,10 +83,8 @@ class SQLiteLockProbeTests(TestCase):
         self.assertEqual(report['cold_read']['status'], 'not_checked')
         self.assertEqual(report['live_snapshot']['status'], 'not_checked')
         self.assertNotIn('wal-private-parent-', json.dumps(report))
-        for entry in ([sys.executable, '-m', 'skill2workflow.cli', 'sqlite-lock-probe'],
-                      [sys.executable, str(SCRIPT)]):
-            refused = subprocess.run([*entry, '--wal-read', '--iterations', '3'], cwd=ROOT,
-                                     capture_output=True, text=True, timeout=10)
+        for entry in (CLI, SCRIPT_ENTRY):
+            refused = _run('--wal-read', '--iterations', '3', entry=entry)
             self.assertEqual((refused.returncode, refused.stdout), (2, ''))
             self.assertIn('--iterations cannot be used with --wal-read', refused.stderr)
 
@@ -99,10 +104,7 @@ class SQLiteLockProbeTests(TestCase):
         with tempfile.TemporaryDirectory(prefix="private-parent-canary-") as parent:
             marker = Path(parent) / "existing-state"
             marker.write_text("untouched", encoding="utf-8")
-            env = dict(os.environ, PYTHONPATH=str(ROOT / "src"))
-            result = subprocess.run([sys.executable, "-m", "skill2workflow.cli", "sqlite-lock-probe",
-                                     "--iterations", "3", "--temp-dir", parent],
-                                    cwd=parent, env=env, capture_output=True, text=True, timeout=20)
+            result = _run("--iterations", "3", "--temp-dir", parent, entry=CLI, cwd=parent)
             report = json.loads(result.stdout)
             self.assertEqual(report["schema_version"], "skill2workflow-sqlite-lock-probe-0.1.0")
             self.assertIn(report["outcome"], {"no_failure_observed", "error_observed"})
@@ -113,18 +115,13 @@ class SQLiteLockProbeTests(TestCase):
             self.assertEqual(result.stderr, "")
 
     def test_installed_style_cli_rejects_invalid_limits_and_redacts_missing_parent(self):
-        env = dict(os.environ, PYTHONPATH=str(ROOT / "src"))
         for value in ("0", "10001", "not-a-number"):
-            result = subprocess.run([sys.executable, "-m", "skill2workflow.cli", "sqlite-lock-probe",
-                                     "--iterations", value], cwd=ROOT, env=env,
-                                    capture_output=True, text=True, timeout=20)
+            result = _run("--iterations", value, entry=CLI)
             self.assertEqual(result.returncode, 2)
             self.assertEqual(result.stdout, "")
         with tempfile.TemporaryDirectory(prefix="private-parent-canary-") as parent:
             missing = str(Path(parent) / "missing")
-            result = subprocess.run([sys.executable, "-m", "skill2workflow.cli", "sqlite-lock-probe",
-                                     "--iterations", "3", "--temp-dir", missing], cwd=ROOT, env=env,
-                                    capture_output=True, text=True, timeout=20)
+            result = _run("--iterations", "3", "--temp-dir", missing, entry=CLI)
             self.assertEqual(result.returncode, 1)
             self.assertEqual(json.loads(result.stdout)["outcome"], "probe_unavailable")
             self.assertNotIn(parent, result.stdout + result.stderr)
@@ -239,9 +236,8 @@ class SQLiteLockProbeTests(TestCase):
     def test_cli_missing_custom_directory_is_redacted_and_unavailable(self):
         with tempfile.TemporaryDirectory(prefix="private-parent-canary-") as parent:
             missing = str(Path(parent) / "missing")
-            result = subprocess.run([sys.executable, str(SCRIPT), "--iterations", "3",
-                                     "--temp-dir", missing], cwd=ROOT,
-                                    capture_output=True, text=True, timeout=20)
+            result = _run("--iterations", "3",
+                                     "--temp-dir", missing)
             report = json.loads(result.stdout)
             self.assertEqual(result.returncode, 1)
             self.assertEqual(report["outcome"], "probe_unavailable")
@@ -251,9 +247,8 @@ class SQLiteLockProbeTests(TestCase):
 
     def test_cli_custom_directory_is_cleaned_and_not_reported(self):
         with tempfile.TemporaryDirectory(prefix="private-parent-canary-") as parent:
-            result = subprocess.run([sys.executable, str(SCRIPT), "--iterations", "3",
-                                     "--temp-dir", parent], cwd=ROOT,
-                                    capture_output=True, text=True, timeout=20)
+            result = _run("--iterations", "3",
+                                     "--temp-dir", parent)
             report = json.loads(result.stdout)
             self.assertEqual(result.returncode, 0 if report["outcome"] == "no_failure_observed" else 1)
             self.assertIn(report["outcome"], {"no_failure_observed", "error_observed"})
@@ -264,9 +259,8 @@ class SQLiteLockProbeTests(TestCase):
         with tempfile.TemporaryDirectory() as parent:
             directory = Path(parent) / "test space %中文"
             directory.mkdir()
-            result = subprocess.run([sys.executable, str(SCRIPT), "--iterations", "3",
-                                     "--temp-dir", directory.name], cwd=parent,
-                                    capture_output=True, text=True, timeout=20)
+            result = _run("--iterations", "3",
+                                     "--temp-dir", directory.name, cwd=parent)
             report = json.loads(result.stdout)
             self.assertIn(report["outcome"], {"no_failure_observed", "error_observed"})
             if report["failure"]:
@@ -276,8 +270,7 @@ class SQLiteLockProbeTests(TestCase):
             self.assertNotIn(directory.name, result.stdout + result.stderr)
 
     def test_cli_output_is_json_and_exit_code_tracks_observed_outcome(self):
-        result = subprocess.run([sys.executable, str(SCRIPT), "--iterations", "3"],
-                                cwd=ROOT, capture_output=True, text=True, timeout=20)
+        result = _run("--iterations", "3")
         report = json.loads(result.stdout)
         self.assertEqual(report["schema_version"], "skill2workflow-sqlite-lock-probe-0.1.0")
         self.assertEqual(report["python_version"], ".".join(map(str, sys.version_info[:3])))
@@ -288,7 +281,6 @@ class SQLiteLockProbeTests(TestCase):
     def test_cli_rejects_invalid_iterations(self):
         for value in ("0", "10001", "not-a-number"):
             with self.subTest(value=value):
-                result = subprocess.run([sys.executable, str(SCRIPT), "--iterations", value],
-                                        cwd=ROOT, capture_output=True, text=True, timeout=10)
+                result = _run("--iterations", value)
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(result.stdout, "")

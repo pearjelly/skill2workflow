@@ -13,7 +13,9 @@ from skill2workflow.cli import main
 from skill2workflow.compiler import compile_ir_to_workflow
 from skill2workflow.executor import LocalExecutor
 from skill2workflow.parser import parse_skill_text
+from tests.support.schemas import load_schema
 from tests.test_explain import _workflow
+from tests.support.cli import invoke_cli
 
 
 SKILL = '''---
@@ -32,6 +34,18 @@ Never deliver before approval.
 
 
 class ExecutionNotesTests(TestCase):
+    def test_control_nodes_have_executable_notes_and_schema_valid_behavior(self):
+        schema = load_schema("workflow-explanation-page-0.1.0.schema.json")
+        behavior_schema = schema["$defs"]["node"]["properties"]["behavior"]
+        self.assertEqual(set(behavior_schema) - {"type", "title"}, {"enum"})
+        self.assertEqual(behavior_schema.get("type", "string"), "string")
+        for kind in ("decision", "parallel", "for_each", "sub_workflow", "timer", "wait_signal"):
+            with self.subTest(kind=kind):
+                facts = explain.node_execution_facts({"type": kind}, 1, {})
+                self.assertEqual(facts["behavior"], kind)
+                self.assertIn(facts["behavior"], behavior_schema["enum"])
+                self.assertNotIn("records progress", explain.describe_node_execution(facts))
+
     def test_http_target_notes_point_to_dsl_and_only_valid_recorded_skill_lines(self):
         workflow = _workflow()
         node = workflow['nodes'][2]
@@ -265,11 +279,10 @@ class ExecutionNotesTests(TestCase):
         with TemporaryDirectory() as temporary:
             path = Path(temporary) / 'workflow.json'
             path.write_text(json.dumps(workflow), encoding='utf-8')
-            output, errors = StringIO(), StringIO()
-            with redirect_stdout(output), redirect_stderr(errors):
-                self.assertEqual(main(['explain', str(path), '--format', 'text', '--execution-notes']), 1)
-            self.assertEqual(output.getvalue(), '')
-            self.assertEqual(errors.getvalue(), 'workflow execution notes exceed 65536 bytes\n')
+            code, output, errors = invoke_cli('explain', str(path), '--format', 'text', '--execution-notes')
+            self.assertEqual(code, 1)
+            self.assertEqual(output, '')
+            self.assertEqual(errors, 'workflow execution notes exceed 65536 bytes\n')
 
     def test_notes_match_real_recording_pause_and_refused_placeholder(self):
         workflow = compile_ir_to_workflow(parse_skill_text(SKILL), legacy_inference=True)

@@ -1,16 +1,230 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://skill2workflow.dev/schemas/service-config-0.2.0.schema.json",
-  "title": "skill2workflow self-hosted service configuration",
-  "type": "object",
-  "additionalProperties": false,
   "$defs": {
     "credentialHandle": {
-      "type": "string",
-      "minLength": 1,
       "maxLength": 128,
+      "minLength": 1,
+      "not": {
+        "pattern": "[^A-Za-z0-9_.-]"
+      },
       "pattern": "^[A-Za-z]",
-      "not": {"pattern": "[^A-Za-z0-9_.-]"}
+      "type": "string"
+    }
+  },
+  "$id": "https://skill2workflow.dev/schemas/service-config-0.2.0.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "auth": {
+      "additionalProperties": false,
+      "properties": {
+        "access_file": {
+          "minLength": 1,
+          "title": "Access File",
+          "type": "string"
+        },
+        "provider": {
+          "const": "bearer_token_file",
+          "title": "Provider",
+          "type": "string"
+        },
+        "token_file": {
+          "minLength": 1,
+          "title": "Token File",
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider",
+        "token_file"
+      ],
+      "title": "Ingress",
+      "type": "object"
+    },
+    "credentials": {
+      "additionalProperties": false,
+      "properties": {
+        "directory": {
+          "minLength": 1,
+          "title": "Directory",
+          "type": "string"
+        },
+        "lark_tenant_access_token": {
+          "additionalProperties": false,
+          "properties": {
+            "app_id": {
+              "maxLength": 256,
+              "minLength": 1,
+              "not": {
+                "pattern": "[\\r\\n\\u0000]"
+              },
+              "title": "App Id",
+              "type": "string"
+            },
+            "app_secret_handle": {
+              "$ref": "#/$defs/credentialHandle"
+            },
+            "handle": {
+              "$ref": "#/$defs/credentialHandle"
+            }
+          },
+          "required": [
+            "handle",
+            "app_id",
+            "app_secret_handle"
+          ],
+          "title": "LarkTenantToken",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "provider": {
+          "const": "directory",
+          "title": "Provider",
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider",
+        "directory"
+      ],
+      "title": "Credentials",
+      "type": "object"
+    },
+    "runtime": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "else": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "postgres_dsn_file"
+                  ]
+                },
+                {
+                  "required": [
+                    "postgres_workspace"
+                  ]
+                }
+              ]
+            }
+          },
+          "if": {
+            "properties": {
+              "storage": {
+                "const": "postgres"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "postgres_dsn_file",
+              "postgres_workspace"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "adapters_file": {
+          "minLength": 1,
+          "title": "Adapters File",
+          "type": "string"
+        },
+        "backup_parent_dir": {
+          "minLength": 1,
+          "title": "Backup Parent Dir",
+          "type": "string"
+        },
+        "http_allowed_origins": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 32,
+          "minItems": 1,
+          "title": "Http Allowed Origins",
+          "type": "array",
+          "uniqueItems": true
+        },
+        "notifications_file": {
+          "minLength": 1,
+          "title": "Notifications File",
+          "type": "string"
+        },
+        "postgres_dsn_file": {
+          "minLength": 1,
+          "title": "Postgres Dsn File",
+          "type": "string"
+        },
+        "postgres_workspace": {
+          "pattern": "^[A-Za-z0-9_.-]{1,128}$",
+          "title": "Postgres Workspace",
+          "type": "string"
+        },
+        "recurring_dispatch_enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "state_dir": {
+          "minLength": 1,
+          "title": "State Dir",
+          "type": "string"
+        },
+        "storage": {
+          "enum": [
+            "sqlite",
+            "postgres"
+          ],
+          "title": "Storage",
+          "type": "string"
+        },
+        "worker_concurrency": {
+          "default": 128,
+          "maximum": 256,
+          "minimum": 1,
+          "title": "Worker Concurrency",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "state_dir",
+        "storage"
+      ],
+      "title": "Database",
+      "type": "object"
+    },
+    "schema_version": {
+      "const": "skill2workflow-service-0.2.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "service": {
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "enum": [
+            "127.0.0.1",
+            "::1",
+            "localhost"
+          ],
+          "title": "Host",
+          "type": "string"
+        },
+        "port": {
+          "maximum": 65535,
+          "minimum": 0,
+          "title": "Port",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "host",
+        "port"
+      ],
+      "title": "Listener",
+      "type": "object"
     }
   },
   "required": [
@@ -20,101 +234,6 @@
     "auth",
     "credentials"
   ],
-  "properties": {
-    "schema_version": {
-      "const": "skill2workflow-service-0.2.0"
-    },
-    "service": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["host", "port"],
-      "properties": {
-        "host": {
-          "enum": ["127.0.0.1", "::1", "localhost"]
-        },
-        "port": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 65535
-        }
-      }
-    },
-    "runtime": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["state_dir", "storage"],
-      "properties": {
-        "state_dir": {
-          "type": "string",
-          "minLength": 1
-        },
-        "backup_parent_dir": {
-          "type": "string",
-          "minLength": 1
-        },
-        "http_allowed_origins": {
-          "type": "array",
-          "minItems": 1,
-          "maxItems": 32,
-          "uniqueItems": true,
-          "items": {
-            "type": "string",
-            "minLength": 1
-          }
-        },
-        "storage": {
-          "const": "sqlite"
-        },
-        "recurring_dispatch_enabled": {
-          "type": "boolean",
-          "default": true
-        }
-      }
-    },
-    "auth": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["provider", "token_file"],
-      "properties": {
-        "provider": {
-          "const": "bearer_token_file"
-        },
-        "token_file": {
-          "type": "string",
-          "minLength": 1
-        }
-      }
-    },
-    "credentials": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["provider", "directory"],
-      "properties": {
-        "provider": {
-          "const": "directory"
-        },
-        "directory": {
-          "type": "string",
-          "minLength": 1
-        },
-        "lark_tenant_access_token": {
-          "description": "Optional Feishu tenant-token references. Omit or use null for directory credentials alone. Never put the App Secret or token here.",
-          "type": ["object", "null"],
-          "additionalProperties": false,
-          "required": ["handle", "app_id", "app_secret_handle"],
-          "properties": {
-            "handle": {"$ref": "#/$defs/credentialHandle"},
-            "app_secret_handle": {"$ref": "#/$defs/credentialHandle"},
-            "app_id": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 256,
-              "not": {"pattern": "[\\r\\n\\u0000]"}
-            }
-          },
-          "$comment": "Runtime also checks that the two handles differ and that app_id fits in 256 UTF-8 bytes."
-        }
-      }
-    }
-  }
+  "title": "skill2workflow self-hosted service configuration",
+  "type": "object"
 }

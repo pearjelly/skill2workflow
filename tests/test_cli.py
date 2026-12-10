@@ -1,23 +1,82 @@
 import json
-import threading
 from contextlib import redirect_stderr, redirect_stdout
-from http.server import BaseHTTPRequestHandler
-from tests.http_fixtures import HTTPServer
+from functools import cached_property
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest import TestCase
+from tests.support.state import StateWorkspaceTestCase
 from unittest.mock import patch
 
-from skill2workflow.cli import MAX_CLI_JSON_DOCUMENT_BYTES, main
-from skill2workflow.compiler import validate_workflow
 from scripts.skill2workflow_testing.external_connector_smoke import _external_connector_workflow
+from scripts.skill2workflow_testing.service import approval_workflow, linear_workflow
+from skill2workflow.cli import MAX_CLI_JSON_DOCUMENT_BYTES, main
 from skill2workflow.schedules import RecurringScheduleStore
 from skill2workflow.state_layout import STATE_LAYOUT_MARKER
 from skill2workflow.triggers import MAX_TRIGGER_INPUT_BYTES
+from tests.support.workflows import (
+    assert_numbered_skill_review, bearer_header, mapped_customer_workflow, numbered_skill_source, tool_workflow,
+)
+from tests.support.http import ConnectorPeer, asserted_exchanges
+from tests.support.backups import backup_retention_policy, state_retention_policy
+from tests.support.cli import StateCommands, assert_service_report, checked_cli, invoke_cli
+from tests.support.service_reports import (
+    filtered_run_page, run_listing, schedule_deleted, schedule_write, workflow_diff, workflow_inventory, workflow_receipt,
+    artifact_report, audit_consistency, backup_inventory, backup_page, backup_plan, backup_readiness, dispatch_review,
+    audit_page, dispatch_list, dispatch_page, schedule_list,
+    audit_integrity, schedule_state, probe_report, release_preflight, release_target_review, runtime_info, trigger_receipt,
+)
 
 
-class CliTests(TestCase):
+class CliTests(StateWorkspaceTestCase):
+    assert_cli = checked_cli
+    assert_service_report = assert_service_report
+
+    @cached_property
+    def default_cli(self):
+        return StateCommands(self, self.root / "state")
+
+    @cached_property
+    def sqlite_cli(self):
+        return StateCommands(self, self.root / "state", "sqlite")
+
+    def publish_versions(self, commands, *, title=None, files=("workflow-v1.json", "workflow-v2.json")):
+        first = self.write_workflow(name=files[0])
+        second = _workflow()
+        second["workflow"]["version"] = "0.2.0"
+        if title is not None:
+            second["nodes"][0]["title"] = title
+        second_path = self.write_workflow(second, name=files[1])
+        commands("publish", first)
+        commands("publish", second_path)
+
+    def write_workflow(self, workflow=None, *, name="workflow.json"):
+        path = self.root / name
+        path.write_text(json.dumps(_workflow() if workflow is None else workflow), encoding="utf-8")
+        return path
+
+    def write_one_shot(self, path, schedule_id, run_at, inputs):
+        path.write_text(json.dumps({
+            "schema_version": "skill2workflow-schedule-0.1.0",
+            "schedule": {"id": schedule_id, "workflow_id": "workflow_demo", "version": "0.1.0", "run_at": run_at},
+            "trigger": {"input": inputs},
+        }), encoding="utf-8")
+
+    def write_recurring(self, path, schedule_id, *, interval_seconds):
+        path.write_text(json.dumps({
+            "schema_version": "skill2workflow-schedule-0.2.0",
+            "schedule": {
+                "id": schedule_id, "workflow_id": "workflow_demo", "version": "0.1.0",
+                "starts_at": "2026-08-11T00:00:00Z", "interval_seconds": interval_seconds, "missed_run_policy": "latest",
+            },
+            "trigger": {"input": {}},
+        }), encoding="utf-8")
+
+    def make_bundle(self, root, workflow, *, name="workflow"):
+        source, bundle = root / f"{name}.json", root / f"{name}.s2w"
+        source.write_text(json.dumps(workflow), encoding="utf-8")
+        self.assert_cli("bundle-create", source, "--output", bundle)
+        return bundle
+
     def test_remote_preflight_text_format_matches_local_and_preserves_exit_codes(self):
         from skill2workflow.preflight import build_workflow_preflight, render_workflow_preflight_text
         fixture = Path(__file__).resolve().parents[1] / 'examples/workflows/http-connector.workflow.json'
@@ -31,16 +90,15 @@ class CliTests(TestCase):
                     '--service-url', 'http://127.0.0.1:8080', '--auth-token-file', '/unused', '--format', 'text']
             if detailed:
                 args.append("--http-mapping-checks")
-            output, error = StringIO(), StringIO()
-            with patch('skill2workflow.cli.fetch_workflow_preflight', return_value=report) as fetch, redirect_stdout(output), redirect_stderr(error):
-                status = main(args)
+            with patch('skill2workflow.cli.fetch_workflow_preflight', return_value=report) as fetch:
+                status, output, error = invoke_cli(*args)
             self.assertEqual(status, 0 if report['ready'] else 1)
-            self.assertEqual(output.getvalue(), render_workflow_preflight_text(report))
-            self.assertEqual(error.getvalue(), '')
+            self.assertEqual(output, render_workflow_preflight_text(report))
+            self.assertEqual(error, '')
             self.assertEqual(fetch.call_args.kwargs.get('http_mapping_checks', False), detailed)
-            self.assertNotIn('private-value-canary', output.getvalue())
+            self.assertNotIn('private-value-canary', output)
             if detailed and not report['ready']:
-                self.assertIn('Use a string, number, or boolean', output.getvalue())
+                self.assertIn('Use a string, number, or boolean', output)
 
     def test_remote_preflight_text_cannot_inject_terminal_control_characters(self):
         from skill2workflow.preflight import build_workflow_preflight
@@ -70,12 +128,12 @@ class CliTests(TestCase):
                     '--service-url', 'http://127.0.0.1:8080', '--auth-token-file', '/unused']
             if detailed:
                 args.append("--http-mapping-checks")
-            output, error = StringIO(), StringIO()
-            with patch('skill2workflow.service_client._post_json', return_value=report), redirect_stdout(output), redirect_stderr(error):
-                self.assertEqual(main(args), 1)
-            self.assertEqual(output.getvalue(), '')
-            self.assertEqual(error.getvalue().strip(), 'service action unavailable')
-            self.assertNotIn('private-canary', error.getvalue())
+            with patch('skill2workflow.service_client._post_json', return_value=report):
+                code, output, error = invoke_cli(*args)
+                self.assertEqual(code, 1)
+            self.assertEqual(output, '')
+            self.assertEqual(error.strip(), 'service action unavailable')
+            self.assertNotIn('private-canary', error)
 
     def test_remote_preflight_http_mapping_checks_are_explicit(self):
         for enabled in (False, True):
@@ -91,36 +149,29 @@ class CliTests(TestCase):
             self.assertEqual(json.loads(output.getvalue()), report)
 
     def test_corrupt_one_shot_schedule_cli_refuses_without_traceback(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            schedules = root / 'schedules'
-            schedules.mkdir()
-            (schedules / 'broken.json').write_bytes(b'[' * 200000 + b'"private-canary"' + b']' * 200000)
-            for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:00Z']):
-                output, error = StringIO(), StringIO()
-                with redirect_stdout(output), redirect_stderr(error):
-                    code = main(command + ['--state-dir', str(root)])
-                self.assertEqual(code, 1)
-                self.assertEqual(error.getvalue().strip(), 'schedule file cannot be decoded as JSON')
-                self.assertNotIn('private-canary', output.getvalue() + error.getvalue())
-                self.assertNotIn('Traceback', error.getvalue())
+        schedules = self.root / 'schedules'
+        schedules.mkdir()
+        (schedules / 'broken.json').write_bytes(b'[' * 200000 + b'"private-canary"' + b']' * 200000)
+        for command in (['schedules'], ['schedule-run-due', '--now', '2026-07-06T00:00:00Z']):
+            code, output, error = invoke_cli(*command, '--state-dir', self.root)
+            self.assertEqual(code, 1)
+            self.assertEqual(error.strip(), 'schedule file cannot be decoded as JSON')
+            self.assertNotIn('private-canary', output + error)
+            self.assertNotIn('Traceback', error)
 
     def test_cli_round_trip_preserves_large_integer_metadata_exactly(self):
         huge = 9007199254740993
         workflow = _workflow()
         workflow['nodes'][0]['metadata'] = {'source': {'line': huge}, 'counter': huge}
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            source, graph, edited = root / 'workflow.json', root / 'graph.json', root / 'edited.json'
-            source.write_text(json.dumps(workflow), encoding='utf-8')
-            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
-                self.assertEqual(main(['validate', str(source), '--format', 'json']), 0)
-                self.assertEqual(main(['visualize', str(source), '-o', str(graph)]), 0)
-                self.assertEqual(main(['write-back', str(source), str(graph), '-o', str(edited)]), 0)
-                self.assertEqual(main(['validate', str(edited), '--format', 'json']), 0)
-            result = json.loads(edited.read_text(encoding='utf-8'))
-            self.assertEqual(result['nodes'][0]['metadata'], workflow['nodes'][0]['metadata'])
-            self.assertEqual(json.loads(source.read_text(encoding='utf-8')), workflow)
+        source, graph, edited = self.root / 'workflow.json', self.root / 'graph.json', self.root / 'edited.json'
+        source.write_text(json.dumps(workflow), encoding='utf-8')
+        self.assert_cli("validate", source, "--format", "json")
+        self.assert_cli("visualize", source, "-o", graph)
+        self.assert_cli("write-back", source, graph, "-o", edited)
+        self.assert_cli("validate", edited, "--format", "json")
+        result = json.loads(edited.read_text(encoding='utf-8'))
+        self.assertEqual(result['nodes'][0]['metadata'], workflow['nodes'][0]['metadata'])
+        self.assertEqual(json.loads(source.read_text(encoding='utf-8')), workflow)
 
     def test_cli_round_trip_preserves_large_retry_and_http_body_integers(self):
         huge = 9007199254740993
@@ -129,44 +180,40 @@ class CliTests(TestCase):
         node = next(node for node in workflow['nodes'] if node['id'] == 'call_api')
         node['retry']['max_attempts'] = huge
         node['connector']['request']['body']['counter'] = huge
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            source, graph, edited = root / 'workflow.json', root / 'graph.json', root / 'edited.json'
-            source.write_text(json.dumps(workflow), encoding='utf-8')
-            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
-                self.assertEqual(main(['validate', str(source), '--format', 'json']), 0)
-                self.assertEqual(main(['visualize', str(source), '-o', str(graph)]), 0)
-                graph_data = json.loads(graph.read_text(encoding='utf-8'))
-                target = next(item for item in graph_data['nodes'] if item['properties']['workflow_node_id'] == 'call_api')
-                target['title'] = 'Reviewed HTTP endpoint'
-                graph.write_text(json.dumps(graph_data), encoding='utf-8')
-                self.assertEqual(main(['write-back', str(source), str(graph), '-o', str(edited)]), 0)
-                self.assertEqual(main(['validate', str(edited), '--format', 'json']), 0)
-            result = json.loads(edited.read_text(encoding='utf-8'))
-            updated = next(item for item in result['nodes'] if item['id'] == 'call_api')
-            self.assertEqual(updated['title'], 'Reviewed HTTP endpoint')
-            self.assertEqual(updated['retry']['max_attempts'], huge)
-            self.assertEqual(updated['connector']['request']['body']['counter'], huge)
-            self.assertEqual(json.loads(source.read_text(encoding='utf-8')), workflow)
+        source, graph, edited = self.root / 'workflow.json', self.root / 'graph.json', self.root / 'edited.json'
+        source.write_text(json.dumps(workflow), encoding='utf-8')
+        self.assert_cli("validate", source, "--format", "json")
+        self.assert_cli("visualize", source, "-o", graph)
+        graph_data = json.loads(graph.read_text(encoding='utf-8'))
+        target = next(item for item in graph_data['nodes'] if item['properties']['workflow_node_id'] == 'call_api')
+        target['title'] = 'Reviewed HTTP endpoint'
+        graph.write_text(json.dumps(graph_data), encoding='utf-8')
+        self.assert_cli("write-back", source, graph, "-o", edited)
+        self.assert_cli("validate", edited, "--format", "json")
+        result = json.loads(edited.read_text(encoding='utf-8'))
+        updated = next(item for item in result['nodes'] if item['id'] == 'call_api')
+        self.assertEqual(updated['title'], 'Reviewed HTTP endpoint')
+        self.assertEqual(updated['retry']['max_attempts'], huge)
+        self.assertEqual(updated['connector']['request']['body']['counter'], huge)
+        self.assertEqual(json.loads(source.read_text(encoding='utf-8')), workflow)
 
     def test_compile_preserves_frontmatter_identity_and_fixed_duplicate_refusal(self):
-        with TemporaryDirectory() as temporary:
-            source = Path(temporary) / 'SKILL.md'
-            source.write_text('---\nname: intended-name\ndescription: >-\n  First sentence.\n  Next sentence.\nmetadata:\n  name: private-metadata-canary\n---\n## Steps\n1. Review\n', encoding='utf-8')
-            stdout = StringIO()
-            with redirect_stdout(stdout):
-                self.assertEqual(main(['compile', str(source)]), 0)
-            workflow = json.loads(stdout.getvalue())
-            self.assertEqual(workflow['workflow']['id'], 'workflow_intended_name')
-            self.assertEqual(workflow['workflow']['description'], 'First sentence. Next sentence.')
-            self.assertNotIn('private-metadata-canary', stdout.getvalue())
-            source.write_text('---\nname: intended\nname: private-value-canary\n---\n## Steps\n1. Review\n', encoding='utf-8')
-            stdout, stderr = StringIO(), StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                self.assertEqual(main(['compile', str(source)]), 1)
-            self.assertEqual(stdout.getvalue(), '')
-            self.assertIn('Invalid SKILL.md frontmatter', stderr.getvalue())
-            self.assertNotIn('private-value-canary', stderr.getvalue())
+        source = self.root / 'SKILL.md'
+        source.write_text('---\nname: intended-name\ndescription: >-\n  First sentence.\n  Next sentence.\nmetadata:\n  name: private-metadata-canary\n---\n## Steps\n1. Review\n', encoding='utf-8')
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            self.assertEqual(main(['compile', str(source)]), 0)
+        workflow = json.loads(stdout.getvalue())
+        self.assertEqual(workflow['workflow']['id'], 'workflow_intended_name')
+        self.assertEqual(workflow['workflow']['description'], 'First sentence. Next sentence.')
+        self.assertNotIn('private-metadata-canary', stdout.getvalue())
+        source.write_text('---\nname: intended\nname: private-value-canary\n---\n## Steps\n1. Review\n', encoding='utf-8')
+        stdout, stderr = StringIO(), StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            self.assertEqual(main(['compile', str(source)]), 1)
+        self.assertEqual(stdout.getvalue(), '')
+        self.assertIn('Invalid SKILL.md frontmatter', stderr.getvalue())
+        self.assertNotIn('private-value-canary', stderr.getvalue())
 
     def test_version_flag_reports_package_version_without_subcommand(self):
         stdout = StringIO()
@@ -178,28 +225,24 @@ class CliTests(TestCase):
         self.assertEqual(stdout.getvalue(), "skill2workflow 0.1.0\n")
 
     def test_compile_review_is_source_free_and_keeps_default_output_compatible(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            skill = root / "SKILL.md"
-            output = root / "workflow.json"
-            skill.write_text(
-                "---\nname: cli-review\n---\n\n## Checklist\n\n1. Ask for approval\n2. Verify completion\n",
-                encoding="utf-8",
-            )
+        skill = self.root / "SKILL.md"
+        output = self.root / "workflow.json"
+        skill.write_text(
+            "---\nname: cli-review\n---\n\n## Checklist\n\n1. Ask for approval\n2. Verify completion\n",
+            encoding="utf-8",
+        )
 
-            plain_stdout = StringIO()
-            with redirect_stdout(plain_stdout):
-                self.assertEqual(main(["compile", str(skill)]), 0)
-            plain = json.loads(plain_stdout.getvalue())
+        from skill2workflow.compiler import summarize_skill_compile
 
-            review_stdout = StringIO()
-            with redirect_stdout(review_stdout):
-                self.assertEqual(
-                    main(["compile", str(skill), "--output", str(output), "--review"]),
-                    0,
-                )
-            review = json.loads(review_stdout.getvalue())
-            written_workflow = json.loads(output.read_text(encoding="utf-8"))
+        with patch("skill2workflow.cli.summarize_skill_compile", wraps=summarize_skill_compile) as projection:
+            plain_reply = self.assert_cli("compile", skill)
+            projection.assert_not_called()
+            review_reply = self.assert_cli("compile", skill, "--output", output, "--review")
+            projection.assert_called_once()
+        plain = json.loads(plain_reply.stdout)
+
+        review = json.loads(review_reply.stdout)
+        written_workflow = json.loads(output.read_text(encoding="utf-8"))
 
         self.assertEqual(plain["workflow"]["id"], "workflow_cli_review")
         self.assertNotIn("review", plain)
@@ -219,13 +262,10 @@ class CliTests(TestCase):
         self.assertNotIn("Ask for approval", json.dumps(review))
 
     def test_compile_review_wraps_draft_only_when_no_output_file_is_requested(self):
-        with TemporaryDirectory() as temporary:
-            skill = Path(temporary) / "SKILL.md"
-            skill.write_text("## Checklist\n\n1. Review draft\n", encoding="utf-8")
-            stdout = StringIO()
-            with redirect_stdout(stdout):
-                self.assertEqual(main(["compile", str(skill), "--review"]), 0)
-            compiled = json.loads(stdout.getvalue())
+        skill = self.root / "SKILL.md"
+        skill.write_text("## Checklist\n\n1. Review draft\n", encoding="utf-8")
+        reply = self.assert_cli("compile", skill, "--review")
+        compiled = json.loads(reply.stdout)
 
         self.assertEqual(set(compiled), {"workflow", "review"})
         self.assertEqual(compiled["workflow"]["workflow"]["id"], "workflow_skill_workflow")
@@ -235,101 +275,38 @@ class CliTests(TestCase):
         for section in ("Workflow", "Steps"):
             with self.subTest(section=section), TemporaryDirectory() as temporary:
                 skill = Path(temporary) / "SKILL.md"
-                skill.write_text(
-                    "---\nname: cli-process\n---\n\n"
-                    f"## {section}\n\n"
-                    "1. Prepare output\n"
-                    "2. Ask user for approval\n"
-                    "3. Verify completion\n",
-                    encoding="utf-8",
-                )
-                stdout = StringIO()
-                with redirect_stdout(stdout):
-                    self.assertEqual(main(["compile", str(skill), "--review"]), 0)
-                compiled = json.loads(stdout.getvalue())
-                workflow = compiled["workflow"]
-                self.assertEqual(validate_workflow(workflow), [])
-                self.assertEqual(
-                    compiled["review"],
-                    {
-                        "schema_version": "skill2workflow-skill-compile-review-0.1.0",
-                        "ordered_step_count": 3,
-                        "executable_node_count": 3,
-                        "human_gate_count": 1,
-                        "verification_node_count": 1,
-                        "hard_gate_count": 0,
-                        "notices": ["inferred_node:1:step:", "inferred_node:2:human_gate:approval", "inferred_node:3:verification:verify"],
-                    },
-                )
-                nodes = workflow["nodes"][1:-2]
-                self.assertEqual(
-                    [node["title"] for node in nodes],
-                    ["Prepare output", "Ask user for approval", "Verify completion"],
-                )
-                self.assertEqual(
-                    [node["type"] for node in nodes],
-                    ["step", "human_gate", "verification"],
-                )
-                self.assertEqual(
-                    [node["metadata"]["source"] for node in nodes],
-                    [
-                        {
-                            "file": str(skill),
-                            "kind": "ordered_step",
-                            "index": index,
-                            "line": index + 6,
-                            "section": section,
-                            "inferred_type": ["step", "human_gate", "verification"][index - 1],
-                            "matched_term": [None, "approval", "verify"][index - 1],
-                        }
-                        for index in range(1, 4)
-                    ],
-                )
-                self.assertNotIn("Review skill guidance", json.dumps(workflow))
+                skill.write_text(numbered_skill_source(section, "cli-process"), encoding="utf-8")
+                reply = self.assert_cli("compile", skill, "--review")
+                assert_numbered_skill_review(self, json.loads(reply.stdout), section, str(skill))
 
     def test_compile_rejects_ambiguous_process_sections_without_writing_output(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            skill = root / "SKILL.md"
-            output = root / "workflow.json"
-            marker = "private source step must not be echoed"
-            skill.write_text(
-                f"## Workflow\n\n1. {marker}\n\n"
-                "## Steps\n\n1. Verify completion\n",
-                encoding="utf-8",
-            )
-            stdout = StringIO()
-            stderr = StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                exit_code = main(
-                    ["compile", str(skill), "--output", str(output), "--review"]
-                )
-            self.assertEqual(exit_code, 1)
-            self.assertFalse(output.exists())
-            self.assertEqual(stdout.getvalue(), "")
-            self.assertEqual(
-                stderr.getvalue(),
-                "SKILL.md has multiple Workflow or Steps sections; "
-                "use one process section or an explicit Checklist\n",
-            )
-            self.assertNotIn(marker, stderr.getvalue())
+        skill = self.root / "SKILL.md"
+        output = self.root / "workflow.json"
+        marker = "private source step must not be echoed"
+        skill.write_text(
+            f"## Workflow\n\n1. {marker}\n\n"
+            "## Steps\n\n1. Verify completion\n",
+            encoding="utf-8",
+        )
+        reply = self.assert_cli("compile", skill, "--output", output, "--review", status=1)
+        self.assertFalse(output.exists())
+        self.assertEqual(reply.stdout, "")
+        self.assertEqual(
+            reply.stderr,
+            "SKILL.md has multiple Workflow or Steps sections; "
+            "use one process section or an explicit Checklist\n",
+        )
+        self.assertNotIn(marker, reply.stderr)
 
     def test_authoring_export_creates_workflow_review_and_graph(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            skill = root / "SKILL.md"
-            output_dir = root / "authoring"
-            skill.write_text(
-                "---\nname: authoring-export\n---\n\n## Checklist\n\n1. Review draft\n",
-                encoding="utf-8",
-            )
-            stdout = StringIO()
-            with redirect_stdout(stdout):
-                self.assertEqual(
-                    main(["authoring-export", str(skill), "--output-dir", str(output_dir)]),
-                    0,
-                )
-            result = json.loads(stdout.getvalue())
+        skill = self.root / "SKILL.md"
+        output_dir = self.root / "authoring"
+        skill.write_text(
+            "---\nname: authoring-export\n---\n\n## Checklist\n\n1. Review draft\n",
+            encoding="utf-8",
+        )
+        reply = self.assert_cli("authoring-export", skill, "--output-dir", output_dir)
+        result = json.loads(reply.stdout)
 
         self.assertEqual(result["status"], "created")
         self.assertTrue(result["valid"])
@@ -342,115 +319,60 @@ class CliTests(TestCase):
         ])
 
     def test_authoring_export_refuses_secret_like_source_before_creating_output(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            skill = root / "SKILL.md"
-            output_dir = root / "authoring"
-            skill.write_text(
-                "## Checklist\n\n1. Send Bearer abcdefghijklmnop\n",
-                encoding="utf-8",
-            )
-            stderr = StringIO()
-            with redirect_stderr(stderr):
-                exit_code = main(
-                    ["authoring-export", str(skill), "--output-dir", str(output_dir)]
-                )
-
-        self.assertEqual(exit_code, 1)
+        skill = self.root / "SKILL.md"
+        output_dir = self.root / "authoring"
+        skill.write_text(
+            "## Checklist\n\n1. Send Bearer abcdefghijklmnop\n",
+            encoding="utf-8",
+        )
+        reply = self.assert_cli("authoring-export", skill, "--output-dir", output_dir, status=1)
         self.assertFalse(output_dir.exists())
-        self.assertIn("secret-like", stderr.getvalue())
-        self.assertNotIn("abcdefghijklmnop", stderr.getvalue())
+
+        self.assertIn("secret-like", reply.stderr)
+        self.assertNotIn("abcdefghijklmnop", reply.stderr)
+
+    def export_draft(self):
+        skill, output = self.root / "SKILL.md", self.root / "authoring"
+        skill.write_text("## Checklist\n\n1. Review draft\n", encoding="utf-8")
+        self.assert_cli("authoring-export", skill, "--output-dir", output)
+        return skill, output
 
     def test_authoring_verify_reports_invalid_tampered_artifacts_with_a_failure_exit(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            skill = root / "SKILL.md"
-            output_dir = root / "authoring"
-            skill.write_text("## Checklist\n\n1. Review draft\n", encoding="utf-8")
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(["authoring-export", str(skill), "--output-dir", str(output_dir)]),
-                    0,
-                )
-            workflow_path = output_dir / "workflow.json"
-            workflow_path.write_text("{}", encoding="utf-8")
-            stdout = StringIO()
-            with redirect_stdout(stdout):
-                exit_code = main(["authoring-verify", str(output_dir)])
-            report = json.loads(stdout.getvalue())
+        _, output_dir = self.export_draft()
+        workflow_path = output_dir / "workflow.json"
+        workflow_path.write_text("{}", encoding="utf-8")
+        reply = self.assert_cli("authoring-verify", output_dir, status=1)
+        report = json.loads(reply.stdout)
 
-        self.assertEqual(exit_code, 1)
         self.assertFalse(report["valid"])
         self.assertEqual(report["errors"], [{"code": "artifact_file_digest_mismatch"}])
 
     def test_authoring_repair_rebuilds_a_tampered_set_and_preserves_a_backup(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            skill = root / "SKILL.md"
-            output_dir = root / "authoring"
-            backup_dir = root / "authoring-before-repair"
-            skill.write_text("## Checklist\n\n1. Review draft\n", encoding="utf-8")
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(["authoring-export", str(skill), "--output-dir", str(output_dir)]),
-                    0,
-                )
-            (output_dir / "workflow.json").write_text("{}", encoding="utf-8")
-            stdout = StringIO()
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "authoring-repair",
-                        str(skill),
-                        str(output_dir),
-                        "--backup-dir",
-                        str(backup_dir),
-                    ]
-                )
-            result = json.loads(stdout.getvalue())
-            backup_exists = backup_dir.is_dir()
-            verification_stdout = StringIO()
-            with redirect_stdout(verification_stdout):
-                verification_exit = main(["authoring-verify", str(output_dir)])
+        skill, output_dir = self.export_draft()
+        backup_dir = self.root / "authoring-before-repair"
+        (output_dir / "workflow.json").write_text("{}", encoding="utf-8")
+        reply = self.assert_cli("authoring-repair", skill, output_dir, "--backup-dir", backup_dir)
+        result = json.loads(reply.stdout)
+        backup_exists = backup_dir.is_dir()
+        verification_reply = self.assert_cli("authoring-verify", output_dir)
 
-        self.assertEqual(exit_code, 0)
         self.assertEqual(result["status"], "repaired")
         self.assertFalse(result["previous_valid"])
         self.assertEqual(result["previous_errors"], ["artifact_file_digest_mismatch"])
         self.assertTrue(backup_exists)
-        self.assertEqual(verification_exit, 0)
-        self.assertTrue(json.loads(verification_stdout.getvalue())["valid"])
+        self.assertTrue(json.loads(verification_reply.stdout)["valid"])
 
     def test_authoring_repair_dry_run_does_not_create_the_requested_backup(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            skill = root / "SKILL.md"
-            output_dir = root / "authoring"
-            backup_dir = root / "authoring-before-repair"
-            skill.write_text("## Checklist\n\n1. Review draft\n", encoding="utf-8")
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(["authoring-export", str(skill), "--output-dir", str(output_dir)]),
-                    0,
-                )
-            before = (output_dir / "workflow.json").read_bytes()
-            stdout = StringIO()
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "authoring-repair",
-                        str(skill),
-                        str(output_dir),
-                        "--backup-dir",
-                        str(backup_dir),
-                        "--dry-run",
-                    ]
-                )
-            result = json.loads(stdout.getvalue())
-            after = (output_dir / "workflow.json").read_bytes()
-            backup_exists = backup_dir.exists()
+        skill, output_dir = self.export_draft()
+        backup_dir = self.root / "authoring-before-repair"
+        before = (output_dir / "workflow.json").read_bytes()
+        reply = self.assert_cli(
+            "authoring-repair", skill, output_dir, "--backup-dir", backup_dir, "--dry-run",
+        )
+        result = json.loads(reply.stdout)
+        after = (output_dir / "workflow.json").read_bytes()
+        backup_exists = backup_dir.exists()
 
-        self.assertEqual(exit_code, 0)
         self.assertEqual(result["status"], "ready")
         self.assertTrue(result["valid"])
         self.assertTrue(result["previous_valid"])
@@ -458,58 +380,35 @@ class CliTests(TestCase):
         self.assertFalse(backup_exists)
 
     def test_authoring_bundle_creates_a_portable_bundle_only_after_artifact_verification(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            skill = root / "SKILL.md"
-            output_dir = root / "authoring"
-            bundle_path = root / "authoring.s2w"
-            skill.write_text("## Checklist\n\n1. Review draft\n", encoding="utf-8")
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(["authoring-export", str(skill), "--output-dir", str(output_dir)]),
-                    0,
-                )
-            output = StringIO()
-            with redirect_stdout(output):
-                bundle_exit = main(
-                    ["authoring-bundle", str(output_dir), "--output", str(bundle_path)]
-                )
-            verified = StringIO()
-            with redirect_stdout(verified):
-                verify_exit = main(["bundle-verify", str(bundle_path)])
+        from skill2workflow.compiler import validate_workflow_structured
 
-        self.assertEqual(bundle_exit, 0)
-        self.assertTrue(json.loads(output.getvalue())["valid"])
-        self.assertEqual(verify_exit, 0)
-        self.assertTrue(json.loads(verified.getvalue())["valid"])
+        _, output_dir = self.export_draft()
+        bundle_path = self.root / "authoring.s2w"
+        with patch("skill2workflow.authoring_artifacts.validate_workflow_structured",
+                   wraps=validate_workflow_structured) as checked, \
+                patch("skill2workflow.bundles.validate_workflow_structured", checked):
+            bundle_reply = self.assert_cli("authoring-bundle", output_dir, "--output", bundle_path)
+        self.assertEqual(checked.call_count, 1)
+        verified_reply = self.assert_cli("bundle-verify", bundle_path)
+
+        self.assertTrue(json.loads(bundle_reply.stdout)["valid"])
+        self.assertTrue(json.loads(verified_reply.stdout)["valid"])
 
     def test_authoring_bundle_refuses_a_tampered_artifact_before_creating_output(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            skill = root / "SKILL.md"
-            output_dir = root / "authoring"
-            bundle_path = root / "authoring.s2w"
-            skill.write_text("## Checklist\n\n1. Review draft\n", encoding="utf-8")
-            with redirect_stdout(StringIO()):
-                main(["authoring-export", str(skill), "--output-dir", str(output_dir)])
-            (output_dir / "workflow.json").write_text("{}", encoding="utf-8")
+        _, output_dir = self.export_draft()
+        bundle_path = self.root / "authoring.s2w"
+        (output_dir / "workflow.json").write_text("{}", encoding="utf-8")
 
-            with redirect_stderr(StringIO()):
-                exit_code = main(
-                    ["authoring-bundle", str(output_dir), "--output", str(bundle_path)]
-                )
+        self.assert_cli("authoring-bundle", output_dir, "--output", bundle_path, status=1)
 
-            self.assertEqual(exit_code, 1)
-            self.assertFalse(bundle_path.exists())
+        self.assertFalse(bundle_path.exists())
 
     def test_authoring_publish_verifies_and_publishes_without_running(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            skill = root / "SKILL.md"
-            output_dir = root / "authoring"
-            state_dir = root / "state"
-            skill.write_text(
-                """---
+        skill = self.root / "SKILL.md"
+        output_dir = self.root / "authoring"
+        state_dir = self.root / "state"
+        skill.write_text(
+            """---
 name: authoring-publish
 ---
 
@@ -518,113 +417,51 @@ name: authoring-publish
 1. Ask an operator for approval
 2. Record completion
 """,
-                encoding="utf-8",
-            )
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(["authoring-export", str(skill), "--output-dir", str(output_dir)]),
-                    0,
-                )
-            stdout = StringIO()
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "authoring-publish",
-                        str(output_dir),
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                    ]
-                )
+            encoding="utf-8",
+        )
+        self.assert_cli("authoring-export", skill, "--output-dir", output_dir)
+        reply = self.assert_cli(
+            "authoring-publish", output_dir, "--state-dir", state_dir, "--storage", "sqlite",
+        )
 
-        result = json.loads(stdout.getvalue())
-        self.assertEqual(exit_code, 0)
+        result = json.loads(reply.stdout)
         self.assertEqual(result["status"], "published")
         self.assertEqual(result["workflow_id"], "workflow_authoring_publish")
         self.assertFalse("run_id" in result)
 
     def test_authoring_publish_refuses_tampered_artifact_before_state_initialization(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            skill = root / "SKILL.md"
-            output_dir = root / "authoring"
-            state_dir = root / "state"
-            skill.write_text("## Checklist\n\n1. Review draft\n", encoding="utf-8")
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(["authoring-export", str(skill), "--output-dir", str(output_dir)]),
-                    0,
-                )
-            (output_dir / "workflow.json").write_text("{}", encoding="utf-8")
-            stderr = StringIO()
-            with redirect_stderr(stderr):
-                exit_code = main(
-                    [
-                        "authoring-publish",
-                        str(output_dir),
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                    ]
-                )
-            self.assertEqual(exit_code, 1)
-            self.assertEqual(stderr.getvalue(), "authoring artifact verification failed\n")
-            self.assertFalse(state_dir.exists())
+        _, output_dir = self.export_draft()
+        state_dir = self.root / "state"
+        (output_dir / "workflow.json").write_text("{}", encoding="utf-8")
+        reply = self.assert_cli(
+            "authoring-publish", output_dir, "--state-dir", state_dir, "--storage", "sqlite", status=1,
+        )
+        self.assertEqual(reply.stderr, "authoring artifact verification failed\n")
+        self.assertFalse(state_dir.exists())
 
     def test_explicit_connector_fixture_runs_local_and_bundle_workflows(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            fixture = Path(__file__).resolve().parents[1] / "examples" / "connectors" / "local_echo_connector.py"
-            workflow = _external_connector_workflow()
-            connector = workflow["nodes"][1]["connector"]
-            connector["request"]["input_mapping"] = []
-            connector["credentials"] = []
-            workflow_path = root / "workflow.json"
-            bundle_path = root / "workflow.s2w"
-            workflow_path.write_text(json.dumps(workflow), encoding="utf-8")
+        fixture = Path(__file__).resolve().parents[1] / "examples" / "connectors" / "local_echo_connector.py"
+        workflow = _external_connector_workflow()
+        connector = workflow["nodes"][1]["connector"]
+        connector["request"]["input_mapping"] = []
+        connector["credentials"] = []
+        workflow_path = self.root / "workflow.json"
+        bundle_path = self.root / "workflow.s2w"
+        workflow_path.write_text(json.dumps(workflow), encoding="utf-8")
 
-            run_stdout = StringIO()
-            with redirect_stdout(run_stdout):
-                run_exit = main(
-                    [
-                        "run",
-                        str(workflow_path),
-                        "--state-dir",
-                        str(root / "run-state"),
-                        "--storage",
-                        "sqlite",
-                        "--connector-fixture",
-                        str(fixture),
-                    ]
-                )
+        run_reply = self.assert_cli(
+            "run", workflow_path, "--state-dir", self.root / "run-state", "--storage", "sqlite",
+            "--connector-fixture", fixture,
+        )
 
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(["bundle-create", str(workflow_path), "--output", str(bundle_path)]),
-                    0,
-                )
-            bundle_stdout = StringIO()
-            with redirect_stdout(bundle_stdout):
-                bundle_exit = main(
-                    [
-                        "bundle-run",
-                        str(bundle_path),
-                        "--state-dir",
-                        str(root / "bundle-state"),
-                        "--storage",
-                        "sqlite",
-                        "--allow-side-effects",
-                        "--connector-fixture",
-                        str(fixture),
-                    ]
-                )
+        self.assert_cli("bundle-create", workflow_path, "--output", bundle_path)
+        bundle_reply = self.assert_cli(
+            "bundle-run", bundle_path, "--state-dir", self.root / "bundle-state", "--storage", "sqlite",
+            "--allow-side-effects", "--connector-fixture", fixture,
+        )
 
-        run_result = json.loads(run_stdout.getvalue())
-        bundle_result = json.loads(bundle_stdout.getvalue())
-        self.assertEqual(run_exit, 0)
-        self.assertEqual(bundle_exit, 0)
+        run_result = json.loads(run_reply.stdout)
+        bundle_result = json.loads(bundle_reply.stdout)
         self.assertEqual(run_result["status"], "completed")
         self.assertEqual(bundle_result["status"], "completed")
         self.assertEqual(
@@ -638,14 +475,9 @@ name: authoring-publish
 
     def test_connectors_command_inspects_explicit_fixture_manifest(self):
         fixture = Path(__file__).resolve().parents[1] / "examples" / "connectors" / "local_echo_connector.py"
-        stdout = StringIO()
-        with redirect_stdout(stdout):
-            exit_code = main(
-                ["connectors", "--connector-fixture", str(fixture)]
-            )
+        reply = self.assert_cli("connectors", "--connector-fixture", fixture)
 
-        manifests = json.loads(stdout.getvalue())
-        self.assertEqual(exit_code, 0)
+        manifests = json.loads(reply.stdout)
         self.assertEqual(
             [manifest["id"] for manifest in manifests],
             ["manual", "http", "http_assert", "local_echo"],
@@ -655,860 +487,225 @@ name: authoring-publish
         self.assertEqual(local_echo["node_types"], ["tool_call"])
 
     def test_resume_accepts_explicit_connector_fixture_for_local_processes(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            fixture = Path(__file__).resolve().parents[1] / "examples" / "connectors" / "local_echo_connector.py"
-            workflow = _approval_workflow()
-            workflow["nodes"].insert(
-                2,
-                {
-                    "id": "call_echo",
-                    "type": "tool_call",
-                    "title": "Call local echo",
-                    "connector": {
-                        "id": "local_echo",
-                        "kind": "local_echo",
-                        "request": {"body": {"source": "cli"}},
-                    },
-                    "on_success": "end",
-                    "on_failure": "failure",
+        fixture = Path(__file__).resolve().parents[1] / "examples" / "connectors" / "local_echo_connector.py"
+        workflow = _approval_workflow()
+        workflow["nodes"].insert(
+            2,
+            {
+                "id": "call_echo",
+                "type": "tool_call",
+                "title": "Call local echo",
+                "connector": {
+                    "id": "local_echo",
+                    "kind": "local_echo",
+                    "request": {"body": {"source": "cli"}},
                 },
-            )
-            workflow["nodes"][1]["on_success"] = "call_echo"
-            workflow["edges"] = [
-                edge for edge in workflow["edges"] if edge["id"] != "edge_review_end"
-            ]
-            workflow["edges"].append(
-                {"id": "edge_review_echo", "from": "review", "to": "call_echo", "label": "next"}
-            )
-            workflow["edges"].append(
-                {"id": "edge_echo_end", "from": "call_echo", "to": "end", "label": "next"}
-            )
-            workflow["edges"].append(
-                {"id": "edge_echo_failure", "from": "call_echo", "to": "failure", "label": "failure"}
-            )
-            workflow_path = root / "workflow.json"
-            state_dir = root / "state"
-            workflow_path.write_text(json.dumps(workflow), encoding="utf-8")
-            run_stdout = StringIO()
-            with redirect_stdout(run_stdout):
-                run_exit = main(
-                    [
-                        "run",
-                        str(workflow_path),
-                        "--state-dir",
-                        str(state_dir),
-                        "--connector-fixture",
-                        str(fixture),
-                    ]
-                )
-            run_id = json.loads(run_stdout.getvalue())["run_id"]
-            resume_stdout = StringIO()
-            with redirect_stdout(resume_stdout):
-                resume_exit = main(
-                    [
-                        "resume",
-                        run_id,
-                        "--state-dir",
-                        str(state_dir),
-                        "--connector-fixture",
-                        str(fixture),
-                    ]
-                )
+                "on_success": "end",
+                "on_failure": "failure",
+            },
+        )
+        workflow["nodes"][1]["on_success"] = "call_echo"
+        workflow["edges"] = [
+            edge for edge in workflow["edges"] if edge["id"] != "edge_review_end"
+        ]
+        workflow["edges"].append(
+            {"id": "edge_review_echo", "from": "review", "to": "call_echo", "label": "next"}
+        )
+        workflow["edges"].append(
+            {"id": "edge_echo_end", "from": "call_echo", "to": "end", "label": "next"}
+        )
+        workflow["edges"].append(
+            {"id": "edge_echo_failure", "from": "call_echo", "to": "failure", "label": "failure"}
+        )
+        workflow_path = self.root / "workflow.json"
+        state_dir = self.root / "state"
+        workflow_path.write_text(json.dumps(workflow), encoding="utf-8")
+        run_reply = self.assert_cli(
+            "run", workflow_path, "--state-dir", state_dir, "--connector-fixture", fixture,
+        )
+        run_id = json.loads(run_reply.stdout)["run_id"]
+        resume_reply = self.assert_cli(
+            "resume", run_id, "--state-dir", state_dir, "--connector-fixture", fixture,
+        )
 
-        self.assertEqual(run_exit, 0)
-        self.assertEqual(resume_exit, 0)
-        self.assertEqual(json.loads(run_stdout.getvalue())["status"], "waiting")
-        self.assertEqual(json.loads(resume_stdout.getvalue())["status"], "completed")
+        self.assertEqual(json.loads(run_reply.stdout)["status"], "waiting")
+        self.assertEqual(json.loads(resume_reply.stdout)["status"], "completed")
 
     def test_cancel_run_command_cancels_waiting_published_run(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            state_dir = root / "state"
-            workflow_path = root / "workflow.json"
-            workflow_path.write_text(json.dumps(_approval_workflow()), encoding="utf-8")
-            run_stdout = StringIO()
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(
-                        [
-                            "publish",
-                            str(workflow_path),
-                            "--state-dir",
-                            str(state_dir),
-                            "--storage",
-                            "sqlite",
-                        ]
-                    ),
-                    0,
-                )
-            with redirect_stdout(run_stdout):
-                self.assertEqual(
-                    main(
-                        [
-                            "run-published",
-                            "workflow_demo",
-                            "--version",
-                            "0.1.0",
-                            "--state-dir",
-                            str(state_dir),
-                            "--storage",
-                            "sqlite",
-                        ]
-                    ),
-                    0,
-                )
-            run_id = json.loads(run_stdout.getvalue())["run_id"]
-            cancel_stdout = StringIO()
+        state_dir = self.root / "state"
+        workflow_path = self.write_workflow(_approval_workflow())
+        self.assert_cli("publish", workflow_path, "--state-dir", state_dir, "--storage", "sqlite")
+        run_reply = self.assert_cli(
+            "run-published", "workflow_demo", "--version", "0.1.0", "--state-dir", state_dir,
+            "--storage", "sqlite",
+        )
+        run_id = json.loads(run_reply.stdout)["run_id"]
 
-            with redirect_stdout(cancel_stdout):
-                exit_code = main(
-                    [
-                        "cancel-run",
-                        run_id,
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                    ]
-                )
+        cancel_reply = self.assert_cli("cancel-run", run_id, "--state-dir", state_dir, "--storage", "sqlite")
 
-        self.assertEqual(exit_code, 0)
-        cancellation = json.loads(cancel_stdout.getvalue())
+        cancellation = json.loads(cancel_reply.stdout)
         self.assertEqual(cancellation["status"], "cancelled")
         self.assertEqual(set(cancellation), {"run_id", "status"})
 
     def test_cancel_run_missing_id_uses_fixed_error_without_traceback(self):
-        with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp) / "state"
-            from skill2workflow.control_plane import LocalControlPlane
+        state_dir = self.root / "state"
+        from skill2workflow.control_plane import LocalControlPlane
 
-            LocalControlPlane(state_dir, storage="sqlite")
-            stderr = StringIO()
-            with redirect_stderr(stderr):
-                exit_code = main(
-                    [
-                        "cancel-run",
-                        "run_missing123",
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                    ]
-                )
+        LocalControlPlane(state_dir, storage="sqlite")
+        reply = self.assert_cli(
+            "cancel-run", "run_missing123", "--state-dir", state_dir, "--storage", "sqlite", status=1,
+        )
 
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(stderr.getvalue(), "run not found\n")
+        self.assertEqual(reply.stderr, "run not found\n")
 
     def test_service_action_commands_keep_remote_operator_contract_compact(self):
-        resume_stdout = StringIO()
-        cancel_stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        with patch(
-            "skill2workflow.cli.post_run_resume",
-            return_value={"run_id": "run_remote_1", "status": "failed", "approved": False},
-        ) as resume:
-            with redirect_stdout(resume_stdout):
-                resume_exit = main(
-                    [
-                        "service-resume",
-                        "run_remote_1",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                        "--reject",
-                    ]
-                )
-        with patch(
-            "skill2workflow.cli.post_run_cancel",
-            return_value={"run_id": "run_remote_1", "status": "cancelled"},
-        ) as cancel:
-            with redirect_stdout(cancel_stdout):
-                cancel_exit = main(
-                    [
-                        "service-cancel",
-                        "run_remote_1",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(resume_exit, 0)
-        self.assertEqual(cancel_exit, 0)
-        self.assertEqual(json.loads(resume_stdout.getvalue())["approved"], False)
-        self.assertEqual(json.loads(cancel_stdout.getvalue())["status"], "cancelled")
-        resume.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            "run_remote_1",
-            approved=False,
+        run_id = "run_remote_1"
+        self.assert_service_report(
+            "post_run_resume", ["service-resume", run_id, "--reject"],
+            {"run_id": run_id, "status": "failed", "approved": False}, run_id, approved=False,
         )
-        cancel.assert_called_once_with("https://service.example", token_file, "run_remote_1")
+        self.assert_service_report(
+            "post_run_cancel", ["service-cancel", run_id],
+            {"run_id": run_id, "status": "cancelled"}, run_id,
+        )
 
     def test_service_show_command_prints_redacted_run_detail(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = {
             "schema_version": "skill2workflow-run-detail-0.1.0",
             "run": {"run_id": "run_remote_1", "status": "waiting"},
             "events": [],
             "window": {"max_events": 50, "total": 0, "returned": 0, "truncated": False},
         }
-        with patch(
-            "skill2workflow.cli.fetch_run_detail",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-show",
-                        "run_remote_1",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with("https://service.example", token_file, "run_remote_1", detail_version=None)
+        self.assert_service_report(
+            'fetch_run_detail', ['service-show', 'run_remote_1'], expected,
+            'run_remote_1', detail_version=None,
+        )
 
     def test_service_runs_command_prints_redacted_run_list(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "schema_version": "skill2workflow-run-list-0.1.0",
-            "summary": {
-                "total": 0,
-                "status_counts": {
-                    "created": 0,
-                    "running": 0,
-                    "waiting": 0,
-                    "completed": 0,
-                    "failed": 0,
-                    "cancelled": 0,
-                    "interrupted": 0,
-                    "other": 0,
-                },
-            },
-            "runs": [],
-            "window": {"max_items": 100, "total": 0, "returned": 0, "truncated": False},
-        }
-        with patch(
-            "skill2workflow.cli.fetch_run_list",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-runs",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with("https://service.example", token_file)
+        expected = run_listing()
+        self.assert_service_report(
+            'fetch_run_list', ['service-runs'], expected,
+        )
 
     def test_service_run_page_command_prints_filtered_cursor_page(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "schema_version": "skill2workflow-run-list-0.2.0",
-            "summary": {"total": 0, "status_counts": {
-                "created": 0, "running": 0, "waiting": 0, "completed": 0,
-                "failed": 0, "cancelled": 0, "interrupted": 0, "other": 0,
-            }},
-            "filters": {"status": "failed", "workflow_id": "workflow"},
-            "runs": [],
-            "window": {"max_items": 25, "total": 0, "returned": 0, "has_more": False, "next_cursor": None},
-        }
-        with patch(
-            "skill2workflow.cli.fetch_run_page",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-run-page",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                        "--status",
-                        "failed",
-                        "--workflow-id",
-                        "workflow",
-                        "--cursor",
-                        "cursor-token",
-                        "--max-items",
-                        "25",
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            max_items=25,
-            cursor="cursor-token",
-            status="failed",
-            workflow_id="workflow",
+        expected = filtered_run_page(25)
+        self.assert_service_report(
+            'fetch_run_page',
+            [
+                'service-run-page', '--status', 'failed', '--workflow-id', 'workflow', '--cursor',
+                'cursor-token', '--max-items', '25',
+            ], expected,
+            max_items=25, cursor='cursor-token', status='failed', workflow_id='workflow',
         )
 
-    def test_service_recurring_schedules_command_prints_redacted_inventory(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "schema_version": "skill2workflow-recurring-schedule-list-0.1.0",
-            "summary": {
-                "total": 0,
-                "status_counts": {"active": 0, "disabled": 0, "other": 0},
-            },
-            "schedules": [],
-            "window": {"max_items": 100, "total": 0, "returned": 0, "truncated": False},
-        }
-        with patch(
-            "skill2workflow.cli.fetch_recurring_schedule_list",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-recurring-schedules",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with("https://service.example", token_file)
-
-    def test_service_recurring_dispatches_command_supports_schedule_filter(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "schema_version": "skill2workflow-recurring-schedule-dispatch-list-0.1.0",
-            "schedule_id": "schedule_hourly_report",
-            "summary": {
-                "total": 0,
-                "status_counts": {
-                    "claimed": 0,
-                    "completed": 0,
-                    "failed": 0,
-                    "skipped": 0,
-                    "uncertain": 0,
-                    "other": 0,
-                },
-            },
-            "dispatches": [],
-            "window": {"max_items": 100, "total": 0, "returned": 0, "truncated": False},
-        }
-        with patch(
-            "skill2workflow.cli.fetch_recurring_schedule_dispatches",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-recurring-dispatches",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                        "--schedule-id",
-                        "schedule_hourly_report",
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with(
-            "https://service.example", token_file, "schedule_hourly_report"
+    def test_authenticated_report_commands_preserve_wire_documents_filters_and_cursors(self):
+        schedule = "schedule_hourly_report"
+        dispatch = "dispatch_001"
+        run_id = "run_remote_1"
+        review = dispatch_review(changed=True)
+        review_options = ["--expected-completed-at", review["expected_completed_at"], "--outcome", review["outcome"]]
+        cases = (
+            (["service-recurring-schedules"], "/api/v1/recurring-schedules", schedule_list()),
+            (["service-recurring-dispatches", "--schedule-id", schedule],
+             f"/api/v1/recurring-schedules/{schedule}/dispatches", dispatch_list(schedule)),
+            (["service-recurring-dispatch-page", "--schedule-id", schedule, "--cursor", "cursor-token", "--max-items", "1"],
+             f"/api/v1/recurring-schedules/{schedule}/dispatch-pages?max_items=1&cursor=cursor-token",
+             dispatch_page(schedule, next_cursor="next-page")),
+            (["service-recurring-dispatch-review-get", dispatch],
+             f"/api/v1/recurring-schedule-dispatches/{dispatch}/review", dispatch_review()),
+            (["service-workflow-artifacts"], "/api/v1/workflow-artifacts", artifact_report()),
+            (["service-backup-readiness"], "/api/v1/backup-readiness", backup_readiness()),
+            (["service-backup-inventory", "--max-items", "7"], "/api/v1/backup-inventory?max_items=7", backup_inventory()),
+            (["service-backup-inventory-page", "--max-items", "7", "--cursor", "cursor-token"],
+             "/api/v1/backup-inventory-pages?max_items=7&cursor=cursor-token", backup_page()),
+            (["service-audit-integrity"], "/api/v1/audit-integrity", audit_integrity()),
+            (["service-runtime-info"], "/api/v1/runtime-info", runtime_info()),
+            (["service-audit-consistency"], "/api/v1/audit-consistency", audit_consistency(run_id)),
+            (["service-audit-consistency", "--run-id", run_id],
+             f"/api/v1/audit-consistency/{run_id}", audit_consistency(run_id)),
+            (["service-audit-events", "--max-items", "10", "--cursor", "cursor-token", "--workflow-id", "workflow",
+              "--workflow-version", "0.1.0", "--run-id", run_id, "--event-type", "connector_failed"],
+             "/api/v1/audit-events?max_items=10&cursor=cursor-token&workflow_id=workflow&workflow_version=0.1.0"
+             + f"&run_id={run_id}&event_type=connector_failed", audit_page(run_id)),
+        )
+        for args, path, payload in cases:
+            with self.subTest(command=args):
+                self.assert_service_wire(args, "GET", path, payload)
+        self.assert_service_wire(
+            ["service-recurring-dispatch-review", dispatch, *review_options], "POST",
+            f"/api/v1/recurring-schedule-dispatches/{dispatch}/review", review,
+            body={"expected_completed_at": review["expected_completed_at"], "outcome": review["outcome"]},
         )
 
-    def test_service_recurring_dispatch_page_command_supports_cursor(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "schema_version": "skill2workflow-recurring-schedule-dispatch-page-0.1.0",
-            "schedule_id": "schedule_hourly_report",
-            "summary": {
-                "total": 1,
-                "status_counts": {
-                    "claimed": 0, "completed": 1, "failed": 0,
-                    "skipped": 0, "uncertain": 0, "other": 0,
-                },
-            },
-            "dispatches": [],
-            "window": {
-                "max_items": 1, "total": 1, "returned": 0,
-                "has_more": True, "next_cursor": "next-page",
-            },
-        }
-        with patch(
-            "skill2workflow.cli.fetch_recurring_schedule_dispatch_page",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-recurring-dispatch-page",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                        "--schedule-id",
-                        "schedule_hourly_report",
-                        "--cursor",
-                        "cursor-token",
-                        "--max-items",
-                        "1",
-                    ]
-                )
+    def assert_service_wire(self, args, method, path, payload, *, body=b""):
+        token = "cli-contract-test-token-0123456789abcdef"
+        with asserted_exchanges(self, token, (method, path, body, payload)) as (url, credential):
+            reply = self.assert_cli(*args, "--service-url", url, "--auth-token-file", credential)
+        self.assertEqual(json.loads(reply.stdout), payload)
 
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            schedule_id="schedule_hourly_report",
-            max_items=1,
-            cursor="cursor-token",
+    def test_service_retention_commands_load_the_named_policy_and_print_blocked_reports(self):
+        from skill2workflow.cli import _load_json
+        policy_file = self.root / "retention.json"
+        blocked = backup_plan()
+        blocked.update(status="blocked", inventory={"max_items": 1000, "returned": 1000, "truncated": True},
+                       summary=dict.fromkeys(blocked["summary"]), blocking_reasons=["inventory_truncated"])
+        cases = (
+            ("service-backup-retention-plan", "fetch_backup_retention_plan", {"policy": "value"}, blocked),
+            ("service-retention-readiness", "fetch_retention_readiness",
+             {"schema_version": "skill2workflow-retention-policy-0.3.0"},
+             {"schema_version": "skill2workflow-retention-readiness-0.1.0", "status": "blocked"}),
         )
-
-    def test_service_recurring_dispatch_review_commands_preserve_cas_and_outcome(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "schema_version": "skill2workflow-recurring-schedule-dispatch-review-0.1.0",
-            "dispatch_id": "dispatch_001",
-            "schedule_id": "schedule_hourly_report",
-            "scheduled_for": "2026-08-11T00:00:00+00:00",
-            "status": "uncertain",
-            "expected_completed_at": "2026-08-11T00:01:00+00:00",
-            "outcome": "effect_not_observed",
-            "reviewed_at": "2026-08-11T00:02:00+00:00",
-            "changed": True,
-        }
-        with patch(
-            "skill2workflow.cli.post_recurring_schedule_dispatch_review",
-            return_value=expected,
-        ) as review:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-recurring-dispatch-review",
-                        "dispatch_001",
-                        "--expected-completed-at",
-                        "2026-08-11T00:01:00+00:00",
-                        "--outcome",
-                        "effect_not_observed",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        review.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            "dispatch_001",
-            expected_completed_at="2026-08-11T00:01:00+00:00",
-            outcome="effect_not_observed",
-        )
-
-        stdout = StringIO()
-        expected["changed"] = False
-        with patch(
-            "skill2workflow.cli.fetch_recurring_schedule_dispatch_review",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-recurring-dispatch-review-get",
-                        "dispatch_001",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with("https://service.example", token_file, "dispatch_001")
-
-    def test_service_workflow_artifacts_command_prints_report(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "schema_version": "skill2workflow-workflow-artifact-report-0.1.0",
-            "status": "clean",
-            "summary": {
-                "registry_records": 0,
-                "referenced_artifacts": 0,
-                "filesystem_artifacts": 0,
-                "healthy": 0,
-                "issue_count": 0,
-                "missing": 0,
-                "unsafe_reference": 0,
-                "unsafe_artifact": 0,
-                "invalid_json": 0,
-                "oversized": 0,
-                "checksum_mismatch": 0,
-                "orphaned": 0,
-                "truncated": False,
-            },
-            "issues": [],
-        }
-        with patch(
-            "skill2workflow.cli.fetch_workflow_artifact_report",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-workflow-artifacts",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with("https://service.example", token_file)
-
-    def test_service_backup_readiness_command_prints_report(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "schema_version": "skill2workflow-backup-readiness-0.1.0",
-            "status": "blocked",
-            "storage": "sqlite",
-            "state_layout_version": "skill2workflow-sqlite-layout-0.1.0",
-            "database_count": 3,
-            "workflow_artifact_count": 0,
-            "active_scheduler_lease": True,
-            "scheduler_database_synthesized": False,
-            "backup_allowed": False,
-            "blocking_reasons": ["active_scheduler_lease"],
-        }
-        with patch(
-            "skill2workflow.cli.fetch_backup_readiness",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-backup-readiness",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with("https://service.example", token_file)
-
-    def test_service_backup_inventory_command_prints_inventory(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "schema_version": "skill2workflow-remote-backup-inventory-0.1.0",
-            "status": "ok",
-            "total": 1,
-            "backups": [],
-            "window": {"max_items": 7, "returned": 0, "truncated": True},
-        }
-        with patch(
-            "skill2workflow.cli.fetch_backup_inventory",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-backup-inventory",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                        "--max-items",
-                        "7",
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with(
-            "https://service.example", token_file, max_items=7
-        )
-
-    def test_service_backup_inventory_page_command_prints_page(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "schema_version": "skill2workflow-remote-backup-inventory-page-0.1.0",
-            "status": "ok",
-            "total": 2,
-            "backups": [],
-            "window": {
-                "max_items": 7,
-                "total": 2,
-                "returned": 0,
-                "has_more": True,
-                "next_cursor": "cursor-next",
-            },
-        }
-        with patch(
-            "skill2workflow.cli.fetch_backup_inventory_page",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-backup-inventory-page",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                        "--max-items",
-                        "7",
-                        "--cursor",
-                        "cursor-token",
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            max_items=7,
-            cursor="cursor-token",
-        )
-
-    def test_service_backup_retention_plan_command_prints_plan(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        policy_file = Path("/private/backup-retention.json")
-        expected = {
-            "schema_version": "skill2workflow-remote-backup-retention-plan-0.1.0",
-            "status": "blocked",
-            "storage": "filesystem",
-            "policy_sha256": "a" * 64,
-            "expire_before": "2026-08-14T00:00:03+00:00",
-            "minimum_keep": 1,
-            "inventory": {"max_items": 1000, "returned": 1000, "truncated": True},
-            "summary": {
-                "valid_backups": None,
-                "invalid_backups": None,
-                "eligible_backups": None,
-                "eligible_bytes": None,
-                "preserved_backups": None,
-                "preserved_bytes": None,
-            },
-            "blocking_reasons": ["inventory_truncated"],
-        }
-        with patch(
-            "skill2workflow.cli.fetch_backup_retention_plan", return_value=expected
-        ) as fetch, patch(
-            "skill2workflow.cli._load_json", return_value={"policy": "value"}
-        ):
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-backup-retention-plan",
-                        str(policy_file),
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with(
-            "https://service.example", token_file, {"policy": "value"}
-        )
-
-    def test_service_retention_readiness_command_loads_policy_and_prints_report(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        policy_file = Path("/private/retention.json")
-        policy = {"schema_version": "skill2workflow-retention-policy-0.3.0"}
-        expected = {
-            "schema_version": "skill2workflow-retention-readiness-0.1.0",
-            "status": "blocked",
-        }
-        with patch("skill2workflow.cli._load_json", return_value=policy) as load, patch(
-            "skill2workflow.cli.fetch_retention_readiness",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-retention-readiness",
-                        str(policy_file),
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        load.assert_called_once_with(policy_file)
-        fetch.assert_called_once_with("https://service.example", token_file, policy)
+        for command, operation, policy, report in cases:
+            with self.subTest(command=command), patch("skill2workflow.cli._load_json", wraps=_load_json) as load:
+                policy_file.write_text(json.dumps(policy), encoding="utf-8")
+                self.assert_service_report(operation, [command, policy_file], report, policy)
+                load.assert_called_once_with(policy_file)
 
     def test_service_operational_readiness_command_prints_report(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
         expected = {
             "schema_version": "skill2workflow-operational-readiness-0.1.0",
             "status": "ready",
         }
-        with patch(
-            "skill2workflow.cli.fetch_operational_readiness",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-operational-readiness",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with("https://service.example", token_file)
-
-    def test_service_probe_command_prints_contract_and_maps_ready_exit_code(self):
-        stdout = StringIO()
-        expected = {
-            "schema_version": "skill2workflow-service-probe-0.1.0",
-            "status": "ready",
-            "health": {"status": "ok", "http_status": 200},
-            "readiness": {"status": "ready", "http_status": 200},
-        }
-        with patch("skill2workflow.cli.fetch_service_probe", return_value=expected) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    ["service-probe", "--service-url", "https://service.example"]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with("https://service.example")
-
-    def test_service_probe_command_maps_not_ready_exit_code(self):
-        stdout = StringIO()
-        expected = {
-            "schema_version": "skill2workflow-service-probe-0.1.0",
-            "status": "not_ready",
-            "health": {"status": "ok", "http_status": 200},
-            "readiness": {"status": "not_ready", "http_status": 503},
-        }
-        with patch("skill2workflow.cli.fetch_service_probe", return_value=expected):
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    ["service-probe", "--service-url", "https://service.example"]
-                )
-
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-
-    def test_service_wait_command_prints_ready_contract_and_options(self):
-        stdout = StringIO()
-        expected = {
-            "schema_version": "skill2workflow-service-probe-0.1.0",
-            "status": "ready",
-            "health": {"status": "ok", "http_status": 200},
-            "readiness": {"status": "ready", "http_status": 200},
-        }
-        with patch("skill2workflow.cli.wait_for_service_ready", return_value=expected) as wait:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-wait",
-                        "--service-url",
-                        "https://service.example",
-                        "--timeout-seconds",
-                        "12",
-                        "--poll-interval-seconds",
-                        "0.25",
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        wait.assert_called_once_with(
-            "https://service.example",
-            timeout_seconds=12.0,
-            poll_interval_seconds=0.25,
+        self.assert_service_report(
+            'fetch_operational_readiness', ['service-operational-readiness'], expected,
         )
 
-    def test_service_wait_command_maps_unavailable_exit_code(self):
-        stdout = StringIO()
-        expected = {
-            "schema_version": "skill2workflow-service-probe-0.1.0",
-            "status": "unavailable",
-            "health": {"status": "unavailable", "http_status": 0},
-            "readiness": {"status": "unavailable", "http_status": 0},
-        }
-        with patch("skill2workflow.cli.wait_for_service_ready", return_value=expected):
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    ["service-wait", "--service-url", "https://service.example"]
-                )
+    def assert_readiness_cli(self, command, status, exit_code, *arguments, **sdk_options):
+        operation = "fetch_service_probe" if command == "service-probe" else "wait_for_service_ready"
+        report = probe_report(status)
+        origin = "https://service.example"
+        with patch("skill2workflow.cli." + operation, return_value=report) as action:
+            result = self.assert_cli(command, "--service-url", origin, *arguments, status=exit_code)
+        self.assertEqual(json.loads(result.stdout), report)
+        action.assert_called_once_with(origin, **sdk_options)
 
-        self.assertEqual(exit_code, 2)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
+    def test_service_probe_and_wait_return_status_and_options(self):
+        for command, status, code, arguments, options in (
+            ("service-probe", "ready", 0, [], {}),
+            ("service-probe", "not_ready", 1, [], {}),
+            ("service-wait", "ready", 0, ["--timeout-seconds", "12", "--poll-interval-seconds", "0.25"],
+             {"timeout_seconds": 12.0, "poll_interval_seconds": 0.25}),
+            ("service-wait", "unavailable", 2, [], {"timeout_seconds": 60.0, "poll_interval_seconds": 1.0}),
+        ):
+            with self.subTest(command=command, status=status):
+                self.assert_readiness_cli(command, status, code, *arguments, **options)
 
     def test_service_wait_config_uses_only_the_configured_loopback_address(self):
         from skill2workflow.service_bootstrap import initialize_service_workspace
 
-        report = {
-            "schema_version": "skill2workflow-service-probe-0.1.0", "status": "ready",
-            "health": {"status": "ok", "http_status": 200},
-            "readiness": {"status": "ready", "http_status": 200},
-        }
+        report = probe_report()
         for host, origin in (("127.0.0.1", "127.0.0.1"), ("localhost", "127.0.0.1"), ("::1", "[::1]")):
             with self.subTest(host=host), TemporaryDirectory() as temporary:
                 root = Path(temporary) / "workspace"
                 workspace = initialize_service_workspace(root, host=host, port=43210)
                 Path(workspace["token_file"]).unlink()
                 Path(workspace["state_dir"]).rename(root / "offline-state")
-                stdout, stderr = StringIO(), StringIO()
-                with patch("skill2workflow.cli.wait_for_service_ready", return_value=report) as wait, \
-                        redirect_stdout(stdout), redirect_stderr(stderr):
-                    status = main(["service-wait", "--config", workspace["config_file"],
-                                   "--timeout-seconds", "2.5", "--poll-interval-seconds", "0.25"])
-                self.assertEqual((status, json.loads(stdout.getvalue()), stderr.getvalue()), (0, report, ""))
+                with patch("skill2workflow.cli.wait_for_service_ready", return_value=report) as wait:
+                    status, stdout, stderr = invoke_cli(
+                        "service-wait", "--config", workspace["config_file"], "--timeout-seconds", "2.5",
+                        "--poll-interval-seconds", "0.25",
+                    )
+                self.assertEqual((status, json.loads(stdout), stderr), (0, report, ""))
                 wait.assert_called_once_with(f"http://{origin}:43210", timeout_seconds=2.5, poll_interval_seconds=0.25)
                 self.assertFalse(Path(workspace["state_dir"]).exists())
                 self.assertFalse(Path(workspace["token_file"]).exists())
@@ -1532,12 +729,11 @@ name: authoring-publish
                                 (root / "absent.json", "service configuration is unavailable or invalid"),
                                 (symlink, "service configuration is unavailable or invalid")):
                 with self.subTest(path=path.name):
-                    stdout, stderr = StringIO(), StringIO()
-                    with patch("skill2workflow.cli.wait_for_service_ready") as wait, \
-                            redirect_stdout(stdout), redirect_stderr(stderr):
-                        self.assertEqual(main(["service-wait", "--config", str(path)]), 1)
+                    with patch("skill2workflow.cli.wait_for_service_ready") as wait:
+                        code, stdout, stderr = invoke_cli("service-wait", "--config", str(path))
+                        self.assertEqual(code, 1)
                     wait.assert_not_called()
-                    self.assertEqual((stdout.getvalue(), stderr.getvalue().strip()), ("", error))
+                    self.assertEqual((stdout, stderr.strip()), ("", error))
 
     def test_service_wait_rejects_conflicting_target_options_before_probing(self):
         for targets in ([], ["--config", "config.json", "--service-url", "http://127.0.0.1:8080"]):
@@ -1547,1065 +743,151 @@ name: authoring-publish
             self.assertEqual(refused.exception.code, 2)
             wait.assert_not_called()
 
-    def test_service_audit_integrity_command_prints_report(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "schema_version": "skill2workflow-audit-integrity-0.1.0",
-            "status": "valid",
-            "algorithm": "sha256-chain-v1",
-            "event_count": 3,
-            "head_digest": "a" * 64,
-            "first_invalid_sequence": 0,
-            "reason": "",
-        }
-        with patch(
-            "skill2workflow.cli.fetch_audit_integrity",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-audit-integrity",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with("https://service.example", token_file)
-
-    def test_service_runtime_info_command_prints_report(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "schema_version": "skill2workflow-runtime-info-0.1.0",
-            "package_version": "0.1.0",
-            "compatibility_line": "0.1.x",
-            "service_schema_version": "skill2workflow-service-0.2.0",
-            "workflow_dsl_schema_version": "0.1.0",
-            "storage": "sqlite",
-            "state_layout_version": "skill2workflow-sqlite-layout-0.1.0",
-            "service_status": "ready",
-            "service_ready": True,
-            "scheduler_lease_owned": True,
-        }
-        with patch(
-            "skill2workflow.cli.fetch_runtime_info",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-runtime-info",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with("https://service.example", token_file)
-
     def test_service_trigger_command_loads_input_and_requires_retry_key(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "trigger_id": "trigger_remote_001",
-            "workflow_id": "workflow_remote",
-            "workflow_version": "0.1.0",
-            "run_id": "run_remote_001",
-            "run_status": "waiting",
-            "source": "service-cli",
-            "idempotency_key": "remote-001",
-            "input_keys": ["customer_id"],
-        }
-        with TemporaryDirectory() as tmp:
-            input_file = Path(tmp) / "input.json"
-            input_file.write_text(
-                json.dumps({"customer_id": "customer_123"}), encoding="utf-8"
-            )
-            with patch(
-                "skill2workflow.cli.post_workflow_trigger",
-                return_value=expected,
-            ) as trigger:
-                with redirect_stdout(stdout):
-                    exit_code = main(
-                        [
-                            "service-trigger",
-                            "workflow_remote",
-                            "--version",
-                            "production",
-                            "--service-url",
-                            "https://service.example",
-                            "--auth-token-file",
-                            str(token_file),
-                            "--idempotency-key",
-                            "remote-001",
-                            "--input",
-                            str(input_file),
-                        ]
-                    )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        trigger.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            "workflow_remote",
-            "production",
-            idempotency_key="remote-001",
-            source="service-cli",
-            trigger_input={"customer_id": "customer_123"},
+        expected = trigger_receipt()
+        input_file = self.root / "input.json"
+        input_file.write_text(
+            json.dumps({"customer_id": "customer_123"}), encoding="utf-8"
+        )
+        self.assert_service_report(
+            "post_workflow_trigger",
+            ["service-trigger", "workflow_remote", "--version", "production",
+             "--idempotency-key", "remote-001", "--input", input_file],
+            expected, "workflow_remote", "production", idempotency_key='remote-001', source='service-cli',
+            trigger_input={'customer_id': 'customer_123'},
         )
 
-    def test_service_workflow_publish_command_loads_workflow(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
+    def test_service_release_commands_submit_the_supplied_workflow(self):
         workflow = _approval_workflow()
-        expected = {
-            "schema_version": "skill2workflow-workflow-release-0.1.0",
-            "workflow_id": "workflow_demo",
-            "version": "0.1.0",
-            "status": "published",
-            "checksum": "a" * 64,
-        }
-        with TemporaryDirectory() as tmp:
-            workflow_file = Path(tmp) / "workflow.json"
-            workflow_file.write_text(json.dumps(workflow), encoding="utf-8")
-            with patch(
-                "skill2workflow.cli.post_workflow_release",
-                return_value=expected,
-            ) as publish:
-                with redirect_stdout(stdout):
-                    exit_code = main(
-                        [
-                            "service-workflow-publish",
-                            str(workflow_file),
-                            "--service-url",
-                            "https://service.example",
-                            "--auth-token-file",
-                            str(token_file),
-                        ]
-                    )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        publish.assert_called_once_with("https://service.example", token_file, workflow)
-
-    def test_service_workflow_release_preflight_command_loads_unpublished_workflow(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        workflow = _approval_workflow()
-        expected = {
-            "schema_version": "skill2workflow-workflow-release-preflight-0.1.0",
-            "workflow": {"id": "workflow_demo", "version": "0.1.0"},
-            "document_valid": True,
-            "empty_trigger_ready": False,
-            "summary": {
-                "node_count": 3,
-                "connector_node_count": 0,
-                "side_effecting_node_count": 0,
-                "mapping_count": 0,
-                "blocked_node_count": 0,
-                "issue_count": 1,
-            },
-            "issues": [],
-            "safety": {
-                "side_effect_free": True,
-                "connector_calls": False,
-                "credentials_resolved": False,
-                "raw_values_included": False,
-            },
-        }
-        with TemporaryDirectory() as tmp:
-            workflow_file = Path(tmp) / "workflow.json"
-            workflow_file.write_text(json.dumps(workflow), encoding="utf-8")
-            with patch(
-                "skill2workflow.cli.post_workflow_release_preflight",
-                return_value=expected,
-            ) as preflight:
-                with redirect_stdout(stdout):
-                    exit_code = main(
-                        [
-                            "service-workflow-release-preflight",
-                            str(workflow_file),
-                            "--service-url",
-                            "https://service.example",
-                            "--auth-token-file",
-                            str(token_file),
-                        ]
-                    )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        preflight.assert_called_once_with("https://service.example", token_file, workflow)
-
-    def test_service_workflow_release_target_review_command_loads_candidate(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        workflow = _approval_workflow()
-        expected = {
-            "schema_version": "skill2workflow-workflow-release-target-review-0.1.0",
-            "workflow": {"id": "workflow_demo", "version": "0.1.0"},
-            "candidate_checksum": "a" * 64,
-            "target": {"state": "new", "published_checksum": None},
-            "publication_ready": True,
-            "empty_trigger_ready": False,
-            "summary": {
-                "node_count": 3,
-                "connector_node_count": 0,
-                "side_effecting_node_count": 0,
-                "mapping_count": 0,
-                "blocked_node_count": 0,
-                "issue_count": 1,
-            },
-            "issues": [],
-            "safety": {
-                "side_effect_free": True,
-                "connector_calls": False,
-                "credentials_resolved": False,
-                "raw_values_included": False,
-            },
-        }
-        with TemporaryDirectory() as tmp:
-            workflow_file = Path(tmp) / "workflow.json"
-            workflow_file.write_text(json.dumps(workflow), encoding="utf-8")
-            with patch(
-                "skill2workflow.cli.post_workflow_release_target_review",
-                return_value=expected,
-            ) as review:
-                with redirect_stdout(stdout):
-                    exit_code = main(
-                        [
-                            "service-workflow-release-target-review",
-                            str(workflow_file),
-                            "--service-url",
-                            "https://service.example",
-                            "--auth-token-file",
-                            str(token_file),
-                        ]
-                    )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        review.assert_called_once_with("https://service.example", token_file, workflow)
-
-    def test_authoring_service_release_preflight_uses_verified_artifact_bytes(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "schema_version": "skill2workflow-workflow-release-preflight-0.1.0",
-            "workflow": {
-                "id": "workflow_authoring_remote_release",
-                "version": "0.1.0",
-            },
-            "document_valid": True,
-            "empty_trigger_ready": True,
-            "summary": {
-                "node_count": 1,
-                "connector_node_count": 0,
-                "side_effecting_node_count": 0,
-                "mapping_count": 0,
-                "blocked_node_count": 0,
-                "issue_count": 0,
-            },
-            "issues": [],
-            "safety": {
-                "side_effect_free": True,
-                "connector_calls": False,
-                "credentials_resolved": False,
-                "raw_values_included": False,
-            },
-        }
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            skill = root / "SKILL.md"
-            authoring_dir = root / "authoring"
-            skill.write_text(
-                "---\nname: authoring-remote-release\n---\n\n## Checklist\n\n"
-                "1. Review release\n",
-                encoding="utf-8",
-            )
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(["authoring-export", str(skill), "--output-dir", str(authoring_dir)]),
-                    0,
-                )
-            workflow = json.loads(
-                (authoring_dir / "workflow.json").read_text(encoding="utf-8")
-            )
-            with patch(
-                "skill2workflow.cli.post_workflow_release_preflight",
-                return_value=expected,
-            ) as preflight:
-                with redirect_stdout(stdout):
-                    exit_code = main(
-                        [
-                            "authoring-service-release-preflight",
-                            str(authoring_dir),
-                            "--service-url",
-                            "https://service.example",
-                            "--auth-token-file",
-                            str(token_file),
-                        ]
-                    )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        preflight.assert_called_once_with("https://service.example", token_file, workflow)
-
-    def test_authoring_service_release_target_review_uses_verified_artifact_bytes(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "schema_version": "skill2workflow-workflow-release-target-review-0.1.0",
-            "workflow": {"id": "workflow_authoring_target_review", "version": "0.1.0"},
-            "candidate_checksum": "a" * 64,
-            "target": {"state": "new", "published_checksum": None},
-            "publication_ready": True,
-            "empty_trigger_ready": True,
-            "summary": {
-                "node_count": 1,
-                "connector_node_count": 0,
-                "side_effecting_node_count": 0,
-                "mapping_count": 0,
-                "blocked_node_count": 0,
-                "issue_count": 0,
-            },
-            "issues": [],
-            "safety": {
-                "side_effect_free": True,
-                "connector_calls": False,
-                "credentials_resolved": False,
-                "raw_values_included": False,
-            },
-        }
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            skill = root / "SKILL.md"
-            authoring_dir = root / "authoring"
-            skill.write_text(
-                "---\nname: authoring-target-review\n---\n\n## Checklist\n\n"
-                "1. Review release\n",
-                encoding="utf-8",
-            )
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(["authoring-export", str(skill), "--output-dir", str(authoring_dir)]),
-                    0,
-                )
-            workflow = json.loads(
-                (authoring_dir / "workflow.json").read_text(encoding="utf-8")
-            )
-            expected["workflow"]["id"] = workflow["workflow"]["id"]
-            with patch(
-                "skill2workflow.cli.post_workflow_release_target_review",
-                return_value=expected,
-            ) as review:
-                with redirect_stdout(stdout):
-                    exit_code = main(
-                        [
-                            "authoring-service-release-target-review",
-                            str(authoring_dir),
-                            "--service-url",
-                            "https://service.example",
-                            "--auth-token-file",
-                            str(token_file),
-                        ]
-                    )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        review.assert_called_once_with("https://service.example", token_file, workflow)
-
-    def test_authoring_service_publish_uses_verified_artifact_bytes(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "schema_version": "skill2workflow-workflow-release-0.1.0",
-            "workflow_id": "workflow_authoring_remote_publish",
-            "version": "0.1.0",
-            "status": "published",
-            "checksum": "a" * 64,
-        }
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            skill = root / "SKILL.md"
-            authoring_dir = root / "authoring"
-            skill.write_text(
-                "---\nname: authoring-remote-publish\n---\n\n## Checklist\n\n"
-                "1. Review release\n",
-                encoding="utf-8",
-            )
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(["authoring-export", str(skill), "--output-dir", str(authoring_dir)]),
-                    0,
-                )
-            workflow = json.loads(
-                (authoring_dir / "workflow.json").read_text(encoding="utf-8")
-            )
-            with patch(
-                "skill2workflow.cli.post_workflow_release",
-                return_value=expected,
-            ) as publish:
-                with redirect_stdout(stdout):
-                    exit_code = main(
-                        [
-                            "authoring-service-publish",
-                            str(authoring_dir),
-                            "--service-url",
-                            "https://service.example",
-                            "--auth-token-file",
-                            str(token_file),
-                        ]
-                    )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        publish.assert_called_once_with("https://service.example", token_file, workflow)
-
-    def test_authoring_service_publish_refuses_tampering_before_remote_call(self):
-        token_file = Path("/private/ingress.token")
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            skill = root / "SKILL.md"
-            authoring_dir = root / "authoring"
-            skill.write_text("## Checklist\n\n1. Review release\n", encoding="utf-8")
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(["authoring-export", str(skill), "--output-dir", str(authoring_dir)]),
-                    0,
-                )
-            (authoring_dir / "workflow.json").write_text("{}", encoding="utf-8")
-            stderr = StringIO()
-            with patch("skill2workflow.cli.post_workflow_release") as publish:
-                with redirect_stderr(stderr):
-                    exit_code = main(
-                        [
-                            "authoring-service-publish",
-                            str(authoring_dir),
-                            "--service-url",
-                            "https://service.example",
-                            "--auth-token-file",
-                            str(token_file),
-                        ]
-                    )
-
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(stderr.getvalue(), "authoring artifact verification failed\n")
-        publish.assert_not_called()
-
-    def test_authoring_service_target_review_refuses_tampering_before_remote_call(self):
-        token_file = Path("/private/ingress.token")
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            skill = root / "SKILL.md"
-            authoring_dir = root / "authoring"
-            skill.write_text("## Checklist\n\n1. Review release\n", encoding="utf-8")
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(["authoring-export", str(skill), "--output-dir", str(authoring_dir)]),
-                    0,
-                )
-            (authoring_dir / "workflow.json").write_text("{}", encoding="utf-8")
-            stderr = StringIO()
-            with patch("skill2workflow.cli.post_workflow_release_target_review") as review:
-                with redirect_stderr(stderr):
-                    exit_code = main(
-                        [
-                            "authoring-service-release-target-review",
-                            str(authoring_dir),
-                            "--service-url",
-                            "https://service.example",
-                            "--auth-token-file",
-                            str(token_file),
-                        ]
-                    )
-
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(stderr.getvalue(), "authoring artifact verification failed\n")
-        review.assert_not_called()
-
-    def test_service_workflow_promote_command_uses_cas_options(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "schema_version": "skill2workflow-workflow-promotion-0.1.0",
-            "workflow_id": "workflow_demo",
-            "version": "0.2.0",
-            "alias": "production",
-            "status": "promoted",
-            "checksum": "b" * 64,
-        }
-        with patch(
-            "skill2workflow.cli.post_workflow_promotion",
-            return_value=expected,
-        ) as promote:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-workflow-promote",
-                        "workflow_demo",
-                        "--version",
-                        "0.2.0",
-                        "--alias",
-                        "production",
-                        "--expected-current-version",
-                        "0.1.0",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        promote.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            "workflow_demo",
-            "0.2.0",
-            alias="production",
-            expected_current_version="0.1.0",
+        workflow_id, version = "workflow_demo", "0.1.0"
+        published = workflow_receipt("release", workflow_id, version, "published", "a" * 64)
+        cases = (
+            ("service-workflow-publish", "post_workflow_release", published),
+            ("service-workflow-release-preflight", "post_workflow_release_preflight",
+             release_preflight(workflow_id, version, nodes=3, issues=1)),
+            ("service-workflow-release-target-review", "post_workflow_release_target_review",
+             release_target_review(workflow_id, version, nodes=3, issues=1, checksum="a" * 64)),
         )
+        source = self.root / "workflow.json"
+        source.write_text(json.dumps(workflow), encoding="utf-8")
+        for command, operation, expected in cases:
+            with self.subTest(command=command):
+                self.assert_service_report(operation, [command, source], expected, workflow)
 
-    def test_service_workflow_diff_command_uses_version_options(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "schema_version": "skill2workflow-workflow-diff-0.1.0",
-            "workflow_id": "workflow_demo",
-            "from": {"version": "0.1.0", "status": "published", "checksum": "a" * 64, "aliases": []},
-            "to": {"version": "0.2.0", "status": "published", "checksum": "b" * 64, "aliases": ["production"]},
-            "changed": False,
-            "changes": {
-                "sections": [],
-                "workflow_changed": False,
-                "entry_changed": False,
-                "input_schema_changed": False,
-                "policies_changed": False,
-                "other_changed": False,
-                "nodes": {"added": [], "removed": [], "changed": []},
-                "edges": {"added": [], "removed": [], "changed": []},
-            },
-        }
-        with patch(
-            "skill2workflow.cli.fetch_workflow_diff",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-workflow-diff",
-                        "workflow_demo",
-                        "--from-version",
-                        "0.1.0",
-                        "--to-version",
-                        "0.2.0",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            "workflow_demo",
-            "0.1.0",
-            "0.2.0",
+    def test_authoring_release_commands_submit_only_verified_artifact_bytes(self):
+        cases = (
+            ("authoring-remote-release", "authoring-service-release-preflight", "post_workflow_release_preflight",
+             release_preflight("workflow_authoring_remote_release", "0.1.0", nodes=1)),
+            ("authoring-target-review", "authoring-service-release-target-review", "post_workflow_release_target_review",
+             release_target_review("workflow_authoring_target_review", "0.1.0", nodes=1, checksum="a" * 64)),
+            ("authoring-remote-publish", "authoring-service-publish", "post_workflow_release",
+             workflow_receipt("release", "workflow_authoring_remote_publish", "0.1.0", "published", "a" * 64)),
         )
+        for name, command, operation, expected in cases:
+            with self.subTest(command=command), TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                source, artifact = root / "SKILL.md", root / "authoring"
+                source.write_text(f"---\nname: {name}\n---\n\n## Checklist\n\n1. Review release\n", encoding="utf-8")
+                self.assert_cli("authoring-export", source, "--output-dir", artifact)
+                document = artifact / "workflow.json"
+                workflow = json.loads(document.read_text(encoding="utf-8"))
+                self.assert_service_report(operation, [command, artifact], expected, workflow)
 
-    def test_service_workflows_command_prints_inventory(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "schema_version": "skill2workflow-workflow-inventory-0.1.0",
-            "summary": {
-                "total": 1,
-                "status_counts": {"published": 1, "deprecated": 0, "other": 0},
-            },
-            "versions": [
-                {
-                    "workflow_id": "workflow_demo",
-                    "version": "0.1.0",
-                    "status": "published",
-                    "aliases": ["production"],
-                    "checksum": "a" * 64,
-                }
-            ],
-            "window": {"max_items": 100, "total": 1, "returned": 1, "truncated": False},
-        }
-        with patch(
-            "skill2workflow.cli.fetch_workflow_inventory",
-            return_value=expected,
-        ) as inventory:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-workflows",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
+    def test_tampered_authoring_artifact_is_refused_before_remote_call(self):
+        cases = (("authoring-service-publish", "post_workflow_release"),
+                 ("authoring-service-release-target-review", "post_workflow_release_target_review"))
+        source, artifact = self.root / "SKILL.md", self.root / "authoring"
+        source.write_text("## Checklist\n\n1. Review release\n", encoding="utf-8")
+        self.assert_cli("authoring-export", source, "--output-dir", artifact)
+        (artifact / "workflow.json").write_text("{}", encoding="utf-8")
+        for command, operation in cases:
+            with self.subTest(command=command), patch("skill2workflow.cli." + operation) as send:
+                reply = self.assert_cli(command, artifact, "--service-url", "https://service.example",
+                                        "--auth-token-file", "/private/ingress.token", status=1)
+                self.assertEqual(reply.stderr, "authoring artifact verification failed\n")
+                send.assert_not_called()
 
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        inventory.assert_called_once_with("https://service.example", token_file)
-
-    def test_service_workflow_deprecate_command_uses_version_options(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "schema_version": "skill2workflow-workflow-deprecation-0.1.0",
-            "workflow_id": "workflow_demo",
-            "version": "0.1.0",
-            "status": "deprecated",
-            "checksum": "a" * 64,
-        }
-        with patch(
-            "skill2workflow.cli.post_workflow_deprecation",
-            return_value=expected,
-        ) as deprecate:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-workflow-deprecate",
-                        "workflow_demo",
-                        "--version",
-                        "0.1.0",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        deprecate.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            "workflow_demo",
-            "0.1.0",
+    def test_service_workflow_commands_preserve_versions_guards_and_receipts(self):
+        workflow, older, newer = "workflow_demo", "0.1.0", "0.2.0"
+        cases = (
+            (["service-workflows"], "fetch_workflow_inventory", workflow_inventory(workflow, older), (), {}),
+            (["service-workflow-diff", workflow, "--from-version", older, "--to-version", newer], "fetch_workflow_diff",
+             workflow_diff(workflow, older, newer, production_version=newer), (workflow, older, newer), {}),
+            (["service-workflow-promote", workflow, "--version", newer, "--alias", "production", "--expected-current-version", older],
+             "post_workflow_promotion", workflow_receipt("promotion", workflow, newer, "promoted", "b" * 64, alias="production"),
+             (workflow, newer), {"alias": "production", "expected_current_version": older}),
+            (["service-workflow-deprecate", workflow, "--version", older], "post_workflow_deprecation",
+             workflow_receipt("deprecation", workflow, older, "deprecated", "a" * 64), (workflow, older), {}),
         )
+        for command, operation, receipt, arguments, options in cases:
+            with self.subTest(command=command[0]):
+                self.assert_service_report(operation, command, receipt, *arguments, **options)
 
-    def test_service_schedule_state_command_prints_action(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "schema_version": "skill2workflow-recurring-schedule-action-0.1.0",
-            "schedule_id": "schedule_hourly_report",
-            "enabled": False,
-            "status": "disabled",
-            "changed": True,
-        }
-        with patch(
-            "skill2workflow.cli.post_recurring_schedule_state",
-            return_value=expected,
-        ) as action:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-schedule-disable",
-                        "schedule_hourly_report",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        action.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            "schedule_hourly_report",
-            enabled=False,
+    def test_service_schedule_state_commands_preserve_guards_and_receipts(self):
+        schedule, remote = "schedule_hourly_report", "schedule_remote"
+        enable_at, delete_at = "2026-08-11T00:00:00Z", "2026-08-11T00:00:00+00:00"
+        cases = (
+            (["service-schedule-disable", schedule], "post_recurring_schedule_state",
+             schedule_state(enabled=False), {"enabled": False}),
+            (["service-schedule-enable", schedule, "--expected-next-run-at", enable_at], "post_recurring_schedule_state",
+             schedule_state(enabled=True), {"enabled": True, "expected_next_run_at": enable_at}),
+            (["service-recurring-schedule-delete", remote, "--expected-next-run-at", delete_at], "delete_recurring_schedule",
+             schedule_deleted(remote), {"expected_next_run_at": delete_at}),
         )
+        for command, operation, receipt, options in cases:
+            with self.subTest(command=command[0]):
+                self.assert_service_report(operation, command, receipt, command[1], **options)
 
-    def test_service_schedule_state_command_accepts_expected_next_run_at(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "schema_version": "skill2workflow-recurring-schedule-action-0.1.0",
-            "schedule_id": "schedule_hourly_report",
-            "enabled": True,
-            "status": "active",
-            "changed": True,
-        }
-        with patch(
-            "skill2workflow.cli.post_recurring_schedule_state",
-            return_value=expected,
-        ) as action:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-schedule-enable",
-                        "schedule_hourly_report",
-                        "--expected-next-run-at",
-                        "2026-08-11T00:00:00Z",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        action.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            "schedule_hourly_report",
-            enabled=True,
-            expected_next_run_at="2026-08-11T00:00:00Z",
+    def test_recurring_schedule_file_commands_preserve_definitions_patches_and_cas(self):
+        schedule_id, expected_next = "schedule_remote", "2026-08-11T00:00:00+00:00"
+        source = self.root / "schedule.json"
+        schedule = {"id": schedule_id, "workflow_id": "workflow", "version": "1.0.0"}
+        definition = {"schema_version": "skill2workflow-schedule-0.2.0", "schedule": schedule, "trigger": {"input": {}}}
+        timing = {"starts_at": "2026-08-11T00:00:00Z", "interval_seconds": 120, "missed_run_policy": "latest", "enabled": True}
+        patch_fields = {"workflow_id": "workflow_v2", "version": "2.0.0", "interval_seconds": 120}
+        cases = (
+            ("add", "create", "post_recurring_schedule_create", definition, {"workflow_id": "workflow", "created": True}),
+            ("update", "update", "put_recurring_schedule_update", {**definition, "schedule": {**schedule, **timing}},
+             {"workflow_id": "workflow", "changed": True, "interval": 120}),
+            ("patch", "patch", "patch_recurring_schedule", patch_fields,
+             {"changed": True, "interval": 120, "workflow_id": "workflow_v2", "version": "2.0.0", "next_run_at": "2026-08-11T00:01:00+00:00"}),
         )
-
-    def test_service_recurring_schedule_add_command_prints_create_result(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        schedule_file = Path("/private/schedule.json")
-        definition = {
-            "schema_version": "skill2workflow-schedule-0.2.0",
-            "schedule": {"id": "schedule_remote", "workflow_id": "workflow", "version": "1.0.0"},
-            "trigger": {"input": {}},
-        }
-        expected = {
-            "schema_version": "skill2workflow-recurring-schedule-create-0.1.0",
-            "schedule_id": "schedule_remote",
-            "workflow_id": "workflow",
-            "workflow_version": "1.0.0",
-            "status": "active",
-            "enabled": True,
-            "starts_at": "2026-08-11T00:00:00+00:00",
-            "next_run_at": "2026-08-11T00:00:00+00:00",
-            "interval_seconds": 60,
-            "missed_run_policy": "latest",
-            "created": True,
-        }
-        with patch("skill2workflow.cli._load_json", return_value=definition), patch(
-            "skill2workflow.cli.post_recurring_schedule_create",
-            return_value=expected,
-        ) as create:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-recurring-schedule-add",
-                        str(schedule_file),
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        create.assert_called_once_with("https://service.example", token_file, definition)
-
-    def test_service_recurring_schedule_update_command_prints_update_result(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        schedule_file = Path("/private/schedule-update.json")
-        definition = {
-            "schema_version": "skill2workflow-schedule-0.2.0",
-            "schedule": {
-                "id": "schedule_remote",
-                "workflow_id": "workflow",
-                "version": "1.0.0",
-                "starts_at": "2026-08-11T00:00:00Z",
-                "interval_seconds": 120,
-                "missed_run_policy": "latest",
-                "enabled": True,
-            },
-            "trigger": {"input": {}},
-        }
-        expected = {
-            "schema_version": "skill2workflow-recurring-schedule-update-0.1.0",
-            "schedule_id": "schedule_remote",
-            "workflow_id": "workflow",
-            "workflow_version": "1.0.0",
-            "status": "active",
-            "enabled": True,
-            "starts_at": "2026-08-11T00:00:00+00:00",
-            "next_run_at": "2026-08-11T00:00:00+00:00",
-            "interval_seconds": 120,
-            "missed_run_policy": "latest",
-            "changed": True,
-        }
-        with patch("skill2workflow.cli._load_json", return_value=definition), patch(
-            "skill2workflow.cli.put_recurring_schedule_update",
-            return_value=expected,
-        ) as update:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-recurring-schedule-update",
-                        "schedule_remote",
-                        str(schedule_file),
-                        "--expected-next-run-at",
-                        "2026-08-11T00:00:00+00:00",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        update.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            "schedule_remote",
-            definition,
-            expected_next_run_at="2026-08-11T00:00:00+00:00",
-        )
-
-    def test_service_recurring_schedule_patch_command_prints_patch_result(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        schedule_file = Path("/private/schedule-patch.json")
-        patch_fields = {
-            "workflow_id": "workflow_v2",
-            "version": "2.0.0",
-            "interval_seconds": 120,
-        }
-        expected = {
-            "schema_version": "skill2workflow-recurring-schedule-patch-0.1.0",
-            "schedule_id": "schedule_remote",
-            "workflow_id": "workflow_v2",
-            "workflow_version": "2.0.0",
-            "status": "active",
-            "enabled": True,
-            "starts_at": "2026-08-11T00:00:00+00:00",
-            "next_run_at": "2026-08-11T00:01:00+00:00",
-            "interval_seconds": 120,
-            "missed_run_policy": "latest",
-            "changed": True,
-        }
-        with patch("skill2workflow.cli._load_json", return_value=patch_fields), patch(
-            "skill2workflow.cli.patch_recurring_schedule",
-            return_value=expected,
-        ) as patch_schedule:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-recurring-schedule-patch",
-                        "schedule_remote",
-                        str(schedule_file),
-                        "--expected-next-run-at",
-                        "2026-08-11T00:00:00+00:00",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        patch_schedule.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            "schedule_remote",
-            patch_fields,
-            expected_next_run_at="2026-08-11T00:00:00+00:00",
-        )
-
-    def test_service_recurring_schedule_delete_command_prints_delete_result(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "schema_version": "skill2workflow-recurring-schedule-delete-0.1.0",
-            "schedule_id": "schedule_remote",
-            "deleted": True,
-        }
-        with patch(
-            "skill2workflow.cli.delete_recurring_schedule",
-            return_value=expected,
-        ) as delete:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-recurring-schedule-delete",
-                        "schedule_remote",
-                        "--expected-next-run-at",
-                        "2026-08-11T00:00:00+00:00",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        delete.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            "schedule_remote",
-            expected_next_run_at="2026-08-11T00:00:00+00:00",
-        )
-
-    def test_service_audit_consistency_command_prints_report(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "schema_version": "skill2workflow-run-audit-report-0.1.0",
-            "status": "clean",
-            "summary": {
-                "run_count": 0,
-                "checked_runs": 0,
-                "attention_runs": 0,
-                "missing_events": 0,
-                "duplicate_events": 0,
-                "unexpected_events": 0,
-                "truncated": False,
-            },
-            "runs": [],
-        }
-        with patch(
-            "skill2workflow.cli.fetch_audit_consistency",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-audit-consistency",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with("https://service.example", token_file)
-
-    def test_service_audit_consistency_command_accepts_one_run_id(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = {
-            "schema_version": "skill2workflow-run-audit-report-0.1.0",
-            "status": "clean",
-            "summary": {
-                "run_count": 1,
-                "checked_runs": 1,
-                "attention_runs": 0,
-                "missing_events": 0,
-                "duplicate_events": 0,
-                "unexpected_events": 0,
-                "truncated": False,
-            },
-            "runs": [],
-        }
-        with patch(
-            "skill2workflow.cli.fetch_audit_consistency",
-            return_value=expected,
-        ) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-audit-consistency",
-                        "--service-url",
-                        "https://service.example",
-                        "--auth-token-file",
-                        str(token_file),
-                        "--run-id",
-                        "run_remote_1",
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with("https://service.example", token_file, "run_remote_1")
-
-    def test_service_audit_events_command_prints_filtered_page(self):
-        stdout = StringIO()
-        token_file = Path("/private/ingress.token")
-        expected = _audit_event_page_fixture()
-        with patch("skill2workflow.cli.fetch_audit_events", return_value=expected) as fetch:
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "service-audit-events",
-                        "--service-url", "https://service.example",
-                        "--auth-token-file", str(token_file),
-                        "--max-items", "10",
-                        "--cursor", "cursor-token",
-                        "--workflow-id", "workflow",
-                        "--workflow-version", "0.1.0",
-                        "--run-id", "run_remote_1",
-                        "--event-type", "connector_failed",
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(stdout.getvalue()), expected)
-        fetch.assert_called_once_with(
-            "https://service.example",
-            token_file,
-            max_items=10,
-            cursor="cursor-token",
-            workflow_id="workflow",
-            workflow_version="0.1.0",
-            run_id="run_remote_1",
-            event_type="connector_failed",
-        )
+        for command, action, operation, document, result in cases:
+            with self.subTest(command=command):
+                source.write_text(json.dumps(document), encoding="utf-8")
+                expected = schedule_write(action, schedule_id=schedule_id, **result)
+                args = [f"service-recurring-schedule-{command}"]
+                if action == "create":
+                    self.assert_service_report(operation, [*args, source], expected, document)
+                else:
+                    self.assert_service_report(operation, [*args, schedule_id, source, "--expected-next-run-at", expected_next],
+                                               expected, schedule_id, document, expected_next_run_at=expected_next)
 
     def test_service_support_bundle_writes_private_output(self):
-        stdout = StringIO()
         token_file = Path("/private/ingress.token")
-        with TemporaryDirectory() as tmp:
-            output = Path(tmp) / "support-bundle.json"
-            expected = {
-                "schema_version": "skill2workflow-support-bundle-0.1.0",
-                "service": {"status": "ready"},
-                "run_list": {"runs": []},
-                "observability": {"audit_event_count": 0},
-            }
-            with patch(
-                "skill2workflow.cli.fetch_support_bundle",
-                return_value=expected,
-            ) as fetch:
-                with redirect_stdout(stdout):
-                    exit_code = main(
-                        [
-                            "service-support-bundle",
-                            "--service-url",
-                            "https://service.example",
-                            "--auth-token-file",
-                            str(token_file),
-                            "--output",
-                            str(output),
-                        ]
-                    )
+        output = self.root / "support-bundle.json"
+        expected = {
+            "schema_version": "skill2workflow-support-bundle-0.1.0",
+            "service": {"status": "ready"},
+            "run_list": {"runs": []},
+            "observability": {"audit_event_count": 0},
+        }
+        with patch(
+            "skill2workflow.cli.fetch_support_bundle",
+            return_value=expected,
+        ) as fetch:
+            reply = self.assert_cli(
+                "service-support-bundle", "--service-url", "https://service.example",
+                "--auth-token-file", token_file, "--output", output,
+            )
 
-            written = json.loads(output.read_text(encoding="utf-8"))
-            output_mode = output.stat().st_mode & 0o777
+        written = json.loads(output.read_text(encoding="utf-8"))
+        output_mode = output.stat().st_mode & 0o777
 
-        self.assertEqual(exit_code, 0)
         self.assertEqual(written, expected)
         self.assertEqual(output_mode, 0o600)
         self.assertEqual(
-            json.loads(stdout.getvalue()),
+            json.loads(reply.stdout),
             {
                 "schema_version": "skill2workflow-support-bundle-0.1.0",
                 "output": str(output),
@@ -2614,423 +896,188 @@ name: authoring-publish
         fetch.assert_called_once_with("https://service.example", token_file)
 
     def test_state_retention_plan_and_apply_commands_publish_new_copy(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            state_dir = root / "state"
-            output_dir = root / "retained"
-            workflow_path = root / "workflow.json"
-            policy_path = root / "retention.json"
-            workflow_path.write_text(json.dumps(_workflow()), encoding="utf-8")
-            policy_path.write_text(
-                json.dumps(
-                    {
-                        "schema_version": "skill2workflow-retention-policy-0.1.0",
-                        "retention": {
-                            "delete_before": "2026-01-01T00:00:00Z",
-                            "terminal_run_statuses": ["completed", "failed"],
-                            "terminal_dispatch_statuses": [
-                                "completed",
-                                "failed",
-                                "skipped",
-                                "uncertain",
-                            ],
-                        },
-                    }
-                ),
-                encoding="utf-8",
-            )
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(
-                        [
-                            "publish",
-                            str(workflow_path),
-                            "--state-dir",
-                            str(state_dir),
-                            "--storage",
-                            "sqlite",
-                        ]
-                    ),
-                    0,
-                )
-            RecurringScheduleStore(state_dir)
-            plan_stdout = StringIO()
-            with redirect_stdout(plan_stdout):
-                plan_exit = main(
-                    [
-                        "state-retention-plan",
-                        str(policy_path),
-                        "--state-dir",
-                        str(state_dir),
-                    ]
-                )
-            apply_stdout = StringIO()
-            with redirect_stdout(apply_stdout):
-                apply_exit = main(
-                    [
-                        "state-retention-apply",
-                        str(policy_path),
-                        "--state-dir",
-                        str(state_dir),
-                        "--output-dir",
-                        str(output_dir),
-                    ]
-                )
+        state_dir = self.root / "state"
+        output_dir = self.root / "retained"
+        workflow_path = self.write_workflow()
+        policy_path = self.root / "retention.json"
+        policy_path.write_text(json.dumps(state_retention_policy()), encoding="utf-8")
+        self.assert_cli("publish", workflow_path, "--state-dir", state_dir, "--storage", "sqlite")
+        RecurringScheduleStore(state_dir)
+        plan_reply = self.assert_cli("state-retention-plan", policy_path, "--state-dir", state_dir)
+        apply_reply = self.assert_cli(
+            "state-retention-apply", policy_path, "--state-dir", state_dir, "--output-dir", output_dir,
+        )
 
-        self.assertEqual(plan_exit, 0)
-        self.assertEqual(apply_exit, 0)
-        self.assertEqual(json.loads(plan_stdout.getvalue())["status"], "ready")
+        self.assertEqual(json.loads(plan_reply.stdout)["status"], "ready")
         self.assertEqual(
-            json.loads(apply_stdout.getvalue())["status"],
+            json.loads(apply_reply.stdout)["status"],
             "retained_copy_created",
         )
 
     def test_state_retention_command_normalizes_unexpected_storage_failure(self):
-        stderr = StringIO()
         with patch(
             "skill2workflow.cli.apply_state_retention",
             side_effect=OSError("private retention filesystem detail"),
         ):
-            with redirect_stderr(stderr):
-                exit_code = main(
-                    [
-                        "state-retention-apply",
-                        "/private/policy.json",
-                        "--state-dir",
-                        "/private/state",
-                        "--output-dir",
-                        "/private/output",
-                    ]
-                )
+            reply = self.assert_cli(
+                "state-retention-apply", "/private/policy.json", "--state-dir", "/private/state",
+                "--output-dir", "/private/output", status=1,
+            )
 
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(stderr.getvalue(), "state retention operation failed\n")
-        self.assertNotIn("private retention filesystem detail", stderr.getvalue())
+        self.assertEqual(reply.stderr, "state retention operation failed\n")
+        self.assertNotIn("private retention filesystem detail", reply.stderr)
 
     def test_state_upgrade_plan_and_upgrade_commands_migrate_legacy_copy(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            workflow_path = root / "workflow.json"
-            source = root / "legacy"
-            output = root / "upgraded"
-            backup = root / "pre-upgrade-backup"
-            workflow_path.write_text(json.dumps(_workflow()), encoding="utf-8")
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(
-                        [
-                            "publish",
-                            str(workflow_path),
-                            "--state-dir",
-                            str(source),
-                            "--storage",
-                            "sqlite",
-                        ]
-                    ),
-                    0,
-                )
-            RecurringScheduleStore(source)
-            (source / STATE_LAYOUT_MARKER).unlink()
+        workflow_path = self.write_workflow()
+        source = self.root / "legacy"
+        output = self.root / "upgraded"
+        backup = self.root / "pre-upgrade-backup"
+        from skill2workflow.state_layout import SPLIT_STATE_LAYOUT_VERSION, write_state_layout_marker
+        source.mkdir()
+        write_state_layout_marker(source, layout=SPLIT_STATE_LAYOUT_VERSION)
+        self.assert_cli("publish", workflow_path, "--state-dir", source, "--storage", "sqlite")
+        RecurringScheduleStore(source)
+        (source / STATE_LAYOUT_MARKER).unlink()
 
-            plan_stdout = StringIO()
-            with redirect_stdout(plan_stdout):
-                self.assertEqual(
-                    main(["state-upgrade-plan", "--state-dir", str(source)]), 0
-                )
-            upgrade_stdout = StringIO()
-            with redirect_stdout(upgrade_stdout):
-                self.assertEqual(
-                    main(
-                        [
-                            "state-upgrade",
-                            "--state-dir",
-                            str(source),
-                            "--output-dir",
-                            str(output),
-                            "--backup-dir",
-                            str(backup),
-                        ]
-                    ),
-                    0,
-                )
-            plan = json.loads(plan_stdout.getvalue())
-            upgraded = json.loads(upgrade_stdout.getvalue())
+        plan_reply = self.assert_cli("state-upgrade-plan", "--state-dir", source)
+        upgrade_reply = self.assert_cli(
+            "state-upgrade", "--state-dir", source, "--output-dir", output, "--backup-dir", backup,
+        )
+        plan = json.loads(plan_reply.stdout)
+        upgraded = json.loads(upgrade_reply.stdout)
 
         self.assertEqual(plan["status"], "upgrade_required")
         self.assertEqual(upgraded["status"], "upgraded")
 
     def test_backup_commands_support_uri_characters_without_creating_other_paths(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            workflow = root / "workflow.json"
-            workflow.write_text(json.dumps(_workflow()), encoding="utf-8")
-            state, backup, restored = root / "state?team", root / "backup#safe", root / "restored%25"
-            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
-                self.assertEqual(main(["publish", str(workflow), "--state-dir", str(state), "--storage", "sqlite"]), 0)
-            RecurringScheduleStore(state)
-            for arguments in (
-                ["backup", "--state-dir", str(state), "--output-dir", str(backup)],
-                ["backup-verify", "--backup-dir", str(backup)],
-                ["restore", "--backup-dir", str(backup), "--state-dir", str(restored)],
-            ):
-                with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
-                    self.assertEqual(main(arguments), 0, arguments[0])
-            self.assertEqual(set(root.iterdir()), {workflow, state, backup, restored})
+        workflow = self.write_workflow()
+        state, backup, restored = self.root / "state?team", self.root / "backup#safe", self.root / "restored%25"
+        self.assert_cli("publish", workflow, "--state-dir", state, "--storage", "sqlite")
+        RecurringScheduleStore(state)
+        for arguments in (
+            ["backup", "--state-dir", str(state), "--output-dir", str(backup)],
+            ["backup-verify", "--backup-dir", str(backup)],
+            ["restore", "--backup-dir", str(backup), "--state-dir", str(restored)],
+        ):
+            self.assert_cli(*arguments)
+        self.assertEqual(set(self.root.iterdir()), {workflow, state, backup, restored})
 
     def test_backup_verify_and_restore_commands_round_trip_sqlite_state(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            workflow_path = root / "workflow.json"
-            schedule_path = root / "schedule.json"
-            state_dir = root / "state"
-            backup_dir = root / "backup"
-            restored_dir = root / "restored"
-            workflow_path.write_text(json.dumps(_workflow()), encoding="utf-8")
-            schedule_path.write_text(
-                json.dumps(
-                    {
-                        "schema_version": "skill2workflow-schedule-0.2.0",
-                        "schedule": {
-                            "id": "schedule_backup_cli",
-                            "workflow_id": "workflow_demo",
-                            "version": "0.1.0",
-                            "starts_at": "2026-08-11T00:00:00Z",
-                            "interval_seconds": 3600,
-                            "missed_run_policy": "latest",
-                        },
-                        "trigger": {"input": {}},
-                    }
-                ),
-                encoding="utf-8",
-            )
-            outputs = []
-            for arguments in (
-                ["publish", str(workflow_path), "--state-dir", str(state_dir), "--storage", "sqlite"],
-                ["schedule-add", str(schedule_path), "--state-dir", str(state_dir), "--storage", "sqlite"],
-                ["backup", "--state-dir", str(state_dir), "--output-dir", str(backup_dir)],
-                ["backup-verify", "--backup-dir", str(backup_dir)],
-                ["restore", "--backup-dir", str(backup_dir), "--state-dir", str(restored_dir)],
-            ):
-                stdout = StringIO()
-                with redirect_stdout(stdout):
-                    self.assertEqual(main(arguments), 0)
-                outputs.append(json.loads(stdout.getvalue()))
-            restored_stdout = StringIO()
-            with redirect_stdout(restored_stdout):
-                self.assertEqual(
-                    main(["workflows", "--state-dir", str(restored_dir), "--storage", "sqlite"]),
-                    0,
-                )
-            restored_workflows = json.loads(restored_stdout.getvalue())
+        workflow_path = self.write_workflow()
+        schedule_path = self.root / "schedule.json"
+        state_dir = self.root / "state"
+        backup_dir = self.root / "backup"
+        restored_dir = self.root / "restored"
+        self.write_recurring(schedule_path, "schedule_backup_cli", interval_seconds=3600)
+        outputs = []
+        for arguments in (
+            ["publish", str(workflow_path), "--state-dir", str(state_dir), "--storage", "sqlite"],
+            ["schedule-add", str(schedule_path), "--state-dir", str(state_dir), "--storage", "sqlite"],
+            ["backup", "--state-dir", str(state_dir), "--output-dir", str(backup_dir)],
+            ["backup-verify", "--backup-dir", str(backup_dir)],
+            ["restore", "--backup-dir", str(backup_dir), "--state-dir", str(restored_dir)],
+        ):
+            stdout = StringIO()
+            with redirect_stdout(stdout):
+                self.assertEqual(main(arguments), 0)
+            outputs.append(json.loads(stdout.getvalue()))
+        restored_reply = self.assert_cli("workflows", "--state-dir", restored_dir, "--storage", "sqlite")
+        restored_workflows = json.loads(restored_reply.stdout)
 
         self.assertEqual(outputs[2]["status"], "created")
         self.assertEqual(outputs[3]["status"], "valid")
         self.assertEqual(outputs[4]["status"], "restored")
         self.assertEqual(restored_workflows[0]["workflow_id"], "workflow_demo")
 
-    def test_backup_list_command_reports_bounded_verified_inventory(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            workflow_path = root / "workflow.json"
-            state_dir = root / "state"
-            backup_parent = root / "backups"
-            backup_dir = backup_parent / "backup-2026-08-14"
-            workflow_path.write_text(json.dumps(_workflow()), encoding="utf-8")
-            backup_parent.mkdir()
-            backup_parent.chmod(0o700)
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(
-                        [
-                            "publish",
-                            str(workflow_path),
-                            "--state-dir",
-                            str(state_dir),
-                            "--storage",
-                            "sqlite",
-                        ]
-                    ),
-                    0,
-                )
-                RecurringScheduleStore(state_dir)
-                self.assertEqual(
-                    main(
-                        [
-                            "backup",
-                            "--state-dir",
-                            str(state_dir),
-                            "--output-dir",
-                            str(backup_dir),
-                        ]
-                    ),
-                    0,
-                )
-            stdout = StringIO()
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "backup-list",
-                        "--parent-dir",
-                        str(backup_parent),
-                        "--limit",
-                        "1",
-                    ]
-                )
+    def create_inventory_backup(self):
+        state_dir, parent = self.root / "state", self.root / "backups"
+        parent.mkdir()
+        parent.chmod(0o700)
+        workflow_path = self.write_workflow()
+        self.assert_cli("publish", workflow_path, "--state-dir", state_dir, "--storage", "sqlite")
+        RecurringScheduleStore(state_dir)
+        self.assert_cli("backup", "--state-dir", state_dir, "--output-dir", parent / "backup-2026-08-14")
+        return parent
 
-        inventory = json.loads(stdout.getvalue())
-        self.assertEqual(exit_code, 0)
+    def test_backup_list_command_reports_bounded_verified_inventory(self):
+        backup_parent = self.create_inventory_backup()
+        reply = self.assert_cli("backup-list", "--parent-dir", backup_parent, "--limit", "1")
+
+        inventory = json.loads(reply.stdout)
         self.assertEqual(inventory["status"], "ok")
         self.assertEqual(inventory["window"]["max_items"], 1)
         self.assertEqual(inventory["backups"][0]["status"], "valid")
 
     def test_backup_retention_plan_command_is_read_only_and_bounded(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            workflow_path = root / "workflow.json"
-            state_dir = root / "state"
-            backup_parent = root / "backups"
-            backup_dir = backup_parent / "backup-2026-08-14"
-            policy_path = root / "backup-retention.json"
-            workflow_path.write_text(json.dumps(_workflow()), encoding="utf-8")
-            backup_parent.mkdir()
-            backup_parent.chmod(0o700)
-            policy_path.write_text(
-                json.dumps(
-                    {
-                        "schema_version": "skill2workflow-backup-retention-policy-0.1.0",
-                        "retention": {
-                            "expire_before": "2026-08-14T00:00:03Z",
-                            "minimum_keep": 1,
-                        },
-                    }
-                ),
-                encoding="utf-8",
-            )
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(
-                        [
-                            "publish",
-                            str(workflow_path),
-                            "--state-dir",
-                            str(state_dir),
-                            "--storage",
-                            "sqlite",
-                        ]
-                    ),
-                    0,
-                )
-                RecurringScheduleStore(state_dir)
-                self.assertEqual(
-                    main(
-                        [
-                            "backup",
-                            "--state-dir",
-                            str(state_dir),
-                            "--output-dir",
-                            str(backup_dir),
-                        ]
-                    ),
-                    0,
-                )
-            before = sorted(path.name for path in backup_parent.iterdir())
-            stdout = StringIO()
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "backup-retention-plan",
-                        str(policy_path),
-                        "--parent-dir",
-                        str(backup_parent),
-                    ]
-                )
-            after = sorted(path.name for path in backup_parent.iterdir())
+        policy_path = self.root / "backup-retention.json"
+        policy_path.write_text(json.dumps(backup_retention_policy(minimum_keep=1)), encoding="utf-8")
+        backup_parent = self.create_inventory_backup()
+        before = sorted(path.name for path in backup_parent.iterdir())
+        reply = self.assert_cli("backup-retention-plan", policy_path, "--parent-dir", backup_parent)
+        after = sorted(path.name for path in backup_parent.iterdir())
 
-        plan = json.loads(stdout.getvalue())
-        self.assertEqual(exit_code, 0)
+        plan = json.loads(reply.stdout)
         self.assertEqual(plan["status"], "ready")
         self.assertEqual(plan["summary"]["eligible_backups"], 0)
         self.assertEqual(before, after)
 
     def test_backup_command_normalizes_unexpected_storage_failure(self):
-        stderr = StringIO()
         with patch(
             "skill2workflow.cli.create_state_backup",
             side_effect=OSError("private filesystem detail"),
         ):
-            with redirect_stderr(stderr):
-                exit_code = main(
-                    [
-                        "backup",
-                        "--state-dir",
-                        "/private/state",
-                        "--output-dir",
-                        "/private/backup",
-                    ]
-                )
+            reply = self.assert_cli(
+                "backup", "--state-dir", "/private/state", "--output-dir", "/private/backup", status=1,
+            )
 
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(stderr.getvalue(), "state backup operation failed\n")
-        self.assertNotIn("private filesystem detail", stderr.getvalue())
+        self.assertEqual(reply.stderr, "state backup operation failed\n")
+        self.assertNotIn("private filesystem detail", reply.stderr)
 
     def test_state_upgrade_command_normalizes_unexpected_storage_failure(self):
-        stderr = StringIO()
         with patch(
             "skill2workflow.cli.upgrade_state",
             side_effect=OSError("private migration filesystem detail"),
         ):
-            with redirect_stderr(stderr):
-                exit_code = main(
-                    [
-                        "state-upgrade",
-                        "--state-dir",
-                        "/private/state",
-                        "--backup-dir",
-                        "/private/backup",
-                        "--output-dir",
-                        "/private/output",
-                    ]
-                )
+            reply = self.assert_cli(
+                "state-upgrade", "--state-dir", "/private/state", "--backup-dir", "/private/backup",
+                "--output-dir", "/private/output", status=1,
+            )
 
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(stderr.getvalue(), "state upgrade operation failed\n")
-        self.assertNotIn("private migration filesystem detail", stderr.getvalue())
+        self.assertEqual(reply.stderr, "state upgrade operation failed\n")
+        self.assertNotIn("private migration filesystem detail", reply.stderr)
 
     def test_service_command_loads_validated_configuration(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            config_path = root / "service.json"
-            state_dir = root / "state"
-            token_file = root / "ingress.token"
-            credential_dir = root / "credentials"
-            config_path.write_text(
-                json.dumps(
-                    {
-                        "schema_version": "skill2workflow-service-0.2.0",
-                        "service": {"host": "127.0.0.1", "port": 8080},
-                        "runtime": {"state_dir": str(state_dir), "storage": "sqlite"},
-                        "auth": {
-                            "provider": "bearer_token_file",
-                            "token_file": str(token_file),
-                        },
-                        "credentials": {
-                            "provider": "directory",
-                            "directory": str(credential_dir),
-                        },
-                    }
-                ),
-                encoding="utf-8",
-            )
-            captured = {}
+        config_path = self.root / "service.json"
+        state_dir = self.root / "state"
+        token_file = self.root / "ingress.token"
+        credential_dir = self.root / "credentials"
+        config_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": "skill2workflow-service-0.2.0",
+                    "service": {"host": "127.0.0.1", "port": 8080},
+                    "runtime": {"state_dir": str(state_dir), "storage": "sqlite"},
+                    "auth": {
+                        "provider": "bearer_token_file",
+                        "token_file": str(token_file),
+                    },
+                    "credentials": {
+                        "provider": "directory",
+                        "directory": str(credential_dir),
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        captured = {}
 
-            def fake_service(config, event_logger=None):
-                captured["config"] = config
-                captured["event_logger"] = event_logger
+        def fake_service(config, event_logger=None):
+            captured["config"] = config
+            captured["event_logger"] = event_logger
 
-            with patch("skill2workflow.cli.serve_runtime_service", side_effect=fake_service):
-                exit_code = main(["service", "--config", str(config_path)])
+        with patch("skill2workflow.cli.serve_runtime_service", side_effect=fake_service):
+            self.assert_cli("service", "--config", config_path)
 
-        self.assertEqual(exit_code, 0)
         self.assertEqual(captured["config"].state_dir, state_dir)
         self.assertEqual(captured["config"].storage, "sqlite")
         self.assertEqual(captured["config"].auth_token_file, token_file)
@@ -3038,130 +1085,51 @@ name: authoring-publish
         self.assertIsNotNone(captured["event_logger"])
 
     def test_visualize_command_writes_litegraph_json(self):
-        with TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            workflow_path = tmp_path / "workflow.json"
-            run_state_path = tmp_path / "run.json"
-            output_path = tmp_path / "graph.json"
-            workflow_path.write_text(json.dumps(_workflow()), encoding="utf-8")
-            run_state_path.write_text(
-                json.dumps(
-                    {
-                        "status": "completed",
-                        "current_node": "end",
-                        "node_results": {"end": {"status": "completed"}},
-                    }
-                ),
-                encoding="utf-8",
-            )
+        workflow_path = self.write_workflow()
+        run_state_path = self.root / "run.json"
+        output_path = self.root / "graph.json"
+        run_state_path.write_text(
+            json.dumps(
+                {
+                    "status": "completed",
+                    "current_node": "end",
+                    "node_results": {"end": {"status": "completed"}},
+                }
+            ),
+            encoding="utf-8",
+        )
 
-            exit_code = main(
-                [
-                    "visualize",
-                    str(workflow_path),
-                    "--run-state",
-                    str(run_state_path),
-                    "-o",
-                    str(output_path),
-                ]
-            )
+        self.assert_cli("visualize", workflow_path, "--run-state", run_state_path, "-o", output_path)
 
-            graph = json.loads(output_path.read_text(encoding="utf-8"))
+        graph = json.loads(output_path.read_text(encoding="utf-8"))
 
-        self.assertEqual(exit_code, 0)
         self.assertEqual(graph["version"], "skill2workflow-litegraph-0.1.0")
         self.assertEqual(graph["nodes"][-1]["properties"]["run_status"], "completed")
 
     def test_control_plane_commands_publish_list_and_run_published_workflow(self):
-        with TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            workflow_path = tmp_path / "workflow.json"
-            state_dir = tmp_path / "state"
-            workflow_path.write_text(json.dumps(_workflow()), encoding="utf-8")
+        workflow_path = self.write_workflow()
+        state_dir = self.root / "state"
 
-            with redirect_stdout(StringIO()):
-                publish_exit = main(["publish", str(workflow_path), "--state-dir", str(state_dir)])
-                workflows_exit = main(["workflows", "--state-dir", str(state_dir)])
-                run_exit = main(
-                    [
-                        "run-published",
-                        "workflow_demo",
-                        "--version",
-                        "0.1.0",
-                        "--state-dir",
-                        str(state_dir),
-                    ]
-                )
+        self.default_cli("publish", workflow_path)
+        self.default_cli("workflows")
+        self.default_cli("run-published", "workflow_demo", "--version", "0.1.0")
 
-            from skill2workflow.control_plane import LocalControlPlane
+        from skill2workflow.control_plane import LocalControlPlane
 
-            control = LocalControlPlane(state_dir, storage="sqlite")
-            workflow_records = control.list_workflows()
-            run_summary = control.list_runs()[0]
+        control = LocalControlPlane(state_dir, storage="sqlite")
+        workflow_records = control.list_workflows()
+        run_summary = control.list_runs()[0]
 
-        self.assertEqual(publish_exit, 0)
-        self.assertEqual(workflows_exit, 0)
-        self.assertEqual(run_exit, 0)
         self.assertEqual(workflow_records[0]["workflow_id"], "workflow_demo")
         self.assertEqual(workflow_records[0]["status"], "published")
         self.assertEqual(run_summary["workflow_version"], "0.1.0")
 
     def test_workflows_command_supports_bounded_redacted_inventory_window(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            state_dir = root / "state"
-            first_path = root / "workflow-v1.json"
-            second = _workflow()
-            second["workflow"]["version"] = "0.2.0"
-            second["nodes"][0]["title"] = "private workflow title"
-            second_path = root / "workflow-v2.json"
-            first_path.write_text(json.dumps(_workflow()), encoding="utf-8")
-            second_path.write_text(json.dumps(second), encoding="utf-8")
+        self.publish_versions(self.sqlite_cli, title="private workflow title")
 
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(
-                        [
-                            "publish",
-                            str(first_path),
-                            "--state-dir",
-                            str(state_dir),
-                            "--storage",
-                            "sqlite",
-                        ]
-                    ),
-                    0,
-                )
-                self.assertEqual(
-                    main(
-                        [
-                            "publish",
-                            str(second_path),
-                            "--state-dir",
-                            str(state_dir),
-                            "--storage",
-                            "sqlite",
-                        ]
-                    ),
-                    0,
-                )
+        reply = self.sqlite_cli("workflows", "--limit", "1")
 
-            output = StringIO()
-            with redirect_stdout(output):
-                exit_code = main(
-                    [
-                        "workflows",
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                        "--limit",
-                        "1",
-                    ]
-                )
-
-        self.assertEqual(exit_code, 0)
-        inventory = json.loads(output.getvalue())
+        inventory = json.loads(reply.stdout)
         self.assertEqual(
             inventory["schema_version"],
             "skill2workflow-workflow-inventory-0.1.0",
@@ -3178,67 +1146,30 @@ name: authoring-publish
             set(inventory["versions"][0]),
             {"workflow_id", "version", "status", "aliases", "checksum"},
         )
-        self.assertNotIn("private workflow title", output.getvalue())
+        self.assertNotIn("private workflow title", reply.stdout)
 
     def test_workflows_command_rejects_invalid_bounded_inventory_limit(self):
-        with TemporaryDirectory() as tmp:
-            error = StringIO()
-            with redirect_stderr(error):
-                exit_code = main(
-                    [
-                        "workflows",
-                        "--state-dir",
-                        str(Path(tmp) / "state"),
-                        "--limit",
-                        "101",
-                    ]
-                )
+        reply = self.default_cli("workflows", "--limit", "101", status=1)
 
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(error.getvalue().strip(), "max_items must be a positive bounded integer")
+        self.assertEqual(reply.stderr.strip(), "max_items must be a positive bounded integer")
 
     def test_trigger_command_starts_published_workflow_with_input_metadata(self):
-        with TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            workflow_path = tmp_path / "workflow.json"
-            input_path = tmp_path / "trigger-input.json"
-            state_dir = tmp_path / "state"
-            workflow_path.write_text(json.dumps(_workflow()), encoding="utf-8")
-            input_path.write_text(json.dumps({"customer_id": "customer_123"}), encoding="utf-8")
-            trigger_stdout = StringIO()
-            detail_stdout = StringIO()
+        workflow_path = self.write_workflow()
+        input_path = self.root / "trigger-input.json"
+        state_dir = self.root / "state"
+        input_path.write_text(json.dumps({"customer_id": "customer_123"}), encoding="utf-8")
 
-            with redirect_stdout(StringIO()):
-                publish_exit = main(["publish", str(workflow_path), "--state-dir", str(state_dir)])
-            with redirect_stdout(trigger_stdout):
-                trigger_exit = main(
-                    [
-                        "trigger",
-                        "workflow_demo",
-                        "--version",
-                        "0.1.0",
-                        "--state-dir",
-                        str(state_dir),
-                        "--source",
-                        "local-cli",
-                        "--idempotency-key",
-                        "demo-1",
-                        "--input",
-                        str(input_path),
-                    ]
-                )
-            result = json.loads(trigger_stdout.getvalue())
-            with redirect_stdout(detail_stdout):
-                detail_exit = main(["control-run", result["run_id"], "--state-dir", str(state_dir)])
+        self.default_cli("publish", workflow_path)
+        result = self.default_cli.document(
+            "trigger", "workflow_demo", "--version", "0.1.0", "--source", "local-cli", "--idempotency-key",
+            "demo-1", "--input", input_path,
+        )
+        detail = self.default_cli.document("control-run", result["run_id"])
 
-            from skill2workflow.control_plane import LocalControlPlane
+        from skill2workflow.control_plane import LocalControlPlane
 
-            detail = json.loads(detail_stdout.getvalue())
-            audit_events = LocalControlPlane(state_dir, storage="sqlite").list_audit_events(run_id=result["run_id"])
+        audit_events = LocalControlPlane(state_dir, storage="sqlite").list_audit_events(run_id=result["run_id"])
 
-        self.assertEqual(publish_exit, 0)
-        self.assertEqual(trigger_exit, 0)
-        self.assertEqual(detail_exit, 0)
         self.assertTrue(result["trigger_id"].startswith("trigger_"))
         self.assertEqual(result["workflow_id"], "workflow_demo")
         self.assertEqual(result["workflow_version"], "0.1.0")
@@ -3254,42 +1185,23 @@ name: authoring-publish
         self.assertNotIn("input", audit_events[0])
 
     def test_trigger_command_maps_input_into_http_connector_body(self):
-        server = _CliConnectorTestServer()
-
-        try:
+        with ConnectorPeer("/credential", methods=("GET", "POST")) as server:
             with TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 workflow_path = tmp_path / "mapped-workflow.json"
                 input_path = tmp_path / "trigger-input.json"
                 state_dir = tmp_path / "state"
-                workflow_path.write_text(json.dumps(_mapped_connector_workflow(server.url)), encoding="utf-8")
+                workflow_path.write_text(json.dumps(_mapped_connector_workflow(server.endpoint)), encoding="utf-8")
                 input_path.write_text(json.dumps({"customer_id": "customer_123"}), encoding="utf-8")
-                trigger_stdout = StringIO()
 
-                with redirect_stdout(StringIO()):
-                    publish_exit = main(["publish", str(workflow_path), "--state-dir", str(state_dir)])
-                with redirect_stdout(trigger_stdout):
-                    trigger_exit = main(
-                        [
-                            "trigger",
-                            "workflow_mapped_connector",
-                            "--version",
-                            "0.1.0",
-                            "--state-dir",
-                            str(state_dir),
-                            "--source",
-                            "local-cli",
-                            "--input",
-                            str(input_path),
-                        ]
-                    )
+                self.assert_cli("publish", workflow_path, "--state-dir", state_dir)
+                trigger_reply = self.assert_cli(
+                    "trigger", "workflow_mapped_connector", "--version", "0.1.0", "--state-dir", state_dir,
+                    "--source", "local-cli", "--input", input_path,
+                )
 
-                result = json.loads(trigger_stdout.getvalue())
-        finally:
-            server.close()
+                result = json.loads(trigger_reply.stdout)
 
-        self.assertEqual(publish_exit, 0)
-        self.assertEqual(trigger_exit, 0)
         self.assertEqual(result["run_status"], "completed")
         self.assertEqual(
             server.requests[0]["body"],
@@ -3300,119 +1212,76 @@ name: authoring-publish
         )
 
     def test_trigger_command_rejects_non_object_input_json(self):
-        with TemporaryDirectory() as tmp:
-            input_path = Path(tmp) / "trigger-input.json"
-            input_path.write_text(json.dumps(["not", "an", "object"]), encoding="utf-8")
-            stdout = StringIO()
-            stderr = StringIO()
+        input_path = self.root / "trigger-input.json"
+        input_path.write_text(json.dumps(["not", "an", "object"]), encoding="utf-8")
 
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                exit_code = main(
-                    [
-                        "trigger",
-                        "workflow_demo",
-                        "--version",
-                        "0.1.0",
-                        "--input",
-                        str(input_path),
-                    ]
-                )
+        reply = self.assert_cli(
+            "trigger", "workflow_demo", "--version", "0.1.0", "--input", input_path, status=1,
+        )
 
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(stdout.getvalue(), "")
-        self.assertIn("trigger input must be a JSON object", stderr.getvalue())
+        self.assertEqual(reply.stdout, "")
+        self.assertIn("trigger input must be a JSON object", reply.stderr)
 
     def test_trigger_command_rejects_oversized_input_before_opening_state(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            input_path = root / "trigger-input.json"
-            state_dir = root / "state"
-            input_path.write_text(
-                json.dumps({"payload": "x" * MAX_TRIGGER_INPUT_BYTES}),
-                encoding="utf-8",
-            )
-            stderr = StringIO()
-            with redirect_stdout(StringIO()), redirect_stderr(stderr):
-                exit_code = main(
-                    [
-                        "trigger",
-                        "workflow_demo",
-                        "--version",
-                        "0.1.0",
-                        "--state-dir",
-                        str(state_dir),
-                        "--input",
-                        str(input_path),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 1)
-        self.assertIn("trigger input exceeds", stderr.getvalue())
+        input_path = self.root / "trigger-input.json"
+        state_dir = self.root / "state"
+        input_path.write_text(
+            json.dumps({"payload": "x" * MAX_TRIGGER_INPUT_BYTES}),
+            encoding="utf-8",
+        )
+        reply = self.default_cli("trigger", "workflow_demo", "--version", "0.1.0", "--input", input_path, status=1)
         self.assertFalse(state_dir.exists())
 
+        self.assertIn("trigger input exceeds", reply.stderr)
+
     def test_validate_command_rejects_oversized_json_without_traceback(self):
-        with TemporaryDirectory() as tmp:
-            workflow_path = Path(tmp) / "oversized-workflow.json"
-            workflow_path.write_text(
-                json.dumps({"payload": "x" * MAX_CLI_JSON_DOCUMENT_BYTES}),
-                encoding="utf-8",
-            )
-            stdout = StringIO()
-            stderr = StringIO()
+        workflow_path = self.root / "oversized-workflow.json"
+        workflow_path.write_text(
+            json.dumps({"payload": "x" * MAX_CLI_JSON_DOCUMENT_BYTES}),
+            encoding="utf-8",
+        )
 
-            with patch("pathlib.Path.open") as open_file:
-                with redirect_stdout(stdout), redirect_stderr(stderr):
-                    exit_code = main(["validate", str(workflow_path)])
-            open_file.assert_not_called()
+        with patch("pathlib.Path.open") as open_file:
+            reply = self.assert_cli("validate", workflow_path, status=1)
+        open_file.assert_not_called()
 
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(reply.stdout, "")
         self.assertIn(
             f"JSON document exceeds {MAX_CLI_JSON_DOCUMENT_BYTES} bytes",
-            stderr.getvalue(),
+            reply.stderr,
         )
-        self.assertNotIn("Traceback", stderr.getvalue())
+        self.assertNotIn("Traceback", reply.stderr)
 
     def test_validate_command_rejects_json_that_grows_after_size_check(self):
-        with TemporaryDirectory() as tmp:
-            workflow_path = Path(tmp) / "growing-workflow.json"
-            workflow_path.write_text("{}", encoding="utf-8")
-            stdout = StringIO()
-            stderr = StringIO()
-            original_stat = Path.stat
+        workflow_path = self.root / "growing-workflow.json"
+        workflow_path.write_text("{}", encoding="utf-8")
+        original_stat = Path.stat
 
-            def stat_then_grow(path, *args, **kwargs):
-                details = original_stat(path, *args, **kwargs)
-                if path == workflow_path:
-                    workflow_path.write_bytes(b"{}" + b"x" * MAX_CLI_JSON_DOCUMENT_BYTES)
-                return details
+        def stat_then_grow(path, *args, **kwargs):
+            details = original_stat(path, *args, **kwargs)
+            if path == workflow_path:
+                workflow_path.write_bytes(b"{}" + b"x" * MAX_CLI_JSON_DOCUMENT_BYTES)
+            return details
 
-            with patch("pathlib.Path.stat", new=stat_then_grow):
-                with redirect_stdout(stdout), redirect_stderr(stderr):
-                    exit_code = main(["validate", str(workflow_path)])
+        with patch("pathlib.Path.stat", new=stat_then_grow):
+            reply = self.assert_cli("validate", workflow_path, status=1)
 
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(reply.stdout, "")
         self.assertIn(
             f"JSON document exceeds {MAX_CLI_JSON_DOCUMENT_BYTES} bytes",
-            stderr.getvalue(),
+            reply.stderr,
         )
-        self.assertNotIn("Traceback", stderr.getvalue())
+        self.assertNotIn("Traceback", reply.stderr)
 
     def test_validate_command_rejects_non_object_json_without_traceback(self):
-        with TemporaryDirectory() as tmp:
-            workflow_path = Path(tmp) / "non-object-workflow.json"
-            workflow_path.write_text(json.dumps(["not", "a", "workflow"]), encoding="utf-8")
-            stdout = StringIO()
-            stderr = StringIO()
+        workflow_path = self.root / "non-object-workflow.json"
+        workflow_path.write_text(json.dumps(["not", "a", "workflow"]), encoding="utf-8")
 
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                exit_code = main(["validate", str(workflow_path)])
+        reply = self.assert_cli("validate", workflow_path, status=1)
 
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(stdout.getvalue(), "")
-        self.assertIn("workflow document must be a JSON object", stderr.getvalue())
-        self.assertNotIn("Traceback", stderr.getvalue())
+        self.assertEqual(reply.stdout, "")
+        self.assertIn("workflow document must be a JSON object", reply.stderr)
+        self.assertNotIn("Traceback", reply.stderr)
 
     def test_validate_json_non_object_roots_keep_structured_refusal_and_input(self):
         expected = {
@@ -3432,17 +1301,15 @@ name: authoring-publish
                     workflow_path = Path(tmp) / "workflow.json"
                     original = json.dumps(value).encode("utf-8")
                     workflow_path.write_bytes(original)
-                    stdout, stderr = StringIO(), StringIO()
-                    with redirect_stdout(stdout), redirect_stderr(stderr):
-                        status = main(["validate", str(workflow_path), "--format", format_name])
+                    status, stdout, stderr = invoke_cli("validate", str(workflow_path), "--format", format_name)
                     self.assertEqual(status, 1)
                     if format_name == "json":
-                        self.assertEqual(json.loads(stdout.getvalue()), expected)
-                        self.assertEqual(stderr.getvalue(), "")
+                        self.assertEqual(json.loads(stdout), expected)
+                        self.assertEqual(stderr, "")
                     else:
-                        self.assertEqual(stdout.getvalue(), "")
-                        self.assertEqual(stderr.getvalue(), expected["errors"][0]["message"] + "\n")
-                    self.assertNotIn("private-root-canary", stdout.getvalue() + stderr.getvalue())
+                        self.assertEqual(stdout, "")
+                        self.assertEqual(stderr, expected["errors"][0]["message"] + "\n")
+                    self.assertNotIn("private-root-canary", stdout + stderr)
                     self.assertEqual(workflow_path.read_bytes(), original)
                     self.assertEqual(list(Path(tmp).iterdir()), [workflow_path])
 
@@ -3468,58 +1335,24 @@ name: authoring-publish
                 })
 
     def test_schedule_commands_add_list_and_run_due(self):
-        with TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            workflow_path = tmp_path / "workflow.json"
-            schedule_path = tmp_path / "schedule.json"
-            state_dir = tmp_path / "state"
-            workflow_path.write_text(json.dumps(_workflow()), encoding="utf-8")
-            schedule_path.write_text(
-                json.dumps(
-                    {
-                        "schema_version": "skill2workflow-schedule-0.1.0",
-                        "schedule": {
-                            "id": "schedule_daily_report",
-                            "workflow_id": "workflow_demo",
-                            "version": "0.1.0",
-                            "run_at": "2026-07-06T00:00:00Z",
-                        },
-                        "trigger": {"input": {"customer_id": "customer_123"}},
-                    }
-                ),
-                encoding="utf-8",
-            )
-            schedules_stdout = StringIO()
-            run_due_stdout = StringIO()
+        workflow_path = self.write_workflow()
+        schedule_path = self.root / "schedule.json"
+        state_dir = self.root / "state"
+        self.write_one_shot(
+            schedule_path, "schedule_daily_report", "2026-07-06T00:00:00Z", {"customer_id": "customer_123"},
+        )
 
-            with redirect_stdout(StringIO()):
-                publish_exit = main(["publish", str(workflow_path), "--state-dir", str(state_dir)])
-                add_exit = main(["schedule-add", str(schedule_path), "--state-dir", str(state_dir)])
-            with redirect_stdout(schedules_stdout):
-                schedules_exit = main(["schedules", "--state-dir", str(state_dir)])
-            with redirect_stdout(run_due_stdout):
-                run_due_exit = main(
-                    [
-                        "schedule-run-due",
-                        "--state-dir",
-                        str(state_dir),
-                        "--now",
-                        "2026-07-06T00:00:00Z",
-                    ]
-                )
-            result = json.loads(run_due_stdout.getvalue())
-            schedules = json.loads(schedules_stdout.getvalue())
+        self.default_cli("publish", workflow_path)
+        self.default_cli("schedule-add", schedule_path)
+        schedules = self.default_cli.document("schedules")
+        result = self.default_cli.document("schedule-run-due", "--now", "2026-07-06T00:00:00Z")
 
-            from skill2workflow.control_plane import LocalControlPlane
+        from skill2workflow.control_plane import LocalControlPlane
 
-            control = LocalControlPlane(state_dir, storage="sqlite")
-            detail = control.get_run(result["runs"][0]["run_id"])
-            audit_events = control.list_audit_events(run_id=result["runs"][0]["run_id"])
+        control = LocalControlPlane(state_dir, storage="sqlite")
+        detail = control.get_run(result["runs"][0]["run_id"])
+        audit_events = control.list_audit_events(run_id=result["runs"][0]["run_id"])
 
-        self.assertEqual(publish_exit, 0)
-        self.assertEqual(add_exit, 0)
-        self.assertEqual(schedules_exit, 0)
-        self.assertEqual(run_due_exit, 0)
         self.assertEqual(schedules[0]["schedule"]["id"], "schedule_daily_report")
         self.assertEqual(result["count"], 1)
         self.assertEqual(result["runs"][0]["schedule_id"], "schedule_daily_report")
@@ -3529,99 +1362,34 @@ name: authoring-publish
         self.assertNotIn("input", audit_events[0])
 
     def test_schedule_list_command_supports_bounded_compact_window(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            state_dir = root / "state"
-            definitions = []
-            for schedule_id, run_at in (
-                ("schedule_old", "2026-07-06T00:00:00Z"),
-                ("schedule_new", "2026-07-07T00:00:00Z"),
-            ):
-                path = root / f"{schedule_id}.json"
-                path.write_text(
-                    json.dumps(
-                        {
-                            "schema_version": "skill2workflow-schedule-0.1.0",
-                            "schedule": {
-                                "id": schedule_id,
-                                "workflow_id": "workflow_demo",
-                                "version": "0.1.0",
-                                "run_at": run_at,
-                            },
-                            "trigger": {"input": {"private": "not-in-bounded-output"}},
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-                definitions.append(path)
-            with redirect_stdout(StringIO()):
-                for definition in definitions:
-                    self.assertEqual(
-                        main(["schedule-add", str(definition), "--state-dir", str(state_dir)]),
-                        0,
-                    )
-            stdout = StringIO()
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    ["schedules", "--state-dir", str(state_dir), "--limit", "1"]
-                )
+        definitions = []
+        for schedule_id, run_at in (
+            ("schedule_old", "2026-07-06T00:00:00Z"),
+            ("schedule_new", "2026-07-07T00:00:00Z"),
+        ):
+            path = self.root / f"{schedule_id}.json"
+            self.write_one_shot(path, schedule_id, run_at, {"private": "not-in-bounded-output"})
+            definitions.append(path)
+        for definition in definitions:
+            self.default_cli("schedule-add", definition)
+        reply = self.default_cli("schedules", "--limit", "1")
 
-        inventory = json.loads(stdout.getvalue())
-        self.assertEqual(exit_code, 0)
+        inventory = json.loads(reply.stdout)
         self.assertEqual(inventory["schema_version"], "skill2workflow-local-schedule-list-0.1.0")
         self.assertEqual(inventory["window"]["total"], 2)
         self.assertEqual(inventory["schedules"][0]["schedule_id"], "schedule_new")
-        self.assertNotIn("not-in-bounded-output", stdout.getvalue())
+        self.assertNotIn("not-in-bounded-output", reply.stdout)
 
     def test_schedule_run_due_command_supports_bounded_batch_budget(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            state_dir = root / "state"
-            workflow_path = root / "workflow.json"
-            workflow_path.write_text(json.dumps(_workflow()), encoding="utf-8")
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(["publish", str(workflow_path), "--state-dir", str(state_dir)]),
-                    0,
-                )
-                for schedule_id in ("schedule_a", "schedule_b"):
-                    schedule_path = root / f"{schedule_id}.json"
-                    schedule_path.write_text(
-                        json.dumps(
-                            {
-                                "schema_version": "skill2workflow-schedule-0.1.0",
-                                "schedule": {
-                                    "id": schedule_id,
-                                    "workflow_id": "workflow_demo",
-                                    "version": "0.1.0",
-                                    "run_at": "2026-07-06T00:00:00Z",
-                                },
-                                "trigger": {"input": {"private": schedule_id}},
-                            }
-                        ),
-                        encoding="utf-8",
-                    )
-                    self.assertEqual(
-                        main(["schedule-add", str(schedule_path), "--state-dir", str(state_dir)]),
-                        0,
-                    )
+        workflow_path = self.write_workflow()
+        self.default_cli("publish", workflow_path)
+        for schedule_id in ("schedule_a", "schedule_b"):
+            schedule_path = self.root / f"{schedule_id}.json"
+            self.write_one_shot(schedule_path, schedule_id, "2026-07-06T00:00:00Z", {"private": schedule_id})
+            self.default_cli("schedule-add", schedule_path)
 
-            output = StringIO()
-            with redirect_stdout(output):
-                exit_code = main(
-                    [
-                        "schedule-run-due",
-                        "--state-dir",
-                        str(state_dir),
-                        "--now",
-                        "2026-07-06T00:00:00Z",
-                        "--max-items",
-                        "1",
-                    ]
-                )
+        result = self.default_cli.document("schedule-run-due", "--now", "2026-07-06T00:00:00Z", "--max-items", "1")
 
-        self.assertEqual(exit_code, 0)
-        result = json.loads(output.getvalue())
         self.assertEqual(result["count"], 1)
         self.assertEqual(result["window"], {
             "max_items": 1,
@@ -3631,583 +1399,140 @@ name: authoring-publish
         self.assertEqual(result["runs"][0]["schedule_id"], "schedule_a")
 
     def test_schedule_commands_support_sqlite_recurring_definitions_and_dispatch_records(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            workflow_path = root / "workflow.json"
-            schedule_path = root / "recurring.json"
-            state_dir = root / "state"
-            workflow_path.write_text(json.dumps(_workflow()), encoding="utf-8")
-            schedule_path.write_text(
-                json.dumps(
-                    {
-                        "schema_version": "skill2workflow-schedule-0.2.0",
-                        "schedule": {
-                            "id": "schedule_recurring_cli",
-                            "workflow_id": "workflow_demo",
-                            "version": "0.1.0",
-                            "starts_at": "2026-08-11T00:00:00Z",
-                            "interval_seconds": 60,
-                            "missed_run_policy": "latest",
-                        },
-                        "trigger": {"input": {}},
-                    }
-                ),
-                encoding="utf-8",
-            )
-            dispatch_stdout = StringIO()
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(["publish", str(workflow_path), "--state-dir", str(state_dir), "--storage", "sqlite"]),
-                    0,
-                )
-                self.assertEqual(
-                    main(["schedule-add", str(schedule_path), "--state-dir", str(state_dir), "--storage", "sqlite"]),
-                    0,
-                )
-                self.assertEqual(
-                    main(
-                        [
-                            "schedule-disable",
-                            "schedule_recurring_cli",
-                            "--state-dir",
-                            str(state_dir),
-                            "--storage",
-                            "sqlite",
-                        ]
-                    ),
-                    0,
-                )
-                self.assertEqual(
-                    main(
-                        [
-                            "schedule-enable",
-                            "schedule_recurring_cli",
-                            "--state-dir",
-                            str(state_dir),
-                            "--storage",
-                            "sqlite",
-                        ]
-                    ),
-                    0,
-                )
-                self.assertEqual(
-                    main(
-                        [
-                            "schedule-run-due",
-                            "--state-dir",
-                            str(state_dir),
-                            "--storage",
-                            "sqlite",
-                            "--now",
-                            "2026-08-11T00:00:00Z",
-                        ]
-                    ),
-                    0,
-                )
-            with redirect_stdout(dispatch_stdout):
-                exit_code = main(
-                    [
-                        "schedule-dispatches",
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                        "--schedule-id",
-                        "schedule_recurring_cli",
-                    ]
-                )
+        workflow_path = self.write_workflow()
+        schedule_path = self.root / "recurring.json"
+        self.write_recurring(schedule_path, "schedule_recurring_cli", interval_seconds=60)
+        self.sqlite_cli("publish", workflow_path)
+        self.sqlite_cli("schedule-add", schedule_path)
+        self.sqlite_cli("schedule-disable", "schedule_recurring_cli")
+        self.sqlite_cli("schedule-enable", "schedule_recurring_cli")
+        self.sqlite_cli("schedule-run-due", "--now", "2026-08-11T00:00:00Z")
+        dispatches = self.sqlite_cli.document("schedule-dispatches", "--schedule-id", "schedule_recurring_cli")
 
-        self.assertEqual(exit_code, 0)
-        dispatches = json.loads(dispatch_stdout.getvalue())
         self.assertEqual(len(dispatches), 1)
         self.assertEqual(dispatches[0]["status"], "completed")
         self.assertNotIn("input", dispatches[0])
 
     def test_webhook_server_command_wires_local_control_plane(self):
-        with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp) / "state"
-            captured = {}
+        state_dir = self.root / "state"
+        captured = {}
 
-            def fake_server(host, port, control_plane, once=False):
-                captured["host"] = host
-                captured["port"] = port
-                captured["state_dir"] = control_plane.state_dir
-                captured["once"] = once
+        def fake_server(host, port, control_plane, once=False):
+            captured["host"] = host
+            captured["port"] = port
+            captured["state_dir"] = control_plane.state_dir
+            captured["once"] = once
 
-            with patch("skill2workflow.cli.serve_webhook_requests", side_effect=fake_server):
-                with redirect_stdout(StringIO()):
-                    exit_code = main(
-                        [
-                            "webhook-server",
-                            "--host",
-                            "127.0.0.1",
-                            "--port",
-                            "0",
-                            "--state-dir",
-                            str(state_dir),
-                            "--storage",
-                            "sqlite",
-                            "--once",
-                        ]
-                    )
+        with patch("skill2workflow.cli.serve_webhook_requests", side_effect=fake_server):
+            self.assert_cli(
+                "webhook-server", "--host", "127.0.0.1", "--port", "0", "--state-dir", state_dir,
+                "--storage", "sqlite", "--once",
+            )
 
-        self.assertEqual(exit_code, 0)
         self.assertEqual(captured["host"], "127.0.0.1")
         self.assertEqual(captured["port"], 0)
         self.assertEqual(captured["state_dir"], state_dir)
         self.assertEqual(captured["once"], True)
 
     def test_run_published_command_can_use_sqlite_storage(self):
-        with TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            workflow_path = tmp_path / "workflow.json"
-            state_dir = tmp_path / "state"
-            workflow_path.write_text(json.dumps(_workflow()), encoding="utf-8")
+        workflow_path = self.write_workflow()
+        state_dir = self.root / "state"
 
-            with redirect_stdout(StringIO()):
-                publish_exit = main(["publish", str(workflow_path), "--state-dir", str(state_dir)])
-                run_exit = main(
-                    [
-                        "run-published",
-                        "workflow_demo",
-                        "--version",
-                        "0.1.0",
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                    ]
-                )
-                runs_exit = main(["runs", "--state-dir", str(state_dir), "--storage", "sqlite"])
+        self.default_cli("publish", workflow_path)
+        self.sqlite_cli("run-published", "workflow_demo", "--version", "0.1.0")
+        self.sqlite_cli("runs")
 
-            from skill2workflow.control_plane import LocalControlPlane
+        from skill2workflow.control_plane import LocalControlPlane
 
-            run_summary = LocalControlPlane(state_dir, storage="sqlite").list_runs()[0]
-            db_exists = (state_dir / "runs.sqlite3").exists()
+        run_summary = LocalControlPlane(state_dir, storage="sqlite").list_runs()[0]
+        db_exists = (state_dir / "state.sqlite3").exists()
 
-        self.assertEqual(publish_exit, 0)
-        self.assertEqual(run_exit, 0)
-        self.assertEqual(runs_exit, 0)
         self.assertEqual(run_summary["workflow_id"], "workflow_demo")
         self.assertTrue(db_exists)
 
     def test_control_plane_commands_can_use_sqlite_storage(self):
-        with TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            workflow_path = tmp_path / "workflow.json"
-            state_dir = tmp_path / "state"
-            workflow_path.write_text(json.dumps(_workflow()), encoding="utf-8")
-            workflows_stdout = StringIO()
-            workflow_stdout = StringIO()
-            audit_stdout = StringIO()
+        workflow_path = self.write_workflow()
+        state_dir = self.root / "state"
 
-            with redirect_stdout(StringIO()):
-                publish_exit = main(
-                    ["publish", str(workflow_path), "--state-dir", str(state_dir), "--storage", "sqlite"]
-                )
-            with redirect_stdout(workflows_stdout):
-                workflows_exit = main(["workflows", "--state-dir", str(state_dir), "--storage", "sqlite"])
-            with redirect_stdout(workflow_stdout):
-                workflow_exit = main(
-                    [
-                        "workflow",
-                        "workflow_demo",
-                        "--version",
-                        "0.1.0",
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                    ]
-                )
-            with redirect_stdout(StringIO()):
-                deprecate_exit = main(
-                    [
-                        "deprecate",
-                        "workflow_demo",
-                        "--version",
-                        "0.1.0",
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                    ]
-                )
-            with redirect_stdout(audit_stdout):
-                audit_exit = main(["audit", "--state-dir", str(state_dir), "--storage", "sqlite"])
+        self.sqlite_cli("publish", workflow_path)
+        workflow_records = self.sqlite_cli.document("workflows")
+        workflow_detail = self.sqlite_cli.document("workflow", "workflow_demo", "--version", "0.1.0")
+        self.sqlite_cli("deprecate", "workflow_demo", "--version", "0.1.0")
+        audit_events = self.sqlite_cli.document("audit")
 
-            workflow_records = json.loads(workflows_stdout.getvalue())
-            workflow_detail = json.loads(workflow_stdout.getvalue())
-            audit_events = json.loads(audit_stdout.getvalue())
-            control_db_exists = (state_dir / "control.sqlite3").exists()
+        control_db_exists = (state_dir / "state.sqlite3").exists()
 
-        self.assertEqual(publish_exit, 0)
-        self.assertEqual(workflows_exit, 0)
-        self.assertEqual(workflow_exit, 0)
-        self.assertEqual(deprecate_exit, 0)
-        self.assertEqual(audit_exit, 0)
         self.assertEqual(workflow_records[0]["workflow_id"], "workflow_demo")
         self.assertEqual(workflow_detail["workflow"]["id"], "workflow_demo")
         self.assertEqual([event["type"] for event in audit_events], ["workflow_published", "workflow_deprecated"])
         self.assertTrue(control_db_exists)
 
     def test_promote_command_assigns_alias_and_trigger_resolves_it(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            state_dir = root / "state"
-            first_path = root / "workflow-v1.json"
-            second_path = root / "workflow-v2.json"
-            first_path.write_text(json.dumps(_workflow()), encoding="utf-8")
-            second = _workflow()
-            second["workflow"]["version"] = "0.2.0"
-            second_path.write_text(json.dumps(second), encoding="utf-8")
+        self.publish_versions(self.sqlite_cli)
 
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(
-                        [
-                            "publish",
-                            str(first_path),
-                            "--state-dir",
-                            str(state_dir),
-                            "--storage",
-                            "sqlite",
-                        ]
-                    ),
-                    0,
-                )
-                self.assertEqual(
-                    main(
-                        [
-                            "publish",
-                            str(second_path),
-                            "--state-dir",
-                            str(state_dir),
-                            "--storage",
-                            "sqlite",
-                        ]
-                    ),
-                    0,
-                )
+        promote_reply = self.sqlite_cli("promote", "workflow_demo", "--version", "0.1.0", "--alias", "production")
+        trigger_reply = self.sqlite_cli(
+            "trigger", "workflow_demo", "--version", "production", "--idempotency-key", "cli-production-001",
+        )
 
-            promote_stdout = StringIO()
-            with redirect_stdout(promote_stdout):
-                promote_exit = main(
-                    [
-                        "promote",
-                        "workflow_demo",
-                        "--version",
-                        "0.1.0",
-                        "--alias",
-                        "production",
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                    ]
-                )
-            trigger_stdout = StringIO()
-            with redirect_stdout(trigger_stdout):
-                trigger_exit = main(
-                    [
-                        "trigger",
-                        "workflow_demo",
-                        "--version",
-                        "production",
-                        "--idempotency-key",
-                        "cli-production-001",
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                    ]
-                )
-
-        self.assertEqual(promote_exit, 0)
-        self.assertEqual(json.loads(promote_stdout.getvalue())["aliases"], ["production"])
-        self.assertEqual(trigger_exit, 0)
-        self.assertEqual(json.loads(trigger_stdout.getvalue())["workflow_version"], "0.1.0")
+        self.assertEqual(json.loads(promote_reply.stdout)["aliases"], ["production"])
+        self.assertEqual(json.loads(trigger_reply.stdout)["workflow_version"], "0.1.0")
 
     def test_workflow_artifacts_command_reports_bounded_consistency_without_values(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            state_dir = root / "state"
-            workflow_path = root / "workflow.json"
-            workflow_path.write_text(json.dumps(_workflow()), encoding="utf-8")
-            with redirect_stdout(StringIO()):
-                publish_exit = main(
-                    [
-                        "publish",
-                        str(workflow_path),
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                    ]
-                )
-            output = StringIO()
-            with redirect_stdout(output):
-                report_exit = main(
-                    [
-                        "workflow-artifacts",
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                    ]
-                )
+        workflow_path = self.write_workflow()
+        self.sqlite_cli("publish", workflow_path)
+        report_reply = self.sqlite_cli("workflow-artifacts")
 
-        report = json.loads(output.getvalue())
-        self.assertEqual(publish_exit, 0)
-        self.assertEqual(report_exit, 0)
+        report = json.loads(report_reply.stdout)
         self.assertEqual(
             report["schema_version"],
             "skill2workflow-workflow-artifact-report-0.1.0",
         )
         self.assertEqual(report["status"], "clean")
-        self.assertNotIn("Start", output.getvalue())
-        self.assertNotIn("Sensitive", output.getvalue())
+        self.assertNotIn("Start", report_reply.stdout)
+        self.assertNotIn("Sensitive", report_reply.stdout)
 
     def test_audit_consistency_command_reports_run_evidence_without_values(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            state_dir = root / "state"
-            workflow_path = root / "workflow.json"
-            workflow_path.write_text(json.dumps(_workflow()), encoding="utf-8")
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(
-                        [
-                            "publish",
-                            str(workflow_path),
-                            "--state-dir",
-                            str(state_dir),
-                            "--storage",
-                            "sqlite",
-                        ]
-                    ),
-                    0,
-                )
-                self.assertEqual(
-                    main(
-                        [
-                            "run-published",
-                            "workflow_demo",
-                            "--version",
-                            "0.1.0",
-                            "--state-dir",
-                            str(state_dir),
-                            "--storage",
-                            "sqlite",
-                        ]
-                    ),
-                    0,
-                )
+        workflow_path = self.write_workflow()
+        self.sqlite_cli("publish", workflow_path)
+        self.sqlite_cli("run-published", "workflow_demo", "--version", "0.1.0")
 
-            output = StringIO()
-            with redirect_stdout(output):
-                exit_code = main(
-                    [
-                        "audit-consistency",
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                    ]
-                )
+        reply = self.sqlite_cli("audit-consistency")
 
-        report = json.loads(output.getvalue())
-        self.assertEqual(exit_code, 0)
+        report = json.loads(reply.stdout)
         self.assertEqual(
             report["schema_version"],
             "skill2workflow-run-audit-report-0.1.0",
         )
         self.assertEqual(report["status"], "clean")
-        self.assertNotIn("Start", output.getvalue())
+        self.assertNotIn("Start", reply.stdout)
 
     def test_workflow_diff_and_expected_promotion_version_are_safe_cli_contracts(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            state_dir = root / "state"
-            first_path = root / "workflow-v1.json"
-            second_path = root / "workflow-v2.json"
-            first_path.write_text(json.dumps(_workflow()), encoding="utf-8")
-            second = _workflow()
-            second["workflow"]["version"] = "0.2.0"
-            second["nodes"][0]["title"] = "Sensitive customer instruction"
-            second_path.write_text(json.dumps(second), encoding="utf-8")
+        self.publish_versions(self.sqlite_cli, title="Sensitive customer instruction")
 
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(
-                        [
-                            "publish",
-                            str(first_path),
-                            "--state-dir",
-                            str(state_dir),
-                            "--storage",
-                            "sqlite",
-                        ]
-                    ),
-                    0,
-                )
-                self.assertEqual(
-                    main(
-                        [
-                            "publish",
-                            str(second_path),
-                            "--state-dir",
-                            str(state_dir),
-                            "--storage",
-                            "sqlite",
-                        ]
-                    ),
-                    0,
-                )
+        diff_reply = self.sqlite_cli("workflow-diff", "workflow_demo", "--from-version", "0.1.0", "--to-version", "0.2.0")
+        self.sqlite_cli("promote", "workflow_demo", "--version", "0.1.0")
+        self.sqlite_cli("promote", "workflow_demo", "--version", "0.2.0", "--expected-current-version", "0.1.0")
+        stale_reply = self.sqlite_cli(
+            "promote", "workflow_demo", "--version", "0.1.0", "--expected-current-version", "0.1.0", status=1,
+        )
 
-            diff_stdout = StringIO()
-            with redirect_stdout(diff_stdout):
-                diff_exit = main(
-                    [
-                        "workflow-diff",
-                        "workflow_demo",
-                        "--from-version",
-                        "0.1.0",
-                        "--to-version",
-                        "0.2.0",
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                    ]
-                )
-            with redirect_stdout(StringIO()):
-                first_promote_exit = main(
-                    [
-                        "promote",
-                        "workflow_demo",
-                        "--version",
-                        "0.1.0",
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                    ]
-                )
-                second_promote_exit = main(
-                    [
-                        "promote",
-                        "workflow_demo",
-                        "--version",
-                        "0.2.0",
-                        "--expected-current-version",
-                        "0.1.0",
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                    ]
-                )
-            stale_stderr = StringIO()
-            with redirect_stderr(stale_stderr):
-                stale_exit = main(
-                    [
-                        "promote",
-                        "workflow_demo",
-                        "--version",
-                        "0.1.0",
-                        "--expected-current-version",
-                        "0.1.0",
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                    ]
-                )
-
-        diff = json.loads(diff_stdout.getvalue())
-        self.assertEqual(diff_exit, 0)
+        diff = json.loads(diff_reply.stdout)
         self.assertTrue(diff["changed"])
         self.assertEqual(diff["changes"]["nodes"]["changed"], ["start"])
-        self.assertNotIn("Sensitive customer instruction", diff_stdout.getvalue())
-        self.assertEqual(first_promote_exit, 0)
-        self.assertEqual(second_promote_exit, 0)
-        self.assertEqual(stale_exit, 1)
-        self.assertIn("workflow alias precondition failed", stale_stderr.getvalue())
+        self.assertNotIn("Sensitive customer instruction", diff_reply.stdout)
+        self.assertIn("workflow alias precondition failed", stale_reply.stderr)
 
     def test_published_run_resume_detail_and_audit_filters(self):
-        with TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            workflow_path = tmp_path / "approval-workflow.json"
-            state_dir = tmp_path / "state"
-            workflow_path.write_text(json.dumps(_approval_workflow()), encoding="utf-8")
-            run_stdout = StringIO()
-            resume_stdout = StringIO()
-            runs_stdout = StringIO()
-            detail_stdout = StringIO()
-            audit_stdout = StringIO()
+        workflow_path = self.write_workflow(_approval_workflow(), name="approval-workflow.json")
 
-            with redirect_stdout(StringIO()):
-                publish_exit = main(
-                    ["publish", str(workflow_path), "--state-dir", str(state_dir), "--storage", "sqlite"]
-                )
-            with redirect_stdout(run_stdout):
-                run_exit = main(
-                    [
-                        "run-published",
-                        "workflow_demo",
-                        "--version",
-                        "0.1.0",
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                    ]
-                )
-            run_state = json.loads(run_stdout.getvalue())
-            with redirect_stdout(resume_stdout):
-                resume_exit = main(
-                    [
-                        "resume-published",
-                        run_state["run_id"],
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                    ]
-                )
-            with redirect_stdout(runs_stdout):
-                runs_exit = main(["control-runs", "--state-dir", str(state_dir), "--storage", "sqlite"])
-            with redirect_stdout(detail_stdout):
-                detail_exit = main(
-                    ["control-run", run_state["run_id"], "--state-dir", str(state_dir), "--storage", "sqlite"]
-                )
-            with redirect_stdout(audit_stdout):
-                audit_exit = main(
-                    [
-                        "audit",
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                        "--run-id",
-                        run_state["run_id"],
-                        "--event-type",
-                        "run_completed",
-                    ]
-                )
+        self.sqlite_cli("publish", workflow_path)
+        run_state = self.sqlite_cli.document("run-published", "workflow_demo", "--version", "0.1.0")
+        resumed = self.sqlite_cli.document("resume-published", run_state["run_id"])
+        run_summaries = self.sqlite_cli.document("control-runs")
+        detail = self.sqlite_cli.document("control-run", run_state["run_id"])
+        audit_events = self.sqlite_cli.document("audit", "--run-id", run_state["run_id"], "--event-type", "run_completed")
 
-            resumed = json.loads(resume_stdout.getvalue())
-            run_summaries = json.loads(runs_stdout.getvalue())
-            detail = json.loads(detail_stdout.getvalue())
-            audit_events = json.loads(audit_stdout.getvalue())
-
-        self.assertEqual(publish_exit, 0)
-        self.assertEqual(run_exit, 0)
-        self.assertEqual(resume_exit, 0)
-        self.assertEqual(runs_exit, 0)
-        self.assertEqual(detail_exit, 0)
-        self.assertEqual(audit_exit, 0)
         self.assertEqual(run_state["status"], "waiting")
         self.assertEqual(resumed["status"], "completed")
         self.assertEqual(run_summaries[0]["run_id"], run_state["run_id"])
@@ -4216,185 +1541,61 @@ name: authoring-publish
         self.assertEqual(audit_events[0]["run_id"], run_state["run_id"])
 
     def test_local_run_commands_support_bounded_windows_for_json_and_sqlite(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            workflow_path = root / "workflow.json"
-            workflow_path.write_text(json.dumps(_workflow()), encoding="utf-8")
+        workflow_path = self.write_workflow()
 
-            for storage in ("json", "sqlite"):
-                state_dir = root / storage
-                with redirect_stdout(StringIO()):
-                    self.assertEqual(
-                        main(
-                            [
-                                "run",
-                                str(workflow_path),
-                                "--state-dir",
-                                str(state_dir),
-                                "--storage",
-                                storage,
-                            ]
-                        ),
-                        0,
-                    )
-                    self.assertEqual(
-                        main(
-                            [
-                                "run",
-                                str(workflow_path),
-                                "--state-dir",
-                                str(state_dir),
-                                "--storage",
-                                storage,
-                            ]
-                        ),
-                        0,
-                    )
-                runs_stdout = StringIO()
-                control_runs_stdout = StringIO()
-                with redirect_stdout(runs_stdout):
-                    runs_exit = main(
-                        [
-                            "runs",
-                            "--state-dir",
-                            str(state_dir),
-                            "--storage",
-                            storage,
-                            "--limit",
-                            "1",
-                        ]
-                    )
-                with redirect_stdout(control_runs_stdout):
-                    control_runs_exit = main(
-                        [
-                            "control-runs",
-                            "--state-dir",
-                            str(state_dir),
-                            "--storage",
-                            storage,
-                            "--limit",
-                            "1",
-                        ]
-                    )
-
-                self.assertEqual(runs_exit, 0)
-                self.assertEqual(control_runs_exit, 0)
-                self.assertEqual(len(json.loads(runs_stdout.getvalue())), 1)
-                self.assertEqual(len(json.loads(control_runs_stdout.getvalue())), 1)
+        for storage in ("json", "sqlite"):
+            with self.subTest(storage=storage):
+                command = StateCommands(self, self.root / storage, storage)
+                command("run", workflow_path)
+                command("run", workflow_path)
+                for operation in ("runs", "control-runs"):
+                    self.assertEqual(len(command.document(operation, "--limit", "1")), 1, operation)
 
     def test_local_run_commands_reject_invalid_limit_without_traceback(self):
-        with TemporaryDirectory() as tmp:
-            stderr = StringIO()
-            with redirect_stderr(stderr):
-                exit_code = main(
-                    [
-                        "runs",
-                        "--state-dir",
-                        str(Path(tmp) / "state"),
-                        "--limit",
-                        "0",
-                    ]
-                )
+        reply = self.default_cli("runs", "--limit", "0", status=1)
 
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(stderr.getvalue(), "run list limit must be an integer from 1 through 1000\n")
+        self.assertEqual(reply.stderr, "run list limit must be an integer from 1 through 1000\n")
 
     def test_audit_command_supports_bounded_tail_after_filters(self):
-        with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp) / "state"
-            from skill2workflow.control_plane import LocalControlPlane
+        state_dir = self.root / "state"
+        from skill2workflow.control_plane import LocalControlPlane
 
-            control = LocalControlPlane(state_dir, storage="sqlite")
-            for index, event_type in enumerate(
-                ("run_started", "connector_started", "connector_failed", "run_completed")
-            ):
-                control.store.append_audit(
-                    {
-                        "type": event_type,
-                        "workflow_id": "workflow_audit",
-                        "workflow_version": "0.1.0",
-                        "run_id": "run_audit",
-                        "timestamp": f"2026-08-14T00:00:{index:02d}Z",
-                    }
-                )
-            stdout = StringIO()
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "audit",
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                        "--run-id",
-                        "run_audit",
-                        "--limit",
-                        "2",
-                    ]
-                )
+        control = LocalControlPlane(state_dir, storage="sqlite")
+        for index, event_type in enumerate(
+            ("run_started", "connector_started", "connector_failed", "run_completed")
+        ):
+            control.store.append_audit(
+                {
+                    "type": event_type,
+                    "workflow_id": "workflow_audit",
+                    "workflow_version": "0.1.0",
+                    "run_id": "run_audit",
+                    "timestamp": f"2026-08-14T00:00:{index:02d}Z",
+                }
+            )
+        reply = self.sqlite_cli("audit", "--run-id", "run_audit", "--limit", "2")
 
-        self.assertEqual(exit_code, 0)
         self.assertEqual(
-            [event["type"] for event in json.loads(stdout.getvalue())],
+            [event["type"] for event in json.loads(reply.stdout)],
             ["connector_failed", "run_completed"],
         )
 
     def test_audit_command_rejects_unbounded_limit_without_traceback(self):
-        with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp) / "state"
-            stderr = StringIO()
-            with redirect_stderr(stderr):
-                exit_code = main(
-                    [
-                        "audit",
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                        "--limit",
-                        "1001",
-                    ]
-                )
+        reply = self.sqlite_cli("audit", "--limit", "1001", status=1)
 
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(stderr.getvalue(), "audit event limit must be an integer from 1 to 1000\n")
+        self.assertEqual(reply.stderr, "audit event limit must be an integer from 1 to 1000\n")
 
     def test_control_snapshot_command_writes_operator_snapshot(self):
-        with TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            workflow_path = tmp_path / "workflow.json"
-            state_dir = tmp_path / "state"
-            output_path = tmp_path / "snapshot.json"
-            workflow_path.write_text(json.dumps(_workflow()), encoding="utf-8")
+        workflow_path = self.write_workflow()
+        output_path = self.root / "snapshot.json"
 
-            with redirect_stdout(StringIO()):
-                publish_exit = main(["publish", str(workflow_path), "--state-dir", str(state_dir)])
-                run_exit = main(
-                    [
-                        "run-published",
-                        "workflow_demo",
-                        "--version",
-                        "0.1.0",
-                        "--state-dir",
-                        str(state_dir),
-                    ]
-                )
-                snapshot_exit = main(
-                    [
-                        "control-snapshot",
-                        "--state-dir",
-                        str(state_dir),
-                        "-o",
-                        str(output_path),
-                    ]
-                )
+        self.default_cli("publish", workflow_path)
+        self.default_cli("run-published", "workflow_demo", "--version", "0.1.0")
+        self.default_cli("control-snapshot", "-o", output_path)
 
-            snapshot = json.loads(output_path.read_text(encoding="utf-8"))
-            output_mode = output_path.stat().st_mode & 0o777
+        snapshot = json.loads(output_path.read_text(encoding="utf-8"))
+        output_mode = output_path.stat().st_mode & 0o777
 
-        self.assertEqual(publish_exit, 0)
-        self.assertEqual(run_exit, 0)
-        self.assertEqual(snapshot_exit, 0)
         self.assertEqual(snapshot["schema_version"], "skill2workflow-control-snapshot-0.1.0")
         self.assertEqual(snapshot["summary"]["workflow_count"], 1)
         self.assertEqual(snapshot["summary"]["run_count"], 1)
@@ -4404,86 +1605,43 @@ name: authoring-publish
         self.assertEqual(output_mode, 0o600)
 
     def test_control_snapshot_command_accepts_bounded_offline_window(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            state_dir = root / "state"
-            first = root / "first.json"
-            second = root / "second.json"
-            first.write_text(json.dumps(_workflow()), encoding="utf-8")
-            second_workflow = _workflow()
-            second_workflow["workflow"]["version"] = "0.2.0"
-            second.write_text(json.dumps(second_workflow), encoding="utf-8")
-            with redirect_stdout(StringIO()):
-                self.assertEqual(main(["publish", str(first), "--state-dir", str(state_dir)]), 0)
-                self.assertEqual(main(["publish", str(second), "--state-dir", str(state_dir)]), 0)
-            stdout = StringIO()
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "control-snapshot",
-                        "--state-dir",
-                        str(state_dir),
-                        "--max-items",
-                        "1",
-                    ]
-                )
+        self.publish_versions(self.default_cli, files=("first.json", "second.json"))
+        snapshot = self.default_cli.document("control-snapshot", "--max-items", "1")
 
-        snapshot = json.loads(stdout.getvalue())
-        self.assertEqual(exit_code, 0)
         self.assertEqual(snapshot["window"]["max_items"], 1)
         self.assertEqual(len(snapshot["workflows"]), 1)
         self.assertEqual(snapshot["window"]["workflows"]["truncated"], True)
 
     def test_control_snapshot_command_rejects_max_items_for_live_service(self):
-        stderr = StringIO()
-        with redirect_stderr(stderr):
-            exit_code = main(
-                [
-                    "control-snapshot",
-                    "--service-url",
-                    "https://workflow.example.test",
-                    "--auth-token-file",
-                    "/private/ingress.token",
-                    "--max-items",
-                    "1",
-                ]
-            )
+        reply = self.assert_cli(
+            "control-snapshot", "--service-url", "https://workflow.example.test",
+            "--auth-token-file", "/private/ingress.token", "--max-items", "1", status=1,
+        )
 
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(stderr.getvalue(), "--max-items is only valid for offline snapshots\n")
+        self.assertEqual(reply.stderr, "--max-items is only valid for offline snapshots\n")
 
     def test_control_snapshot_command_fetches_live_service_without_printing_token(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            token_file = root / "ingress.token"
-            output_path = root / "live-snapshot.json"
-            token_file.write_text("t" * 48, encoding="utf-8")
-            token_file.chmod(0o600)
-            snapshot = {
-                "schema_version": "skill2workflow-control-snapshot-0.1.0",
-                "window": {"max_items": 100},
-            }
+        token_file = self.root / "ingress.token"
+        output_path = self.root / "live-snapshot.json"
+        token_file.write_text("t" * 48, encoding="utf-8")
+        token_file.chmod(0o600)
+        snapshot = {
+            "schema_version": "skill2workflow-control-snapshot-0.1.0",
+            "window": {"max_items": 100},
+        }
 
-            with patch(
-                "skill2workflow.cli.fetch_live_control_snapshot",
-                return_value=snapshot,
-            ) as fetch:
-                exit_code = main(
-                    [
-                        "control-snapshot",
-                        "--service-url",
-                        "https://workflow.example.test",
-                        "--auth-token-file",
-                        str(token_file),
-                        "-o",
-                        str(output_path),
-                    ]
-                )
-                fetched_call = fetch.call_args
-            written_snapshot = json.loads(output_path.read_text(encoding="utf-8"))
-            written_mode = output_path.stat().st_mode & 0o777
+        with patch(
+            "skill2workflow.cli.fetch_live_control_snapshot",
+            return_value=snapshot,
+        ) as fetch:
+            self.assert_cli(
+                "control-snapshot", "--service-url", "https://workflow.example.test",
+                "--auth-token-file", token_file, "-o", output_path,
+            )
+            fetched_call = fetch.call_args
+        written_snapshot = json.loads(output_path.read_text(encoding="utf-8"))
+        written_mode = output_path.stat().st_mode & 0o777
 
-        self.assertEqual(exit_code, 0)
         self.assertEqual(
             fetched_call.args,
             ("https://workflow.example.test", token_file),
@@ -4494,366 +1652,157 @@ name: authoring-publish
     def test_systemd_unit_command_writes_a_redacted_hardened_unit(self):
         from skill2workflow.service_bootstrap import initialize_service_workspace
 
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            initialized = initialize_service_workspace(
-                root / "workspace",
-                token_factory=lambda: "t" * 48,
-            )
-            executable = root / "bin" / "skill2workflow"
-            executable.parent.mkdir()
-            executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            executable.chmod(0o700)
-            output = root / "skill2workflow.service"
-            stdout = StringIO()
-            stderr = StringIO()
+        initialized = initialize_service_workspace(
+            self.root / "workspace",
+            token_factory=lambda: "t" * 48,
+        )
+        executable = self.root / "bin" / "skill2workflow"
+        executable.parent.mkdir()
+        executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        executable.chmod(0o700)
+        output = self.root / "skill2workflow.service"
 
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                exit_code = main(
-                    [
-                        "systemd-unit",
-                        "--config",
-                        str(initialized["config_file"]),
-                        "--output",
-                        str(output),
-                        "--service-user",
-                        "workflow",
-                        "--executable",
-                        str(executable),
-                    ]
-                )
+        reply = self.assert_cli(
+            "systemd-unit", "--config", initialized["config_file"], "--output", output,
+            "--service-user", "workflow", "--executable", executable,
+        )
 
-            result = json.loads(stdout.getvalue())
-            content = output.read_text(encoding="utf-8")
+        result = json.loads(reply.stdout)
+        content = output.read_text(encoding="utf-8")
 
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(reply.stderr, "")
         self.assertEqual(result["status"], "written")
         self.assertEqual(result["unit_name"], "skill2workflow.service")
         self.assertIn("ExecStart=", content)
         self.assertIn("ProtectSystem=strict", content)
-        self.assertNotIn("t" * 48, stdout.getvalue())
+        self.assertNotIn("t" * 48, reply.stdout)
         self.assertNotIn("t" * 48, content)
 
     def test_run_and_list_runs_can_use_sqlite_storage(self):
-        with TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            workflow_path = tmp_path / "workflow.json"
-            state_dir = tmp_path / "state"
-            workflow_path.write_text(json.dumps(_workflow()), encoding="utf-8")
-            run_stdout = StringIO()
-            runs_stdout = StringIO()
+        workflow_path = self.write_workflow()
+        state_dir = self.root / "state"
 
-            with redirect_stdout(run_stdout):
-                run_exit = main(
-                    [
-                        "run",
-                        str(workflow_path),
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                    ]
-                )
-            with redirect_stdout(runs_stdout):
-                runs_exit = main(["runs", "--state-dir", str(state_dir), "--storage", "sqlite"])
+        run_state = self.sqlite_cli.document("run", workflow_path)
+        run_summaries = self.sqlite_cli.document("runs")
+        db_exists = (state_dir / "state.sqlite3").exists()
 
-            run_state = json.loads(run_stdout.getvalue())
-            run_summaries = json.loads(runs_stdout.getvalue())
-            db_exists = (state_dir / "runs.sqlite3").exists()
-
-        self.assertEqual(run_exit, 0)
-        self.assertEqual(runs_exit, 0)
         self.assertEqual(run_state["status"], "completed")
         self.assertEqual(run_summaries[0]["run_id"], run_state["run_id"])
         self.assertEqual(run_summaries[0]["status"], "completed")
         self.assertTrue(db_exists)
 
     def test_run_command_uses_local_credential_file_without_printing_secret(self):
-        server = _CliConnectorTestServer()
-
-        try:
+        with ConnectorPeer("/credential", methods=("GET", "POST")) as server:
             with TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 workflow_path = tmp_path / "credential-workflow.json"
                 credentials_path = tmp_path / "credentials.json"
                 state_dir = tmp_path / "state"
-                workflow_path.write_text(json.dumps(_credential_workflow(server.url)), encoding="utf-8")
+                workflow_path.write_text(json.dumps(_credential_workflow(server.endpoint)), encoding="utf-8")
                 credentials_path.write_text(
                     json.dumps({"credentials": {"demo_api_token": "secret-token"}}),
                     encoding="utf-8",
                 )
-                stdout = StringIO()
 
-                with redirect_stdout(stdout):
-                    exit_code = main(
-                        [
-                            "run",
-                            str(workflow_path),
-                            "--state-dir",
-                            str(state_dir),
-                            "--credential-file",
-                            str(credentials_path),
-                        ]
-                    )
+                reply = self.assert_cli(
+                    "run", workflow_path, "--state-dir", state_dir, "--credential-file", credentials_path,
+                )
 
-                run_state = json.loads(stdout.getvalue())
-        finally:
-            server.close()
+                run_state = json.loads(reply.stdout)
 
-        self.assertEqual(exit_code, 0)
         self.assertEqual(run_state["status"], "completed")
         self.assertEqual(server.requests[0]["headers"]["Authorization"], "Bearer secret-token")
-        self.assertNotIn("secret-token", stdout.getvalue())
+        self.assertNotIn("secret-token", reply.stdout)
 
     def test_validate_command_can_emit_structured_json_errors(self):
-        with TemporaryDirectory() as tmp:
-            workflow_path = Path(tmp) / "workflow.json"
-            invalid = _workflow()
-            invalid["edges"][0]["to"] = "missing"
-            workflow_path.write_text(json.dumps(invalid), encoding="utf-8")
-            stdout = StringIO()
-            stderr = StringIO()
+        workflow_path = self.root / "workflow.json"
+        invalid = _workflow()
+        invalid["edges"][0]["to"] = "missing"
+        workflow_path.write_text(json.dumps(invalid), encoding="utf-8")
 
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                exit_code = main(["validate", str(workflow_path), "--format", "json"])
+        reply = self.assert_cli("validate", workflow_path, "--format", "json", status=1)
 
-        payload = json.loads(stdout.getvalue())
+        payload = json.loads(reply.stdout)
 
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(reply.stderr, "")
         self.assertEqual(payload["valid"], False)
         self.assertEqual(payload["schema_version"], "0.1.0")
         self.assertIn("errors", payload)
         self.assertTrue(any(error["code"] == "edge_target_missing" for error in payload["errors"]))
 
     def test_write_back_command_writes_edited_workflow_dsl(self):
-        with TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            workflow_path = tmp_path / "workflow.json"
-            graph_path = tmp_path / "graph.json"
-            output_path = tmp_path / "edited-workflow.json"
-            workflow = _workflow()
-            workflow_path.write_text(json.dumps(workflow), encoding="utf-8")
+        workflow_path = self.root / "workflow.json"
+        graph_path = self.root / "graph.json"
+        output_path = self.root / "edited-workflow.json"
+        workflow = _workflow()
+        workflow_path.write_text(json.dumps(workflow), encoding="utf-8")
 
-            from skill2workflow.visualizer import workflow_to_litegraph
+        from skill2workflow.visualizer import workflow_to_litegraph
 
-            graph = workflow_to_litegraph(workflow)
-            graph["nodes"][0]["title"] = "Edited Start"
-            graph["nodes"][0]["properties"]["description"] = "Edited entry point."
-            graph_path.write_text(json.dumps(graph), encoding="utf-8")
-            stdout = StringIO()
+        graph = workflow_to_litegraph(workflow)
+        graph["nodes"][0]["title"] = "Edited Start"
+        graph["nodes"][0]["properties"]["description"] = "Edited entry point."
+        graph_path.write_text(json.dumps(graph), encoding="utf-8")
 
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "write-back",
-                        str(workflow_path),
-                        str(graph_path),
-                        "-o",
-                        str(output_path),
-                    ]
-                )
+        reply = self.assert_cli("write-back", workflow_path, graph_path, "-o", output_path)
 
-            edited = json.loads(output_path.read_text(encoding="utf-8"))
+        edited = json.loads(output_path.read_text(encoding="utf-8"))
 
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(reply.stdout, "")
         self.assertEqual(edited["nodes"][0]["title"], "Edited Start")
         self.assertEqual(edited["nodes"][0]["description"], "Edited entry point.")
         self.assertEqual(edited["edges"], workflow["edges"])
 
     def test_bundle_commands_create_and_verify_a_portable_artifact(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            workflow_path = root / "workflow.json"
-            bundle_path = root / "workflow.s2w"
-            workflow_path.write_text(json.dumps(_approval_workflow()), encoding="utf-8")
-            created = StringIO()
-            with redirect_stdout(created):
-                create_exit = main(
-                    [
-                        "bundle-create",
-                        str(workflow_path),
-                        "--output",
-                        str(bundle_path),
-                    ]
-                )
-            verified = StringIO()
-            with redirect_stdout(verified):
-                verify_exit = main(["bundle-verify", str(bundle_path)])
+        workflow_path = self.write_workflow(_approval_workflow())
+        bundle_path = self.root / "workflow.s2w"
+        created_reply = self.assert_cli("bundle-create", workflow_path, "--output", bundle_path)
+        verified_reply = self.assert_cli("bundle-verify", bundle_path)
 
-        self.assertEqual(create_exit, 0)
-        self.assertEqual(verify_exit, 0)
-        self.assertTrue(json.loads(created.getvalue())["valid"])
-        self.assertTrue(json.loads(verified.getvalue())["valid"])
+        self.assertTrue(json.loads(created_reply.stdout)["valid"])
+        self.assertTrue(json.loads(verified_reply.stdout)["valid"])
 
     def test_bundle_publish_verifies_and_publishes_to_local_control_plane(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            workflow_path = root / "workflow.json"
-            bundle_path = root / "workflow.s2w"
-            state_dir = root / "state"
-            workflow_path.write_text(json.dumps(_approval_workflow()), encoding="utf-8")
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(
-                        [
-                            "bundle-create",
-                            str(workflow_path),
-                            "--output",
-                            str(bundle_path),
-                        ]
-                    ),
-                    0,
-                )
-            published = StringIO()
-            with redirect_stdout(published):
-                publish_exit = main(
-                    [
-                        "bundle-publish",
-                        str(bundle_path),
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                    ]
-                )
+        bundle_path = self.make_bundle(self.root, _approval_workflow())
+        published_reply = self.sqlite_cli("bundle-publish", bundle_path)
 
-        result = json.loads(published.getvalue())
-        self.assertEqual(publish_exit, 0)
+        result = json.loads(published_reply.stdout)
         self.assertEqual(result["workflow_id"], "workflow_demo")
         self.assertEqual(result["version"], "0.1.0")
         self.assertEqual(result["status"], "published")
-        self.assertNotIn("Review", published.getvalue())
+        self.assertNotIn("Review", published_reply.stdout)
 
     def test_bundle_publish_rejects_different_document_for_immutable_version(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            state_dir = root / "state"
-            first_workflow = root / "first.json"
-            first_bundle = root / "first.s2w"
-            second_workflow = root / "second.json"
-            second_bundle = root / "second.s2w"
-            first_workflow.write_text(json.dumps(_approval_workflow()), encoding="utf-8")
-            changed = _approval_workflow()
-            changed["nodes"][0]["title"] = "Changed"
-            second_workflow.write_text(json.dumps(changed), encoding="utf-8")
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(
-                        [
-                            "bundle-create",
-                            str(first_workflow),
-                            "--output",
-                            str(first_bundle),
-                        ]
-                    ),
-                    0,
-                )
-                self.assertEqual(
-                    main(
-                        [
-                            "bundle-publish",
-                            str(first_bundle),
-                            "--state-dir",
-                            str(state_dir),
-                            "--storage",
-                            "sqlite",
-                        ]
-                    ),
-                    0,
-                )
-                self.assertEqual(
-                    main(
-                        [
-                            "bundle-create",
-                            str(second_workflow),
-                            "--output",
-                            str(second_bundle),
-                        ]
-                    ),
-                    0,
-                )
-            stderr = StringIO()
-            with redirect_stdout(StringIO()), redirect_stderr(stderr):
-                exit_code = main(
-                    [
-                        "bundle-publish",
-                        str(second_bundle),
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                    ]
-                )
+        changed = _approval_workflow()
+        changed["nodes"][0]["title"] = "Changed"
+        first_bundle = self.make_bundle(self.root, _approval_workflow(), name="first")
+        self.sqlite_cli("bundle-publish", first_bundle)
+        second_bundle = self.make_bundle(self.root, changed, name="second")
+        reply = self.sqlite_cli("bundle-publish", second_bundle, status=1)
 
-        self.assertEqual(exit_code, 1)
-        self.assertIn("immutable", stderr.getvalue())
+        self.assertIn("immutable", reply.stderr)
 
     def test_bundle_diff_is_read_only_and_value_free(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            first_workflow = root / "first.json"
-            second_workflow = root / "second.json"
-            first_bundle = root / "first.s2w"
-            second_bundle = root / "second.s2w"
-            first = _approval_workflow()
-            second = _approval_workflow()
-            second["nodes"][0]["description"] = "private-value"
-            first_workflow.write_text(json.dumps(first), encoding="utf-8")
-            second_workflow.write_text(json.dumps(second), encoding="utf-8")
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(["bundle-create", str(first_workflow), "--output", str(first_bundle)]),
-                    0,
-                )
-                self.assertEqual(
-                    main(["bundle-create", str(second_workflow), "--output", str(second_bundle)]),
-                    0,
-                )
-            stdout = StringIO()
-            with redirect_stdout(stdout):
-                exit_code = main(["bundle-diff", str(first_bundle), str(second_bundle)])
+        first = _approval_workflow()
+        second = _approval_workflow()
+        second["nodes"][0]["description"] = "private-value"
+        first_bundle = self.make_bundle(self.root, first, name="first")
+        second_bundle = self.make_bundle(self.root, second, name="second")
+        reply = self.assert_cli("bundle-diff", first_bundle, second_bundle)
 
-        report = json.loads(stdout.getvalue())
-        self.assertEqual(exit_code, 0)
+        report = json.loads(reply.stdout)
         self.assertTrue(report["changed"])
-        self.assertNotIn("private-value", stdout.getvalue())
+        self.assertNotIn("private-value", reply.stdout)
         self.assertEqual(report["changes"]["nodes"]["changed"], ["start"])
 
     def test_bundle_run_verifies_before_using_the_normal_executor(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            workflow_path = root / "workflow.json"
-            bundle_path = root / "workflow.s2w"
-            input_path = root / "input.json"
-            state_dir = root / "state"
-            workflow_path.write_text(json.dumps(_workflow()), encoding="utf-8")
-            input_path.write_text(json.dumps({"customer_id": "customer_123"}), encoding="utf-8")
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(["bundle-create", str(workflow_path), "--output", str(bundle_path)]),
-                    0,
-                )
-            stdout = StringIO()
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "bundle-run",
-                        str(bundle_path),
-                        "--state-dir",
-                        str(state_dir),
-                        "--storage",
-                        "sqlite",
-                        "--input",
-                        str(input_path),
-                    ]
-                )
-            self.assertTrue((state_dir / "runs.sqlite3").is_file())
+        input_path = self.root / "input.json"
+        state_dir = self.root / "state"
+        input_path.write_text(json.dumps({"customer_id": "customer_123"}), encoding="utf-8")
+        bundle_path = self.make_bundle(self.root, _workflow())
+        result = self.sqlite_cli.document("bundle-run", bundle_path, "--input", input_path)
+        self.assertTrue((state_dir / "state.sqlite3").is_file())
 
-        result = json.loads(stdout.getvalue())
-        self.assertEqual(exit_code, 0)
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["workflow_id"], "workflow_demo")
         self.assertEqual(result["context"]["input"], {"customer_id": "customer_123"})
@@ -4870,31 +1819,9 @@ name: authoring-publish
         )
 
     def test_bundle_run_summary_is_value_free_and_preserves_run_evidence(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            workflow_path = root / "workflow.json"
-            bundle_path = root / "workflow.s2w"
-            state_dir = root / "state"
-            workflow_path.write_text(json.dumps(_workflow()), encoding="utf-8")
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(["bundle-create", str(workflow_path), "--output", str(bundle_path)]),
-                    0,
-                )
-            stdout = StringIO()
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "bundle-run",
-                        str(bundle_path),
-                        "--summary",
-                        "--state-dir",
-                        str(state_dir),
-                    ]
-                )
+        bundle_path = self.make_bundle(self.root, _workflow())
+        summary = self.default_cli.document("bundle-run", bundle_path, "--summary")
 
-        summary = json.loads(stdout.getvalue())
-        self.assertEqual(exit_code, 0)
         self.assertEqual(
             set(summary),
             {
@@ -4923,144 +1850,49 @@ name: authoring-publish
         self.assertNotIn("workflow", summary)
 
     def test_bundle_preflight_is_value_free_and_does_not_create_state(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            workflow_path = root / "workflow.json"
-            bundle_path = root / "workflow.s2w"
-            input_path = root / "input.json"
-            workflow_path.write_text(
-                json.dumps(_mapped_connector_workflow("https://example.com/task")),
-                encoding="utf-8",
-            )
-            input_path.write_text(json.dumps({"customer_id": "private-value"}), encoding="utf-8")
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(["bundle-create", str(workflow_path), "--output", str(bundle_path)]),
-                    0,
-                )
-            stdout = StringIO()
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "bundle-preflight",
-                        str(bundle_path),
-                        "--input",
-                        str(input_path),
-                    ]
-                )
+        input_path = self.root / "input.json"
+        input_path.write_text(json.dumps({"customer_id": "private-value"}), encoding="utf-8")
+        bundle_path = self.make_bundle(self.root, _mapped_connector_workflow("https://example.com/task"))
+        reply = self.assert_cli("bundle-preflight", bundle_path, "--input", input_path)
 
-        report = json.loads(stdout.getvalue())
-        self.assertEqual(exit_code, 0)
+        report = json.loads(reply.stdout)
         self.assertTrue(report["ready"])
         self.assertTrue(report["safety"]["side_effect_free"])
-        self.assertNotIn("private-value", stdout.getvalue())
+        self.assertNotIn("private-value", reply.stdout)
 
     def test_bundle_run_blocks_unready_input_before_creating_state(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            workflow_path = root / "workflow.json"
-            bundle_path = root / "workflow.s2w"
-            input_path = root / "input.json"
-            state_dir = root / "state"
-            workflow_path.write_text(
-                json.dumps(_mapped_connector_workflow("https://example.com/task")),
-                encoding="utf-8",
-            )
-            input_path.write_text(json.dumps({"other": "private-value"}), encoding="utf-8")
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(["bundle-create", str(workflow_path), "--output", str(bundle_path)]),
-                    0,
-                )
-            stdout = StringIO()
-            with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "bundle-run",
-                        str(bundle_path),
-                        "--input",
-                        str(input_path),
-                        "--state-dir",
-                        str(state_dir),
-                    ]
-                )
-
-        report = json.loads(stdout.getvalue())
-        self.assertEqual(exit_code, 1)
-        self.assertFalse(report["ready"])
+        input_path = self.root / "input.json"
+        state_dir = self.root / "state"
+        input_path.write_text(json.dumps({"other": "private-value"}), encoding="utf-8")
+        bundle_path = self.make_bundle(self.root, _mapped_connector_workflow("https://example.com/task"))
+        reply = self.default_cli("bundle-run", bundle_path, "--input", input_path, status=1)
         self.assertFalse(state_dir.exists())
-        self.assertNotIn("private-value", stdout.getvalue())
+
+        report = json.loads(reply.stdout)
+        self.assertFalse(report["ready"])
+        self.assertNotIn("private-value", reply.stdout)
 
     def test_bundle_run_requires_explicit_side_effect_consent_before_state(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            workflow_path = root / "workflow.json"
-            bundle_path = root / "workflow.s2w"
-            input_path = root / "input.json"
-            state_dir = root / "state"
-            workflow_path.write_text(
-                json.dumps(_mapped_connector_workflow("http://127.0.0.1:9/task")),
-                encoding="utf-8",
-            )
-            input_path.write_text(json.dumps({"customer_id": "customer_123"}), encoding="utf-8")
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(["bundle-create", str(workflow_path), "--output", str(bundle_path)]),
-                    0,
-                )
-            stderr = StringIO()
-            with redirect_stdout(StringIO()), redirect_stderr(stderr):
-                exit_code = main(
-                    [
-                        "bundle-run",
-                        str(bundle_path),
-                        "--input",
-                        str(input_path),
-                        "--state-dir",
-                        str(state_dir),
-                    ]
-                )
-
-        self.assertEqual(exit_code, 1)
-        self.assertIn("--allow-side-effects", stderr.getvalue())
+        input_path = self.root / "input.json"
+        state_dir = self.root / "state"
+        input_path.write_text(json.dumps({"customer_id": "customer_123"}), encoding="utf-8")
+        bundle_path = self.make_bundle(self.root, _mapped_connector_workflow("http://127.0.0.1:9/task"))
+        reply = self.default_cli("bundle-run", bundle_path, "--input", input_path, status=1)
         self.assertFalse(state_dir.exists())
 
-    def test_bundle_run_json_consent_report_is_value_free_and_stable(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            workflow_path = root / "workflow.json"
-            bundle_path = root / "workflow.s2w"
-            input_path = root / "input.json"
-            state_dir = root / "state"
-            workflow_path.write_text(
-                json.dumps(_mapped_connector_workflow("http://127.0.0.1:9/task")),
-                encoding="utf-8",
-            )
-            input_path.write_text(
-                json.dumps({"customer_id": "private-customer"}), encoding="utf-8"
-            )
-            with redirect_stdout(StringIO()):
-                self.assertEqual(
-                    main(["bundle-create", str(workflow_path), "--output", str(bundle_path)]),
-                    0,
-                )
-            stdout = StringIO()
-            with redirect_stdout(stdout), redirect_stderr(StringIO()):
-                exit_code = main(
-                    [
-                        "bundle-run",
-                        str(bundle_path),
-                        "--input",
-                        str(input_path),
-                        "--format",
-                        "json",
-                        "--state-dir",
-                        str(state_dir),
-                    ]
-                )
+        self.assertIn("--allow-side-effects", reply.stderr)
 
-        report = json.loads(stdout.getvalue())
-        self.assertEqual(exit_code, 1)
+    def test_bundle_run_json_consent_report_is_value_free_and_stable(self):
+        input_path = self.root / "input.json"
+        state_dir = self.root / "state"
+        input_path.write_text(
+            json.dumps({"customer_id": "private-customer"}), encoding="utf-8"
+        )
+        bundle_path = self.make_bundle(self.root, _mapped_connector_workflow("http://127.0.0.1:9/task"))
+        reply = self.default_cli("bundle-run", bundle_path, "--input", input_path, "--format", "json", status=1)
+        self.assertFalse(state_dir.exists())
+
+        report = json.loads(reply.stdout)
         self.assertEqual(
             set(report),
             {"schema_version", "status", "workflow", "bundle_sha256", "reason", "summary", "safety"},
@@ -5083,46 +1915,22 @@ name: authoring-publish
             },
         )
         self.assertRegex(report["bundle_sha256"], r"^[0-9a-f]{64}$")
-        self.assertNotIn("private-customer", stdout.getvalue())
-        self.assertFalse(state_dir.exists())
+        self.assertNotIn("private-customer", reply.stdout)
 
     def test_bundle_run_executes_connector_only_with_explicit_consent(self):
-        server = _CliConnectorTestServer()
-        try:
+        with ConnectorPeer("/credential", methods=("GET", "POST")) as server:
             with TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                workflow_path = root / "workflow.json"
-                bundle_path = root / "workflow.s2w"
                 input_path = root / "input.json"
                 state_dir = root / "state"
-                workflow_path.write_text(
-                    json.dumps(_mapped_connector_workflow(server.url)),
-                    encoding="utf-8",
-                )
                 input_path.write_text(json.dumps({"customer_id": "customer_123"}), encoding="utf-8")
-                with redirect_stdout(StringIO()):
-                    self.assertEqual(
-                        main(["bundle-create", str(workflow_path), "--output", str(bundle_path)]),
-                        0,
-                    )
-                stdout = StringIO()
-                with redirect_stdout(stdout):
-                    exit_code = main(
-                        [
-                            "bundle-run",
-                            str(bundle_path),
-                            "--input",
-                            str(input_path),
-                            "--allow-side-effects",
-                            "--state-dir",
-                            str(state_dir),
-                        ]
-                    )
-                result = json.loads(stdout.getvalue())
-        finally:
-            server.close()
+                bundle_path = self.make_bundle(root, _mapped_connector_workflow(server.endpoint))
+                reply = self.assert_cli(
+                    "bundle-run", bundle_path, "--input", input_path, "--allow-side-effects",
+                    "--state-dir", state_dir,
+                )
+                result = json.loads(reply.stdout)
 
-        self.assertEqual(exit_code, 0)
         self.assertEqual(result["status"], "completed")
         self.assertEqual(server.requests[0]["body"]["customer_id"], "customer_123")
         self.assertEqual(result["context"]["bundle_run"]["side_effects_authorized"], True)
@@ -5132,203 +1940,39 @@ name: authoring-publish
         )
 
     def test_bundle_run_rejects_invalid_bundle_before_creating_state(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            bundle_path = root / "invalid.s2w"
-            state_dir = root / "state"
-            bundle_path.write_bytes(b"not a zip")
-            stderr = StringIO()
-            with redirect_stdout(StringIO()), redirect_stderr(stderr):
-                exit_code = main(
-                    ["bundle-run", str(bundle_path), "--state-dir", str(state_dir)]
-                )
-
-        self.assertEqual(exit_code, 1)
-        self.assertIn("verification failed", stderr.getvalue())
+        bundle_path = self.root / "invalid.s2w"
+        state_dir = self.root / "state"
+        bundle_path.write_bytes(b"not a zip")
+        reply = self.default_cli("bundle-run", bundle_path, status=1)
         self.assertFalse(state_dir.exists())
 
-    def test_bundle_verify_maps_invalid_artifact_to_nonzero_without_traceback(self):
-        with TemporaryDirectory() as tmp:
-            bundle_path = Path(tmp) / "invalid.s2w"
-            bundle_path.write_bytes(b"not a zip")
-            stdout = StringIO()
-            stderr = StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                exit_code = main(["bundle-verify", str(bundle_path)])
+        self.assertIn("verification failed", reply.stderr)
 
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(stderr.getvalue(), "")
-        report = json.loads(stdout.getvalue())
+    def test_bundle_verify_maps_invalid_artifact_to_nonzero_without_traceback(self):
+        bundle_path = self.root / "invalid.s2w"
+        bundle_path.write_bytes(b"not a zip")
+        reply = self.assert_cli("bundle-verify", bundle_path, status=1)
+
+        self.assertEqual(reply.stderr, "")
+        report = json.loads(reply.stdout)
         self.assertFalse(report["valid"])
         self.assertEqual(report["errors"][0]["code"], "bundle_unreadable")
 
 
 def _workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {"id": "workflow_demo", "name": "demo", "version": "0.1.0", "status": "draft"},
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "end"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [{"id": "edge_start_end", "from": "start", "to": "end", "label": "next"}],
-    }
+    return linear_workflow('workflow_demo', 'demo')
 
 
 def _approval_workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {"id": "workflow_demo", "name": "demo", "version": "0.1.0", "status": "draft"},
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "review"},
-            {
-                "id": "review",
-                "type": "human_gate",
-                "title": "Review",
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "failure", "type": "failure", "title": "Failure"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "edge_start_review", "from": "start", "to": "review", "label": "next"},
-            {"id": "edge_review_end", "from": "review", "to": "end", "label": "next"},
-            {"id": "edge_review_failure", "from": "review", "to": "failure", "label": "failure"},
-        ],
-    }
+    return approval_workflow('workflow_demo', 'demo')
 
 
 def _credential_workflow(url: str):
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {"id": "workflow_credential", "name": "credential", "version": "0.1.0", "status": "draft"},
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "call_api"},
-            {
-                "id": "call_api",
-                "type": "tool_call",
-                "title": "Call API",
-                "connector": {
-                    "id": "http",
-                    "kind": "http",
-                    "request": {
-                        "method": "GET",
-                        "url": url,
-                        "timeout_ms": 2000,
-                    },
-                    "credentials": [
-                        {
-                            "target": "header",
-                            "name": "Authorization",
-                            "handle": "demo_api_token",
-                            "prefix": "Bearer ",
-                        }
-                    ],
-                },
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "failure", "type": "failure", "title": "Failure"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "edge_start_call", "from": "start", "to": "call_api", "label": "next"},
-            {"id": "edge_call_end", "from": "call_api", "to": "end", "label": "next"},
-            {"id": "edge_call_failure", "from": "call_api", "to": "failure", "label": "failure"},
-        ],
-    }
+    return tool_workflow("0.1.0", "workflow_credential", "credential", "call_api", "Call API", {
+        "id": "http", "kind": "http", "credentials": [bearer_header()],
+        "request": {"method": "GET", "url": url, "timeout_ms": 2000},
+    })
 
 
 def _mapped_connector_workflow(url: str):
-    workflow = _credential_workflow(url)
-    workflow["workflow"] = {
-        "id": "workflow_mapped_connector",
-        "name": "mapped-connector",
-        "version": "0.1.0",
-        "status": "draft",
-    }
-    connector = workflow["nodes"][1]["connector"]
-    connector.pop("credentials")
-    connector["request"] = {
-        "method": "POST",
-        "url": url,
-        "headers": {"Content-Type": "application/json"},
-        "body": {"source": "skill2workflow"},
-        "input_mapping": [
-            {"from": "/input/customer_id", "to": "/body/customer_id", "required": True},
-        ],
-        "timeout_ms": 2000,
-    }
-    return workflow
-
-
-def _audit_event_page_fixture():
-    return {
-        "schema_version": "skill2workflow-audit-event-list-0.1.0",
-        "filters": {
-            "workflow_id": "workflow",
-            "workflow_version": "0.1.0",
-            "run_id": "run_remote_1",
-            "event_type": "connector_failed",
-        },
-        "events": [],
-        "window": {
-            "max_items": 10,
-            "total": 0,
-            "returned": 0,
-            "truncated": False,
-            "next_cursor": "",
-        },
-    }
-
-
-class _CliConnectorRequestHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.server.requests.append({"headers": dict(self.headers.items())})
-        payload = json.dumps({"ok": True}).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length", "0"))
-        raw_body = self.rfile.read(length).decode("utf-8")
-        body = json.loads(raw_body) if raw_body else None
-        self.server.requests.append({"headers": dict(self.headers.items()), "body": body})
-        payload = json.dumps({"ok": True}).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
-    def log_message(self, format, *args):
-        return
-
-
-class _CliConnectorTestServer:
-    def __init__(self):
-        self._server = HTTPServer(("127.0.0.1", 0), _CliConnectorRequestHandler)
-        self._server.requests = []
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
-
-    @property
-    def url(self) -> str:
-        host, port = self._server.server_address
-        return f"http://{host}:{port}/credential"
-
-    @property
-    def requests(self):
-        return self._server.requests
-
-    def close(self):
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=2)
+    return mapped_customer_workflow("0.1.0", "workflow_mapped_connector", "mapped-connector", url, "skill2workflow")

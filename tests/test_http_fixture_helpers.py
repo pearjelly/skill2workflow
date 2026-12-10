@@ -14,6 +14,26 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class HttpFixtureHelperTests(TestCase):
+    def test_peer_closes_its_bound_socket_when_worker_start_fails(self):
+        from tests.support.http import LoopbackServer
+
+        bound = []
+        bind = http_fixtures.HTTPServer.server_bind
+
+        def observe(server):
+            bind(server)
+            bound.append(server.socket)
+
+        try:
+            with patch.object(http_fixtures.HTTPServer, 'server_bind', observe), \
+                    patch('threading.Thread.start', side_effect=RuntimeError('cannot start fixture thread')):
+                with self.assertRaisesRegex(RuntimeError, 'cannot start fixture thread'):
+                    LoopbackServer(http.server.BaseHTTPRequestHandler)
+            self.assertEqual([listener.fileno() for listener in bound], [-1])
+        finally:
+            for listener in bound:
+                listener.close()
+
     def test_short_default_and_explicit_intervals_are_forwarded_without_global_patch(self):
         for server_class in (http_fixtures.HTTPServer, http_fixtures.ThreadingHTTPServer):
             with self.subTest(server_class=server_class.__name__):
@@ -68,8 +88,9 @@ class HttpFixtureHelperTests(TestCase):
         for name in ('http_assertion_smoke', 'skill_http_action_smoke', 'cancellation_smoke',
                      'security_boundary_smoke', 'interrupted_recovery_smoke'):
             module = importlib.import_module('scripts.' + name)
-            server_class = getattr(module, 'ThreadingHTTPServer', None) or module.HTTPServer
-            self.assertIn(server_class, (helper.HTTPServer, helper.ThreadingHTTPServer))
+            self.assertIs(module.LoopbackPeer, helper.LoopbackPeer)
+        self.assertIs(http_fixtures.HTTPServer, helper.HTTPServer)
+        self.assertIs(http_fixtures.ThreadingHTTPServer, helper.ThreadingHTTPServer)
         for server_class in (helper.HTTPServer, helper.ThreadingHTTPServer):
             with self.subTest(server_class=server_class.__name__), patch(
                 'socket.getfqdn', side_effect=AssertionError('unexpected reverse DNS')
@@ -81,11 +102,23 @@ class HttpFixtureHelperTests(TestCase):
     def test_owned_http_fixtures_share_the_test_only_helper(self):
         import tests
         self.assertEqual(Path(tests.__file__).resolve().parent, ROOT / 'tests')
-        for name in ('test_cli', 'test_connectors', 'test_control_plane', 'test_executor',
-                     'test_live_snapshot', 'test_schedules', 'test_service', 'test_service_client',
-                     'test_ui', 'test_webhooks', 'test_workflow_explanation_remote'):
-            source = (ROOT / 'tests' / (name + '.py')).read_text(encoding='utf-8')
-            self.assertIn('from tests.http_fixtures import HTTPServer', source)
-            self.assertNotIn('from http.server import BaseHTTPRequestHandler, HTTPServer', source)
-        static = (ROOT / 'tests/test_ui_static_boundary.py').read_text(encoding='utf-8')
-        self.assertIn("patch('skill2workflow.ui.ThreadingHTTPServer', ThreadingHTTPServer)", static)
+        from tests.support.http import ConnectorPeer, LoopbackServer, json_peer, request_json
+
+        for name, create in (
+            ("loopback", lambda: LoopbackServer(json_peer("POST", {"ok": True}))),
+            ("connector", ConnectorPeer),
+        ):
+            with self.subTest(peer=name), patch("socket.getfqdn", side_effect=AssertionError("unexpected reverse DNS")):
+                with create() as peer:
+                    self.assertIsInstance(peer.server, http_fixtures.HTTPServer)
+                    host, port = peer.server.server_address
+                    self.assertEqual(host, "127.0.0.1")
+                    self.assertGreater(port, 0)
+                    url = f"http://{host}:{port}/connector"
+                    self.assertEqual(request_json("POST", url, {"case": name}), (200, {"ok": True}))
+                    if name == "connector":
+                        self.assertEqual(peer.requests[0]["body"], {"case": name})
+                self.assertFalse(peer.thread.is_alive())
+                self.assertEqual(peer.server.socket.fileno(), -1)
+                with http_fixtures.HTTPServer((host, port), http.server.BaseHTTPRequestHandler) as rebound:
+                    self.assertEqual(rebound.server_port, port)

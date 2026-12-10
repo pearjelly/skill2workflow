@@ -5,8 +5,8 @@ explicit decision/data extension in `0.2.0`.
 
 ## Decisions and data in 0.2.0
 
-The [0.2 schema](../schemas/workflow-0.2.0.schema.json) adds `decision` nodes
-with ordered `branches: [{when, to}]` and a mandatory `default`. First match
+The exported `workflow-0.2.0.schema.json` defines `decision` nodes with ordered
+`branches: [{when, to}]` and a mandatory `default`. First match
 wins. A predicate contains `path` plus exactly one of `equals`, `in`, `exists`,
 `gt`, `lt`; there is no expression evaluation or template language. JSON
 Pointers read `/input/...` or `/nodes/<id>/output/...` from successful durable
@@ -15,6 +15,7 @@ never compare as numbers. Numeric comparisons on other types do not match.
 All nodes must be reachable and the 0.2 transition graph must be a DAG.
 Decision branch/default edges use labels `branch_0`, `branch_1`, …, `default`.
 They are view metadata matching the authoritative node branches.
+See the [standalone schema export](reference.md#standalone-json-schemas).
 
 Full HTTP bodies remain stored as strings. The decision context decodes valid
 JSON in a detached view; stored output is unchanged. Select `response_mode:
@@ -31,6 +32,8 @@ annotations makes branch convergence/termination explicit. See the
 [reviewed design](superpowers/specs/2026-11-16-decision-node-design.md).
 LiteGraph gives each branch a separate output port; write-back preserves
 branches and topology. Edit branch rules in DSL, then reimport the graph.
+
+Workflow DSL 0.3 adds parallel groups, bounded loops, published child workflows, compensation, structured approvals, signals, timers and replayable checkpoints. [Durable workflow execution](durable-execution.md).
 
 ## Descriptive and reserved fields
 
@@ -64,10 +67,9 @@ See `docs/workflow-dsl-compatibility.md` for the release-line compatibility poli
 
 The development CI job runs `tests.test_schema_conformance` with pinned
 `jsonschema` tooling against every committed workflow example, the Agent
-contract and malformed known-field/conditional contracts. Runtime code still
-uses only the Python standard library. The schemas describe JSON shapes;
-runtime validation additionally checks cross-node references, reachability,
-0.2 DAGs, dependent input-schema rules and UTF-8 byte limits. Unknown extension
+contract and malformed known-field/conditional contracts. Pydantic models define the
+versioned DSL shapes. Runtime validation also checks cross-node references, reachability,
+DAG topology, dependent input-schema rules and UTF-8 byte limits. Unknown extension
 properties remain permitted. Reserved fields must still have their documented
 types even though they do not grant execution semantics.
 
@@ -466,7 +468,7 @@ For `0.1.x`:
 - Existing top-level fields must remain readable.
 - Existing node ids, edge endpoints, transition fields, and workflow lifecycle fields keep their semantics.
 - New metadata may be added through additional properties.
-- New node types should update both `schemas/workflow.schema.json` and validator tests.
+- For new node types, update the versioned DSL model and validator tests, then regenerate the schemas with `python scripts/export_contracts.py`.
 - Breaking changes require a new schema file and a migration path.
 
 ## Contributor Rules

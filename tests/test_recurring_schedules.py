@@ -1,24 +1,45 @@
+import json
+from functools import partial
 import sqlite3
-from contextlib import closing
+from scripts.skill2workflow_testing.service import linear_workflow
+from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow.control_plane import LocalControlPlane
+from skill2workflow.state_layout import runtime_database
 from skill2workflow.schedules import (
     RECURRING_SCHEDULE_SCHEMA_VERSION,
     LocalScheduleRunner,
     LocalScheduleStore,
     RecurringScheduleDispatcher,
     RecurringScheduleStore,
-    _iter_stale_claim_rows,
+    _stale_claims,
     normalize_recurring_schedule_definition,
 )
 from skill2workflow.triggers import MAX_TRIGGER_INPUT_BYTES
+from tests.support.sqlite import StreamingConnection
+from tests.support.schedules import acquire_dispatcher, published_recurring_store, published_schedule_runner, recurring_store
 
 
 class RecurringScheduleContractTests(TestCase):
+    def test_restart_smoke_waits_for_the_first_new_dispatch_to_settle(self):
+        from scripts import recurring_scheduler_smoke as smoke
+
+        prior = {"dispatch_id": "prior", "status": "completed"}
+        early = {"dispatch_id": "first-new", "status": "claimed"}
+        later = {"dispatch_id": "second-new", "status": "completed"}
+        for outcome in ("completed", "failed", "uncertain"):
+            with self.subTest(outcome=outcome), TemporaryDirectory() as tmp:
+                settled = {**early, "status": outcome}
+                with patch.object(smoke, "RecurringScheduleStore") as store:
+                    read = store.return_value.list_dispatches
+                    read.side_effect = [[prior, early, later], [prior, settled, later]]
+                    self.assertEqual(smoke._wait_for_first_dispatch(Path(tmp), {"prior"}), settled)
+                    self.assertEqual(read.call_count, 2)
+
     def test_normalize_recurring_schedule_has_explicit_recovery_semantics(self):
         schedule = normalize_recurring_schedule_definition(_recurring_definition())
 
@@ -69,6 +90,15 @@ class RecurringScheduleContractTests(TestCase):
 
 
 class RecurringSchedulePersistenceTests(TestCase):
+    @contextmanager
+    def recovered_dispatch(self):
+        with recurring_store(_recurring_definition()) as store:
+            first = acquire_dispatcher(self, store.state_dir, "owner-a", lease_seconds=5)
+            first.claim_due("2026-08-11T00:00:00Z", now_epoch=1001)
+            successor = acquire_dispatcher(self, store.state_dir, "owner-b", lease_seconds=5, now_epoch=1007)
+            self.assertEqual(successor.recover_stale_claims(now_epoch=1007), 1)
+            yield store, RecurringScheduleStore(store.state_dir).list_dispatches()[0]
+
     def test_existing_recurring_retry_survives_historical_one_shot_collision(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -86,14 +116,9 @@ class RecurringSchedulePersistenceTests(TestCase):
             self.assertEqual(replay, original)
 
     def test_unadmitted_claim_preserves_previous_run_and_is_not_replayed(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            control = LocalControlPlane(root, storage='sqlite')
-            control.publish_workflow(_workflow())
-            store = RecurringScheduleStore(root)
-            store.add(_recurring_definition())
-            dispatcher = RecurringScheduleDispatcher(root, owner_id='owner', lease_seconds=30)
-            self.assertTrue(dispatcher.try_acquire(now_epoch=1000))
+        with published_recurring_store(_workflow(), _recurring_definition()) as (control, store):
+            root = store.state_dir
+            dispatcher = acquire_dispatcher(self, root, 'owner', lease_seconds=30)
             first = dispatcher.dispatch_due('2026-08-11T00:00:00Z', now_epoch=1001)
             self.assertEqual(first['count'], 1)
             run_id = first['runs'][0]['run_id']
@@ -110,14 +135,9 @@ class RecurringSchedulePersistenceTests(TestCase):
             self.assertEqual(len(control.list_runs()), 1)
 
     def test_due_runner_releases_lease_after_real_corrupt_stale_claim_then_recovers(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            control = LocalControlPlane(root, storage='sqlite')
-            control.publish_workflow(_workflow())
-            runner = LocalScheduleRunner(root, storage='sqlite')
-            runner.add_schedule(_recurring_definition())
-            old = RecurringScheduleDispatcher(root, owner_id='old-owner', lease_seconds=10)
-            self.assertTrue(old.try_acquire(now_epoch=900))
+        with published_schedule_runner(_workflow(), _recurring_definition()) as (control, runner):
+            root = runner.state_dir
+            old = acquire_dispatcher(self, root, 'old-owner', lease_seconds=10, now_epoch=900)
             claims = old.claim_due('2026-08-11T00:00:00Z', now_epoch=900)
             self.assertEqual(len(claims), 1)
             with old.store._connection() as connection:
@@ -136,12 +156,7 @@ class RecurringSchedulePersistenceTests(TestCase):
             self.assertEqual(control.list_runs(), [])
 
     def test_due_runner_releases_owned_lease_after_stale_recovery_failure(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            control = LocalControlPlane(root, storage='sqlite')
-            control.publish_workflow(_workflow())
-            runner = LocalScheduleRunner(root, storage='sqlite')
-            runner.add_schedule(_recurring_definition())
+        with published_schedule_runner(_workflow(), _recurring_definition()) as (control, runner):
             with patch.object(RecurringScheduleDispatcher, 'recover_stale_claims',
                               side_effect=OSError('synthetic recovery failure')):
                 with self.assertRaisesRegex(OSError, 'synthetic recovery failure'):
@@ -179,8 +194,7 @@ class RecurringSchedulePersistenceTests(TestCase):
             definition['trigger']['idempotency_key_prefix'] = 'a' * 102
             store = RecurringScheduleStore(state_dir)
             store.add(definition)
-            dispatcher = RecurringScheduleDispatcher(state_dir, owner_id='boundary-owner')
-            self.assertTrue(dispatcher.try_acquire(now_epoch=1000))
+            dispatcher = acquire_dispatcher(self, state_dir, 'boundary-owner')
             result = dispatcher.dispatch_due('2026-08-11T00:00:00Z', now_epoch=1001)
             records = store.list_dispatches()
         self.assertEqual(result['count'], 1)
@@ -203,11 +217,8 @@ class RecurringSchedulePersistenceTests(TestCase):
         self.assertEqual(first, repeated)
 
     def test_update_with_result_preserves_progress_and_requires_next_run_precondition(self):
-        with TemporaryDirectory() as tmp:
-            store = RecurringScheduleStore(Path(tmp))
-            store.add(_recurring_definition())
-            dispatcher = RecurringScheduleDispatcher(Path(tmp), owner_id="owner-a", lease_seconds=30)
-            self.assertTrue(dispatcher.try_acquire(now_epoch=1000))
+        with recurring_store(_recurring_definition()) as store:
+            dispatcher = acquire_dispatcher(self, store.state_dir, "owner-a", lease_seconds=30)
             dispatcher.claim_due("2026-08-11T00:00:00Z", now_epoch=1001)
             current = store.get("schedule_hourly_report")
             changed_definition = _recurring_definition(
@@ -248,9 +259,7 @@ class RecurringSchedulePersistenceTests(TestCase):
         self.assertEqual(updated["schedule"]["last_scheduled_for"], "2026-08-11T00:00:00+00:00")
 
     def test_update_with_result_rejects_path_definition_id_mismatch_and_missing_schedule(self):
-        with TemporaryDirectory() as tmp:
-            store = RecurringScheduleStore(Path(tmp))
-            store.add(_recurring_definition())
+        with recurring_store(_recurring_definition()) as store:
             with self.assertRaisesRegex(ValueError, "does not match"):
                 store.update_with_result(
                     "schedule_other",
@@ -258,41 +267,56 @@ class RecurringSchedulePersistenceTests(TestCase):
                     expected_next_run_at="2026-08-11T00:00:00+00:00",
                 )
 
+    def test_metadata_patch_admits_private_input_once_and_preserves_numeric_identity(self):
+        from skill2workflow import schedules
+
+        with recurring_store() as store:
+            payload = {"items": [True, 1, 1.0, -0.0, {"非": "é"}]}
+            original = store.add(_recurring_definition(input_value=payload))
+            meta = original["schedule"]
+            for interval, expected in ((120, True), (120, False)):
+                with patch.object(schedules, "normalize_trigger_input", wraps=schedules.normalize_trigger_input) as admit:
+                    updated, changed = store.patch_with_result(meta["id"], {"interval_seconds": interval},
+                                                              expected_next_run_at=meta["next_run_at"])
+                self.assertIs(changed, expected)
+                self.assertEqual(json.dumps(updated["trigger"]["input"]), json.dumps(payload, sort_keys=True))
+                self.assertEqual(admit.call_count, 1)
+            authored = _recurring_definition(interval_seconds=120, input_value={"items": [1, 1, 1, 0.0, {"非": "é"}]},
+                                             extra_schedule={"enabled": True})
+            updated, changed = store.update_with_result(meta["id"], authored, expected_next_run_at=meta["next_run_at"])
+            self.assertTrue(changed)
+            self.assertEqual(json.dumps(updated["trigger"]["input"]), json.dumps(authored["trigger"]["input"], sort_keys=True))
+
+    def test_metadata_patch_rejects_invalid_persisted_input_before_editing(self):
+        with recurring_store() as store:
+            definition = store.add(_recurring_definition())
+            key = definition["schedule"]["id"]
+            before = store.get_edit_state(key)
+            definition["trigger"]["input"]["number"] = float("nan")
+            raw = json.dumps(definition)
+            with store._writer() as db:
+                db.execute("update recurring_schedules set definition_json=? where schedule_id=?", (raw, key))
+            with self.assertRaisesRegex(ValueError, "^recurring schedule trigger input must be JSON serializable$"):
+                store.patch_with_result(key, {"enabled": False}, expected_next_run_at=before["next_run_at"])
+            self.assertEqual(store.get_edit_state(key), before)
+            with store._connection() as db:
+                self.assertEqual(db.execute("select definition_json from recurring_schedules").fetchone(), (raw,))
+
     def test_patch_with_result_preserves_trigger_and_progress_and_rejects_unsafe_fields(self):
-        with TemporaryDirectory() as tmp:
-            store = RecurringScheduleStore(Path(tmp))
-            store.add(_recurring_definition(input_value={"private": "trigger-secret"}))
-            dispatcher = RecurringScheduleDispatcher(Path(tmp), owner_id="patch-owner")
-            self.assertTrue(dispatcher.try_acquire(now_epoch=1000))
+        with recurring_store(_recurring_definition(input_value={'private': 'trigger-secret'})) as store:
+            dispatcher = acquire_dispatcher(self, store.state_dir, "patch-owner")
             dispatcher.claim_due("2026-08-11T00:00:00Z", now_epoch=1001)
             current = store.get("schedule_hourly_report")
-            patched, changed = store.patch_with_result(
-                "schedule_hourly_report",
-                {"workflow_id": "workflow_recurring_v2", "version": "2.0.0", "interval_seconds": 120},
-                expected_next_run_at=current["schedule"]["next_run_at"],
-            )
-            disabled, disabled_changed = store.patch_with_result(
-                "schedule_hourly_report",
-                {"enabled": False},
-                expected_next_run_at=patched["schedule"]["next_run_at"],
-            )
-            repeated, repeated_changed = store.patch_with_result(
-                "schedule_hourly_report",
-                {"workflow_id": "workflow_recurring_v2", "version": "2.0.0", "interval_seconds": 120},
-                expected_next_run_at=disabled["schedule"]["next_run_at"],
-            )
+            patch = partial(store.patch_with_result, "schedule_hourly_report")
+            target = {"workflow_id": "workflow_recurring_v2", "version": "2.0.0", "interval_seconds": 120}
+            patched, changed = patch(target, expected_next_run_at=current["schedule"]["next_run_at"])
+            disabled, disabled_changed = patch({"enabled": False}, expected_next_run_at=patched["schedule"]["next_run_at"])
+            cursor = disabled["schedule"]["next_run_at"]
+            repeated, repeated_changed = patch(target, expected_next_run_at=cursor)
             with self.assertRaisesRegex(ValueError, "unknown fields"):
-                store.patch_with_result(
-                    "schedule_hourly_report",
-                    {"trigger": {"input": {"leak": "no"}}},
-                    expected_next_run_at=disabled["schedule"]["next_run_at"],
-                )
+                patch({"trigger": {"input": {"leak": "no"}}}, expected_next_run_at=cursor)
             with self.assertRaisesRegex(ValueError, "precondition failed"):
-                store.patch_with_result(
-                    "schedule_hourly_report",
-                    {"enabled": False},
-                    expected_next_run_at="2026-08-11T00:00:00Z",
-                )
+                patch({"enabled": False}, expected_next_run_at="2026-08-11T00:00:00Z")
 
         self.assertTrue(changed)
         self.assertTrue(disabled_changed)
@@ -305,40 +329,21 @@ class RecurringSchedulePersistenceTests(TestCase):
         self.assertEqual(disabled["trigger"]["input"], {"private": "trigger-secret"})
 
     def test_delete_with_result_requires_disabled_cas_preserves_history_and_tombstones_id(self):
-        with TemporaryDirectory() as tmp:
-            store = RecurringScheduleStore(Path(tmp))
-            store.add(_recurring_definition())
+        with recurring_store(_recurring_definition()) as store:
+            remove = partial(store.delete_with_result, "schedule_hourly_report",
+                             expected_next_run_at="2026-08-11T00:00:00+00:00")
             with self.assertRaisesRegex(ValueError, "must be disabled"):
-                store.delete_with_result(
-                    "schedule_hourly_report",
-                    expected_next_run_at="2026-08-11T00:00:00+00:00",
-                )
+                remove()
             store.set_enabled_with_result("schedule_hourly_report", False)
             with store._connection() as connection:
                 connection.execute(
-                    "insert into schedule_dispatches (dispatch_id, schedule_id, scheduled_for, status, owner_id, claim_expires_at, record_json) values (?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        "dispatch_history",
-                        "schedule_hourly_report",
-                        "2026-08-11T00:00:00+00:00",
-                        "completed",
-                        "owner",
-                        0.0,
-                        "{}",
-                    ),
+                    "insert into schedule_dispatches (dispatch_id, schedule_id, scheduled_for, status, owner_id, "
+                    "claim_expires_at, record_json) values (?, ?, ?, ?, ?, ?, ?)",
+                    ("dispatch_history", "schedule_hourly_report", "2026-08-11T00:00:00+00:00",
+                     "completed", "owner", 0.0, "{}"),
                 )
-            self.assertTrue(
-                store.delete_with_result(
-                    "schedule_hourly_report",
-                    expected_next_run_at="2026-08-11T00:00:00+00:00",
-                )
-            )
-            self.assertFalse(
-                store.delete_with_result(
-                    "schedule_hourly_report",
-                    expected_next_run_at="2026-08-11T00:00:00+00:00",
-                )
-            )
+            self.assertTrue(remove())
+            self.assertFalse(remove())
             with self.assertRaisesRegex(ValueError, "not found"):
                 store.get("schedule_hourly_report")
             with store._connection() as connection:
@@ -352,9 +357,7 @@ class RecurringSchedulePersistenceTests(TestCase):
                 store.add(_recurring_definition())
 
     def test_delete_with_result_rejects_stale_token_and_active_claim(self):
-        with TemporaryDirectory() as tmp:
-            store = RecurringScheduleStore(Path(tmp))
-            store.add(_recurring_definition())
+        with recurring_store(_recurring_definition()) as store:
             store.set_enabled_with_result("schedule_hourly_report", False)
             with self.assertRaisesRegex(ValueError, "precondition failed"):
                 store.delete_with_result(
@@ -362,8 +365,7 @@ class RecurringSchedulePersistenceTests(TestCase):
                     expected_next_run_at="2026-08-11T00:01:00+00:00",
                 )
             store.set_enabled_with_result("schedule_hourly_report", True)
-            dispatcher = RecurringScheduleDispatcher(Path(tmp), owner_id="owner-delete", lease_seconds=30)
-            self.assertTrue(dispatcher.try_acquire(now_epoch=1000))
+            dispatcher = acquire_dispatcher(self, store.state_dir, "owner-delete", lease_seconds=30)
             dispatcher.claim_due("2026-08-11T00:00:00Z", now_epoch=1001)
             store.set_enabled_with_result("schedule_hourly_report", False)
             current = store.get("schedule_hourly_report")
@@ -382,26 +384,16 @@ class RecurringSchedulePersistenceTests(TestCase):
                 )
 
     def test_set_enabled_with_result_is_idempotent_and_serialized(self):
-        with TemporaryDirectory() as tmp:
-            store = RecurringScheduleStore(Path(tmp))
-            store.add(_recurring_definition())
+        with recurring_store(_recurring_definition()) as store:
+            def modified_at():
+                with store._connection() as connection:
+                    return connection.execute("select updated_at from recurring_schedules where schedule_id = ?",
+                                              ("schedule_hourly_report",)).fetchone()[0]
 
-            disabled, changed = store.set_enabled_with_result(
-                "schedule_hourly_report", False
-            )
-            with store._connection() as connection:
-                first_updated_at = connection.execute(
-                    "select updated_at from recurring_schedules where schedule_id = ?",
-                    ("schedule_hourly_report",),
-                ).fetchone()[0]
-            repeated, repeated_changed = store.set_enabled_with_result(
-                "schedule_hourly_report", False
-            )
-            with store._connection() as connection:
-                second_updated_at = connection.execute(
-                    "select updated_at from recurring_schedules where schedule_id = ?",
-                    ("schedule_hourly_report",),
-                ).fetchone()[0]
+            disabled, changed = store.set_enabled_with_result("schedule_hourly_report", False)
+            first_updated_at = modified_at()
+            repeated, repeated_changed = store.set_enabled_with_result("schedule_hourly_report", False)
+            second_updated_at = modified_at()
 
         self.assertFalse(disabled["schedule"]["enabled"])
         self.assertEqual(disabled["schedule"]["status"], "disabled")
@@ -411,26 +403,12 @@ class RecurringSchedulePersistenceTests(TestCase):
         self.assertEqual(second_updated_at, first_updated_at)
 
     def test_set_enabled_with_result_can_reject_stale_cas_and_accept_current_token(self):
-        with TemporaryDirectory() as tmp:
-            store = RecurringScheduleStore(Path(tmp))
-            store.add(_recurring_definition())
+        with recurring_store(_recurring_definition()) as store:
+            disable = partial(store.set_enabled_with_result, "schedule_hourly_report", False)
             with self.assertRaisesRegex(ValueError, "precondition failed"):
-                store.set_enabled_with_result(
-                    "schedule_hourly_report",
-                    False,
-                    expected_next_run_at="2026-08-11T00:01:00Z",
-                )
-
-            disabled, changed = store.set_enabled_with_result(
-                "schedule_hourly_report",
-                False,
-                expected_next_run_at="2026-08-11T00:00:00Z",
-            )
-            repeated, repeated_changed = store.set_enabled_with_result(
-                "schedule_hourly_report",
-                False,
-                expected_next_run_at=disabled["schedule"]["next_run_at"],
-            )
+                disable(expected_next_run_at="2026-08-11T00:01:00Z")
+            disabled, changed = disable(expected_next_run_at="2026-08-11T00:00:00Z")
+            repeated, repeated_changed = disable(expected_next_run_at=disabled["schedule"]["next_run_at"])
 
         self.assertTrue(changed)
         self.assertFalse(repeated_changed)
@@ -447,10 +425,8 @@ class RecurringSchedulePersistenceTests(TestCase):
             listed = runner.list_schedules()
             dispatches = runner.list_dispatches()
 
-            with self.assertRaisesRegex(ValueError, "requires sqlite"):
-                LocalScheduleRunner(state_dir / "json", storage="json").add_schedule(
-                    _recurring_definition()
-                )
+            historical = LocalScheduleRunner(state_dir / "json", storage="json")
+            self.assertEqual(historical.add_schedule(_recurring_definition()), added)
 
         self.assertEqual(added["schema_version"], RECURRING_SCHEDULE_SCHEMA_VERSION)
         self.assertEqual(result["count"], 1)
@@ -482,11 +458,8 @@ class RecurringSchedulePersistenceTests(TestCase):
         )
 
     def test_cli_due_run_honors_service_lease_before_any_sqlite_dispatch(self):
-        with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
-            control = LocalControlPlane(state_dir, storage="sqlite")
-            control.publish_workflow(_workflow())
-            runner = LocalScheduleRunner(state_dir, storage="sqlite")
+        with published_schedule_runner(_workflow()) as (control, runner):
+            state_dir = runner.state_dir
             runner.add_schedule(
                 {
                     "schema_version": "skill2workflow-schedule-0.1.0",
@@ -499,8 +472,7 @@ class RecurringSchedulePersistenceTests(TestCase):
                     "trigger": {"input": {}},
                 }
             )
-            owner = RecurringScheduleDispatcher(state_dir, owner_id="service-owner", lease_seconds=30)
-            self.assertTrue(owner.try_acquire(now_epoch=1000))
+            _owner = acquire_dispatcher(self, state_dir, "service-owner", lease_seconds=30)
 
             with self.assertRaisesRegex(ValueError, "lease is held"):
                 runner.run_due("2026-08-11T00:00:00Z", lease_now_epoch=1001)
@@ -521,11 +493,25 @@ class RecurringSchedulePersistenceTests(TestCase):
         self.assertEqual(stored, reloaded_schedule)
         self.assertEqual(dispatches, [])
 
-    def test_sqlite_store_streams_bounded_schedule_inventory(self):
+    def test_edit_rejects_definition_borrowed_from_another_schedule_without_mutating_either(self):
         with TemporaryDirectory() as tmp:
             store = RecurringScheduleStore(Path(tmp))
-            store.add(_recurring_definition())
-            store.add(_recurring_definition(extra_schedule={"id": "schedule_second"}))
+            for key in ("first", "second"):
+                store.add(_recurring_definition(extra_schedule={"id": key}))
+            with closing(sqlite3.connect(store.db_path)) as db, db:
+                db.execute("update recurring_schedules set definition_json=(select definition_json from "
+                           "recurring_schedules where schedule_id='second') where schedule_id='first'")
+                db.commit()
+                before = list(db.iterdump())
+                with self.assertRaisesRegex(ValueError, "identity"):
+                    store.set_enabled("first", False)
+                self.assertEqual(list(db.iterdump()), before)
+
+    def test_sqlite_store_streams_bounded_schedule_inventory(self):
+        with recurring_store(
+            _recurring_definition(),
+            _recurring_definition(extra_schedule={'id': 'schedule_second'}),
+        ) as store:
             inventory = store.list_bounded(1)
 
         self.assertEqual(inventory["total"], 2)
@@ -533,12 +519,25 @@ class RecurringSchedulePersistenceTests(TestCase):
         self.assertEqual(len(inventory["items"]), 1)
         self.assertEqual(inventory["items"][0]["schedule"]["id"], "schedule_second")
 
-    def test_sqlite_compact_schedule_inventory_uses_summary_projection(self):
+    def test_bounded_definition_inventory_decodes_only_selected_private_inputs(self):
+        from skill2workflow import schedules
+
         with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
-            store = RecurringScheduleStore(state_dir)
-            store.add(_recurring_definition())
-            with closing(sqlite3.connect(state_dir / "scheduler.sqlite3")) as raw:
+            store = RecurringScheduleStore(Path(tmp))
+            for name in ("a", "b", "c"):
+                store.add(_recurring_definition(extra_schedule={"id": name, "enabled": name != "a"},
+                                                input_value={"private": name}))
+            with patch.object(schedules, "_load_recurring_definition", wraps=schedules._load_recurring_definition) as load:
+                inventory = store.list_bounded(2)
+            self.assertCountEqual([call.args[1] for call in load.call_args_list], ["b", "c"])
+            self.assertEqual([item["trigger"]["input"] for item in inventory["items"]], [{"private": "b"}, {"private": "c"}])
+            self.assertEqual(inventory["status_counts"], {"active": 2, "disabled": 1, "other": 0})
+            self.assertEqual(inventory["total"], 3)
+
+    def test_sqlite_compact_schedule_inventory_uses_summary_projection(self):
+        with recurring_store(_recurring_definition()) as store:
+            state_dir = store.state_dir
+            with closing(sqlite3.connect(runtime_database(state_dir, "scheduler.sqlite3"))) as raw:
                 with raw:
                     raw.execute(
                         "update recurring_schedules set definition_json = ? where schedule_id = ?",
@@ -556,11 +555,9 @@ class RecurringSchedulePersistenceTests(TestCase):
         self.assertEqual(inventory["items"][0]["workflow_id"], "workflow_recurring")
 
     def test_sqlite_schedule_summary_projection_backfills_legacy_scheduler_state(self):
-        with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
-            store = RecurringScheduleStore(state_dir)
-            store.add(_recurring_definition())
-            with closing(sqlite3.connect(state_dir / "scheduler.sqlite3")) as raw:
+        with recurring_store(_recurring_definition()) as store:
+            state_dir = store.state_dir
+            with closing(sqlite3.connect(runtime_database(state_dir, "scheduler.sqlite3"))) as raw:
                 with raw:
                     raw.execute("drop table recurring_schedule_summaries")
 
@@ -571,15 +568,13 @@ class RecurringSchedulePersistenceTests(TestCase):
         self.assertEqual(inventory["items"][0]["schedule_id"], "schedule_hourly_report")
 
     def test_sqlite_store_streams_bounded_dispatch_inventory_and_filters(self):
-        with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
-            control = LocalControlPlane(state_dir, storage="sqlite")
-            control.publish_workflow(_workflow())
-            store = RecurringScheduleStore(state_dir)
-            store.add(_recurring_definition())
-            store.add(_recurring_definition(extra_schedule={"id": "schedule_second"}))
-            dispatcher = RecurringScheduleDispatcher(state_dir, owner_id="owner-a", lease_seconds=30)
-            self.assertTrue(dispatcher.try_acquire(now_epoch=1000))
+        with published_recurring_store(
+            _workflow(),
+            _recurring_definition(),
+            _recurring_definition(extra_schedule={'id': 'schedule_second'}),
+        ) as (_publisher, store):
+            state_dir = store.state_dir
+            dispatcher = acquire_dispatcher(self, state_dir, "owner-a", lease_seconds=30)
             dispatcher.dispatch_due("2026-08-11T00:00:00Z", now_epoch=1001)
             inventory = store.list_dispatches_bounded(1)
             filtered = store.list_dispatches_bounded(
@@ -594,15 +589,37 @@ class RecurringSchedulePersistenceTests(TestCase):
             filtered["items"][0]["schedule_id"], "schedule_hourly_report"
         )
 
-    def test_local_dispatch_cli_projection_is_bounded_and_has_fixed_window(self):
+    def test_dispatch_window_reads_its_aggregate_and_page_from_one_commit(self):
+        from tests.support.sqlite import before_query
+
         with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
-            control = LocalControlPlane(state_dir, storage="sqlite")
-            control.publish_workflow(_workflow())
-            runner = LocalScheduleRunner(state_dir, storage="sqlite")
-            runner.add_schedule(_recurring_definition())
-            dispatcher = RecurringScheduleDispatcher(state_dir, owner_id="owner-a", lease_seconds=30)
-            self.assertTrue(dispatcher.try_acquire(now_epoch=1000))
+            store = RecurringScheduleStore(Path(tmp))
+            with closing(sqlite3.connect(store.db_path)) as writer:
+                def insert(dispatch_id):
+                    writer.execute(
+                        """insert into schedule_dispatches
+                           (dispatch_id, schedule_id, scheduled_for, status, owner_id, claim_expires_at, record_json)
+                           values(?, ?, '2026-01-01', 'claimed', 'owner', 0, ?)""",
+                        (dispatch_id, dispatch_id, json.dumps({"dispatch_id": dispatch_id})),
+                    )
+                    writer.commit()
+
+                insert("a")
+                opening = before_query(store._connection, "select record_json,", lambda: insert("b"))
+                with patch.object(store, "_connection", opening):
+                    page = store.list_dispatches_page(1)
+                self.assertEqual((page["total"], page["has_more"], page["items"]), (1, False, [{"dispatch_id": "a"}]))
+                newest = store.list_dispatches_page(1)
+                self.assertEqual(newest["status_counts"]["claimed"], 2)
+                self.assertEqual(newest["items"], [{"dispatch_id": "b"}])
+                self.assertEqual(newest["next_cursor"], {"scheduled_for": "2026-01-01", "dispatch_id": "b"})
+                older = store.list_dispatches_page(1, before_scheduled_for="2026-01-01", before_dispatch_id="b")
+                self.assertEqual(older["items"], page["items"])
+
+    def test_local_dispatch_cli_projection_is_bounded_and_has_fixed_window(self):
+        with published_schedule_runner(_workflow(), _recurring_definition()) as (_publisher, runner):
+            state_dir = runner.state_dir
+            dispatcher = acquire_dispatcher(self, state_dir, "owner-a", lease_seconds=30)
             dispatcher.dispatch_due("2026-08-11T00:00:00Z", now_epoch=1001)
             inventory = runner.list_dispatches_bounded(1)
 
@@ -623,14 +640,9 @@ class RecurringSchedulePersistenceTests(TestCase):
             runner.list_dispatches_bounded(0)
 
     def test_latest_policy_coalesces_missed_occurrences_into_one_durable_dispatch(self):
-        with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
-            control = LocalControlPlane(state_dir, storage="sqlite")
-            control.publish_workflow(_workflow())
-            store = RecurringScheduleStore(state_dir)
-            store.add(_recurring_definition())
-            dispatcher = RecurringScheduleDispatcher(state_dir, owner_id="owner-a", lease_seconds=30)
-            self.assertTrue(dispatcher.try_acquire(now_epoch=1000))
+        with published_recurring_store(_workflow(), _recurring_definition()) as (_publisher, store):
+            state_dir = store.state_dir
+            dispatcher = acquire_dispatcher(self, state_dir, "owner-a", lease_seconds=30)
 
             result = dispatcher.dispatch_due("2026-08-11T00:03:10Z", now_epoch=1001)
             second = dispatcher.dispatch_due("2026-08-11T00:03:10Z", now_epoch=1002)
@@ -647,14 +659,12 @@ class RecurringSchedulePersistenceTests(TestCase):
         self.assertTrue(records[0]["run_id"].startswith("run_"))
 
     def test_skip_policy_records_missed_range_then_dispatches_next_occurrence(self):
-        with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
-            control = LocalControlPlane(state_dir, storage="sqlite")
-            control.publish_workflow(_workflow())
-            store = RecurringScheduleStore(state_dir)
-            store.add(_recurring_definition(missed_run_policy="skip"))
-            dispatcher = RecurringScheduleDispatcher(state_dir, owner_id="owner-a", lease_seconds=30)
-            self.assertTrue(dispatcher.try_acquire(now_epoch=1000))
+        with published_recurring_store(
+            _workflow(),
+            _recurring_definition(missed_run_policy='skip'),
+        ) as (_publisher, store):
+            state_dir = store.state_dir
+            dispatcher = acquire_dispatcher(self, state_dir, "owner-a", lease_seconds=30)
 
             missed = dispatcher.dispatch_due("2026-08-11T00:03:10Z", now_epoch=1001)
             next_result = dispatcher.dispatch_due("2026-08-11T00:04:00Z", now_epoch=1002)
@@ -685,8 +695,7 @@ class RecurringSchedulePersistenceTests(TestCase):
             store = RecurringScheduleStore(state_dir)
             store.add(_recurring_definition())
             disabled = store.set_enabled("schedule_hourly_report", False)
-            dispatcher = RecurringScheduleDispatcher(state_dir, owner_id="owner-a", lease_seconds=30)
-            self.assertTrue(dispatcher.try_acquire(now_epoch=1000))
+            dispatcher = acquire_dispatcher(self, state_dir, "owner-a", lease_seconds=30)
             while_disabled = dispatcher.dispatch_due("2026-08-11T00:03:10Z", now_epoch=1001)
             enabled = store.set_enabled("schedule_hourly_report", True)
             after_enable = dispatcher.dispatch_due("2026-08-11T00:03:10Z", now_epoch=1002)
@@ -698,12 +707,9 @@ class RecurringSchedulePersistenceTests(TestCase):
         self.assertEqual(after_enable["runs"][0]["coalesced_occurrences"], 3)
 
     def test_stale_claim_becomes_uncertain_and_is_not_automatically_retried(self):
-        with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
-            store = RecurringScheduleStore(state_dir)
-            store.add(_recurring_definition())
-            first = RecurringScheduleDispatcher(state_dir, owner_id="owner-a", lease_seconds=5)
-            self.assertTrue(first.try_acquire(now_epoch=1000))
+        with recurring_store(_recurring_definition()) as store:
+            state_dir = store.state_dir
+            first = acquire_dispatcher(self, state_dir, "owner-a", lease_seconds=5)
             claimed = first.claim_due("2026-08-11T00:00:00Z", now_epoch=1001)
             second = RecurringScheduleDispatcher(state_dir, owner_id="owner-b", lease_seconds=5)
 
@@ -718,32 +724,16 @@ class RecurringSchedulePersistenceTests(TestCase):
         self.assertEqual(records[0]["status"], "uncertain")
 
     def test_uncertain_dispatch_review_is_cas_idempotent_and_preserves_status(self):
-        with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
-            store = RecurringScheduleStore(state_dir)
-            store.add(_recurring_definition())
-            first = RecurringScheduleDispatcher(state_dir, owner_id="owner-a", lease_seconds=5)
-            self.assertTrue(first.try_acquire(now_epoch=1000))
-            first.claim_due("2026-08-11T00:00:00Z", now_epoch=1001)
-            second = RecurringScheduleDispatcher(state_dir, owner_id="owner-b", lease_seconds=5)
-            self.assertTrue(second.try_acquire(now_epoch=1007))
-            self.assertEqual(second.recover_stale_claims(now_epoch=1007), 1)
-            uncertain = RecurringScheduleStore(state_dir).list_dispatches()[0]
+        with self.recovered_dispatch() as (store, uncertain):
+            review = partial(store.review_uncertain_dispatch_with_result, uncertain["dispatch_id"])
+            completed = uncertain["completed_at"]
 
-            reviewed, changed = store.review_uncertain_dispatch_with_result(
-                uncertain["dispatch_id"],
-                expected_completed_at=uncertain["completed_at"],
-                outcome="effect_not_observed",
-            )
-            replayed, replay_changed = store.review_uncertain_dispatch_with_result(
-                uncertain["dispatch_id"],
-                expected_completed_at=uncertain["completed_at"],
-                outcome="effect_not_observed",
-            )
-            persisted = RecurringScheduleStore(state_dir).get_dispatch_review(
+            reviewed, changed = review(expected_completed_at=completed, outcome="effect_not_observed")
+            replayed, replay_changed = review(expected_completed_at=completed, outcome="effect_not_observed")
+            persisted = RecurringScheduleStore(store.state_dir).get_dispatch_review(
                 uncertain["dispatch_id"]
             )
-            records = RecurringScheduleStore(state_dir).list_dispatches()
+            records = RecurringScheduleStore(store.state_dir).list_dispatches()
 
         self.assertTrue(changed)
         self.assertFalse(replay_changed)
@@ -755,63 +745,58 @@ class RecurringSchedulePersistenceTests(TestCase):
         self.assertEqual(records[0]["review"]["outcome"], "effect_not_observed")
 
     def test_uncertain_dispatch_review_rejects_stale_or_conflicting_conclusions(self):
-        with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
-            store = RecurringScheduleStore(state_dir)
-            store.add(_recurring_definition())
-            first = RecurringScheduleDispatcher(state_dir, owner_id="owner-a", lease_seconds=5)
-            self.assertTrue(first.try_acquire(now_epoch=1000))
-            first.claim_due("2026-08-11T00:00:00Z", now_epoch=1001)
-            second = RecurringScheduleDispatcher(state_dir, owner_id="owner-b", lease_seconds=5)
-            self.assertTrue(second.try_acquire(now_epoch=1007))
-            second.recover_stale_claims(now_epoch=1007)
-            uncertain = RecurringScheduleStore(state_dir).list_dispatches()[0]
+        with self.recovered_dispatch() as (store, uncertain):
+            review = partial(store.review_uncertain_dispatch_with_result, uncertain["dispatch_id"])
+            completed = uncertain["completed_at"]
 
             with self.assertRaisesRegex(ValueError, "precondition failed"):
-                store.review_uncertain_dispatch_with_result(
-                    uncertain["dispatch_id"],
-                    expected_completed_at="2026-08-11T00:00:00+00:00",
-                    outcome="no_conclusion",
-                )
-            store.review_uncertain_dispatch_with_result(
-                uncertain["dispatch_id"],
-                expected_completed_at=uncertain["completed_at"],
-                outcome="effect_confirmed",
-            )
+                review(expected_completed_at="2026-08-11T00:00:00+00:00", outcome="no_conclusion")
+            review(expected_completed_at=completed, outcome="effect_confirmed")
             with self.assertRaisesRegex(ValueError, "already exists"):
-                store.review_uncertain_dispatch_with_result(
-                    uncertain["dispatch_id"],
-                    expected_completed_at=uncertain["completed_at"],
-                    outcome="effect_not_observed",
-                )
+                review(expected_completed_at=completed, outcome="effect_not_observed")
+
+    def test_late_owner_completion_cannot_replace_recovered_dispatch_evidence(self):
+        with recurring_store(_recurring_definition()) as store:
+            first = RecurringScheduleDispatcher(store.state_dir, owner_id="first", lease_seconds=5)
+            second = RecurringScheduleDispatcher(store.state_dir, owner_id="second", lease_seconds=5)
+            self.assertTrue(first.try_acquire(now_epoch=1000))
+            claim, = first.claim_due("2026-08-11T00:00:00Z", now_epoch=1001)
+            legacy = {**claim, "run_id": "unconfirmed", "legacy_evidence": "retained"}
+            del legacy["dispatch_id"]
+            with store._writer() as db:
+                db.execute("update schedule_dispatches set record_json = ? where dispatch_id = ?",
+                           (json.dumps(legacy), claim["dispatch_id"]))
+            self.assertTrue(second.try_acquire(now_epoch=1007))
+            self.assertEqual(second.recover_stale_claims(now_epoch=1007), 1)
+            recovered, = store.list_dispatches()
+            self.assertEqual((recovered["status"], recovered["legacy_evidence"]), ("uncertain", "retained"))
+            self.assertEqual(recovered["run_id"], "unconfirmed")
+            self.assertNotIn("dispatch_id", recovered)
+            first._finish_claim(claim, "completed", "late-run", "late-trigger")
+            self.assertEqual(store.list_dispatches(), [recovered])
 
     def test_stale_claim_rows_stream_without_fetchall(self):
-        with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
-            store = RecurringScheduleStore(state_dir)
-            store.add(_recurring_definition())
-            first = RecurringScheduleDispatcher(state_dir, owner_id="owner-a", lease_seconds=5)
-            self.assertTrue(first.try_acquire(now_epoch=1000))
+        with recurring_store(_recurring_definition()) as store:
+            state_dir = store.state_dir
+            first = acquire_dispatcher(self, state_dir, "owner-a", lease_seconds=5)
             first.claim_due("2026-08-11T00:00:00Z", now_epoch=1001)
 
-            with closing(sqlite3.connect(state_dir / "scheduler.sqlite3")) as raw:
-                connection = _NoStaleClaimFetchAllConnection(raw)
-                with raw:
-                    rows = list(_iter_stale_claim_rows(connection, 1007))
+            with closing(sqlite3.connect(runtime_database(state_dir, "scheduler.sqlite3"))) as raw:
+                connection = StreamingConnection(raw, "select dispatch_id, record_json from schedule_dispatches")
+                with raw, _stale_claims(connection, 1007, False, None) as cursor:
+                    rows = list(cursor)
 
         self.assertEqual(len(rows), 1)
 
     def test_stale_claim_recovery_accepts_a_bounded_batch(self):
-        with TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
-            store = RecurringScheduleStore(state_dir)
-            store.add(_recurring_definition())
-            store.add(_recurring_definition(extra_schedule={"id": "schedule_second"}))
-            first = RecurringScheduleDispatcher(state_dir, owner_id="owner-a", lease_seconds=5)
-            self.assertTrue(first.try_acquire(now_epoch=1000))
+        with recurring_store(
+            _recurring_definition(),
+            _recurring_definition(extra_schedule={'id': 'schedule_second'}),
+        ) as store:
+            state_dir = store.state_dir
+            first = acquire_dispatcher(self, state_dir, "owner-a", lease_seconds=5)
             claimed = first.claim_due("2026-08-11T00:00:00Z", now_epoch=1001)
-            second = RecurringScheduleDispatcher(state_dir, owner_id="owner-b", lease_seconds=5)
-            self.assertTrue(second.try_acquire(now_epoch=1007))
+            second = acquire_dispatcher(self, state_dir, "owner-b", lease_seconds=5, now_epoch=1007)
 
             first_batch = second.recover_stale_claims(now_epoch=1007, max_items=1)
             second_batch = second.recover_stale_claims(now_epoch=1007, max_items=1)
@@ -821,32 +806,6 @@ class RecurringSchedulePersistenceTests(TestCase):
         self.assertEqual(first_batch, 1)
         self.assertEqual(second_batch, 1)
         self.assertEqual([record["status"] for record in records], ["uncertain", "uncertain"])
-
-
-class _NoStaleClaimFetchAllCursor:
-    def __init__(self, cursor):
-        self._cursor = cursor
-
-    def __iter__(self):
-        return iter(self._cursor)
-
-    def fetchall(self):
-        raise AssertionError("stale claim rows must be streamed")
-
-    def __getattr__(self, name):
-        return getattr(self._cursor, name)
-
-
-class _NoStaleClaimFetchAllConnection:
-    def __init__(self, connection):
-        self._connection = connection
-
-    def execute(self, query, parameters=()):
-        cursor = self._connection.execute(query, parameters)
-        normalized = " ".join(str(query).lower().split())
-        if "select dispatch_id, record_json from schedule_dispatches" in normalized:
-            return _NoStaleClaimFetchAllCursor(cursor)
-        return cursor
 
 
 def _recurring_definition(
@@ -872,18 +831,4 @@ def _recurring_definition(
 
 
 def _workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_recurring",
-            "name": "Recurring",
-            "version": "1.0.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "end"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [{"id": "edge_start_end", "from": "start", "to": "end", "label": "next"}],
-    }
+    return linear_workflow('workflow_recurring', 'Recurring', '1.0.0')

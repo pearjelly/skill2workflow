@@ -23,7 +23,57 @@ def _publication_events(control):
     return [event for event in control.list_audit_events() if event.get('type') == 'workflow_published']
 
 
+def check_existing_publication(test, control, replace_body, address):
+    from skill2workflow.artifact_io import MAX_WORKFLOW_ARTIFACT_BYTES
+
+    workflow = _example()
+    endpoint = f"http://{address[0]}:{address[1]}/api/v1/workflow-releases"
+    first = control.publish_workflow(workflow)
+    expected = control.get_workflow(first["workflow_id"], first["version"])
+    events = _publication_events(control)
+    # Older publications can use another JSON layout for exactly the same DSL.
+    replace_body(first, json.dumps(expected, sort_keys=True))
+    test.assertEqual(control.publish_workflow(workflow), first)
+    for kind, body, error in (
+        ("invalid_json", '{"secret-value"', "unavailable"),
+        ("invalid_json", '{"workflow":"secret-value",' + json.dumps(expected)[1:], "unavailable"),
+        ("oversized", " " * (MAX_WORKFLOW_ARTIFACT_BYTES + 1), "unavailable"),
+        ("checksum_mismatch", '{"private":"secret-value"}', "immutable"),
+    ):
+        with test.subTest(issue=kind):
+            replace_body(first, body)
+            test.assertEqual(control.inspect_workflow_artifacts()["summary"][kind], 1)
+            with test.assertRaisesRegex(ValueError, "published workflow artifact"):
+                control.get_workflow(first["workflow_id"], first["version"])
+            with test.assertRaisesRegex(ValueError, error) as refused:
+                control.publish_workflow(workflow)
+            test.assertNotIn("secret-value", str(refused.exception))
+            status, response = _post_json(endpoint, {"workflow": workflow}, token=AUTH_TOKEN)
+            test.assertEqual(status, 409 if error == "immutable" else 400)
+            test.assertNotIn("secret-value", str(response))
+            test.assertEqual(control.inspect_workflow_artifacts()["summary"][kind], 1)
+            test.assertEqual(_publication_events(control), events)
+    replace_body(first, None)
+    test.assertEqual(control.publish_workflow(workflow), first)
+    test.assertEqual(control.get_workflow(first["workflow_id"], first["version"]), expected)
+    test.assertEqual(_publication_events(control), events)
+
+
 class GuardedWorkflowPublicationTests(TestCase):
+    def test_republication_verifies_existing_sqlite_artifact(self):
+        from contextlib import closing
+
+        with TemporaryDirectory() as tmp:
+            config = _service_config(Path(tmp))
+            with closing(LocalControlPlane(config.state_dir)) as control, _runtime(config) as address:
+                def replace_body(record, body):
+                    path = control.state_dir / record["artifact"]
+                    if body is None:
+                        path.unlink()
+                    else:
+                        path.write_text(body, encoding="utf-8")
+                check_existing_publication(self, control, replace_body, address)
+
     def test_ordinary_publication_cannot_confirm_a_receipt_for_another_candidate(self):
         doc = _example()
         receipt = {"schema_version": "skill2workflow-workflow-release-0.1.0", "status": "published",

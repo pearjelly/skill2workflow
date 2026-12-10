@@ -61,7 +61,7 @@ From a source checkout, prefix the command with
 
 The output contract is
 `skill2workflow-workflow-diff-0.1.0`, published at
-[`schemas/workflow-diff-0.1.0.schema.json`](../schemas/workflow-diff-0.1.0.schema.json).
+[`schemas/workflow-diff-0.1.0.schema.json`](reference.md#standalone-json-schemas "workflow-diff-0.1.0.schema.json").
 It contains the two immutable version records (status, checksum, and aliases),
 the changed sections, and added/removed/changed node and edge identifiers. It
 contains no node titles, descriptions, connector URLs, request bodies,
@@ -104,9 +104,7 @@ and `workflow_promoted` audit row are committed by one `BEGIN IMMEDIATE`
 transaction. If two operators review the same current version concurrently,
 exactly one matching promotion can commit; the other observes the new alias
 target and receives the fixed precondition error. A failed transaction leaves
-both the alias registry and the audit chain unchanged. This is the production
-concurrency contract; JSON storage remains the dependency-light local
-evaluation mode and does not provide cross-process transaction coordination.
+both the alias registry and the audit chain unchanged. PostgreSQL replicas serialize the same promotion and audit updates in a workspace transaction.
 
 SQLite promotion reads the target directly and looks up only the records
 holding the selected alias. It does not decode unrelated versions, even

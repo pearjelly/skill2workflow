@@ -1,9 +1,6 @@
 import json
-import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest import TestCase
-from unittest.mock import patch
 
 from skill2workflow.credentials import (
     CredentialResolutionError,
@@ -13,9 +10,13 @@ from skill2workflow.credentials import (
     StaticCredentialProvider,
     load_credential_file,
 )
+from tests.support.file_races import BoundedReadChecks, mutate_on_open
+from tests.support.state import StateWorkspaceTestCase
 
 
-class CredentialTests(TestCase):
+class CredentialTests(BoundedReadChecks, StateWorkspaceTestCase):
+    size_error = f"credential file exceeds {MAX_CREDENTIAL_FILE_BYTES} bytes"
+
     def test_directory_provider_reads_each_value_at_resolution_time(self):
         with TemporaryDirectory() as tmp:
             directory = Path(tmp) / "credentials"
@@ -104,20 +105,7 @@ class CredentialTests(TestCase):
             value.chmod(0o600)
             replacement.chmod(0o600)
             provider = DirectoryCredentialProvider(directory)
-            real_open = os.open
-            replaced = False
-
-            def replace_before_open(path, flags, *args, **kwargs):
-                nonlocal replaced
-                if Path(path) in (value, Path(value.name)) and not replaced:
-                    replaced = True
-                    replacement.replace(value)
-                return real_open(path, flags, *args, **kwargs)
-
-            with patch(
-                "os.open",
-                side_effect=replace_before_open,
-            ):
+            with mutate_on_open(value, lambda: replacement.replace(value), allow_basename=True):
                 with self.assertRaisesRegex(CredentialResolutionError, "not found"):
                     provider.resolve("demo_api_token")
 
@@ -145,17 +133,8 @@ class CredentialTests(TestCase):
         self.assertEqual(provider.resolve("demo_api_token"), "secret-token")
 
     def test_load_credential_file_rejects_oversized_input_before_open(self):
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "credentials.json"
-            path.write_bytes(b"{" + b"x" * MAX_CREDENTIAL_FILE_BYTES)
-
-            with patch("os.open") as open_file:
-                with self.assertRaisesRegex(
-                    ValueError,
-                    f"credential file exceeds {MAX_CREDENTIAL_FILE_BYTES} bytes",
-                ):
-                    load_credential_file(path)
-            open_file.assert_not_called()
+        self.assert_oversize_refused(self.root / "credentials.json", load_credential_file,
+                                     b"{" + b"x" * MAX_CREDENTIAL_FILE_BYTES, self.size_error)
 
     def test_load_credential_file_fails_closed_for_invalid_document_encoding_and_depth(self):
         with TemporaryDirectory() as tmp:
@@ -176,59 +155,13 @@ class CredentialTests(TestCase):
                 load_credential_file(deeply_nested)
 
     def test_load_credential_file_rejects_symlink_and_path_replacement(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            path = root / "credentials.json"
-            outside = root / "outside.json"
-            outside.write_text(
-                json.dumps({"credentials": {"demo_api_token": "outside-secret"}}),
-                encoding="utf-8",
-            )
-            path.symlink_to(outside)
-            with self.assertRaisesRegex(ValueError, "regular non-symlink"):
-                load_credential_file(path)
-
-            path.unlink()
-            path.write_text(
-                json.dumps({"credentials": {"demo_api_token": "first-secret"}}),
-                encoding="utf-8",
-            )
-            replacement = root / "replacement.json"
-            replacement.write_text(
-                json.dumps({"credentials": {"demo_api_token": "replacement-secret"}}),
-                encoding="utf-8",
-            )
-            real_open = os.open
-            replaced = False
-
-            def replace_before_open(open_path, flags, *args, **kwargs):
-                nonlocal replaced
-                if Path(open_path) == path and not replaced:
-                    replaced = True
-                    replacement.replace(path)
-                return real_open(open_path, flags, *args, **kwargs)
-
-            with patch(
-                "os.open",
-                side_effect=replace_before_open,
-            ):
-                with self.assertRaisesRegex(ValueError, "changed while being read"):
-                    load_credential_file(path)
+        contents = tuple(json.dumps({"credentials": {"demo_api_token": value}})
+                         for value in ("outside-secret", "first-secret", "replacement-secret"))
+        self.assert_substitution_refused(self.root / "credentials.json", load_credential_file, contents, "changed while being read")
 
     def test_load_credential_file_rejects_read_growth_past_bound(self):
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "credentials.json"
-            path.write_text("{}", encoding="utf-8")
-
-            with patch(
-                "os.read",
-                return_value=b"x" * (MAX_CREDENTIAL_FILE_BYTES + 1),
-            ):
-                with self.assertRaisesRegex(
-                    ValueError,
-                    f"credential file exceeds {MAX_CREDENTIAL_FILE_BYTES} bytes",
-                ):
-                    load_credential_file(path)
+        self.assert_growth_refused(self.root / "credentials.json", load_credential_file, '{}',
+                                   MAX_CREDENTIAL_FILE_BYTES, self.size_error)
 
     def test_load_credential_file_rejects_invalid_credentials_shape(self):
         cases = [

@@ -40,7 +40,7 @@ groups:
           severity: warning
         annotations:
           summary: skill2workflow business request admission is saturated
-          description: All fixed business-request admission slots have been occupied for five minutes; inspect slow handlers, connector timeouts, and external traffic before increasing capacity.
+          description: At least 16 business requests have been active for five minutes. Inspect slow handlers, connector timeouts and incoming traffic.
 
       - alert: Skill2WorkflowDeadlineSweepBacklog
         expr: >-

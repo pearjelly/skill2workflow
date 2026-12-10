@@ -44,8 +44,8 @@ checks the returned version. Without a selector the current client also accepts 
 
 The current response is versioned as
 `skill2workflow-run-detail-0.2.0` and follows
-[`schemas/run-detail-0.2.0.schema.json`](../schemas/run-detail-0.2.0.schema.json).
-The closed [0.1.0 schema](../schemas/run-detail-0.1.0.schema.json) remains
+[`schemas/run-detail-0.2.0.schema.json`](reference.md#standalone-json-schemas "run-detail-0.2.0.schema.json").
+The closed [0.1.0 schema](reference.md#standalone-json-schemas "run-detail-0.1.0.schema.json") remains
 available; clients accept legacy 0.1.0 services. Version 0.2 adds node/event
 `execution`: `descriptive` means recorded progress only (仅记录); `enforced`
 means a connector or control-flow mechanism ran (已强制执行), including a
@@ -152,7 +152,7 @@ Each page is printed oldest first. If it starts at **#45**, repeat the same
 command with `--before-sequence 45` to read up to **#44**. Use the actual
 number printed. These are per-run event positions, not audit sequence numbers,
 attempt numbers, or time offsets. `--limit` accepts 1–50 (default 25). In
-[JSON](../schemas/run-event-page-0.1.0.schema.json), continue with
+[JSON](reference.md#standalone-json-schemas "run-event-page-0.1.0.schema.json"), continue with
 `window.next_before_sequence`; `null` means there are no earlier positions.
 One command fetches one page. Each page has its **current** run status and
 event total; new events can arrive between reads without moving the earlier
@@ -179,7 +179,7 @@ time waiting for approval; an active execution deadline does not. A node-visit
 limit counts visits instead of time. The adjacent numbered events show
 whether an attempt started or a retry was merely scheduled.
 
-The [explained JSON page](../schemas/run-event-page-0.2.0.schema.json) adds
+The [explained JSON page](reference.md#standalone-json-schemas "run-event-page-0.2.0.schema.json") adds
 `runtime_limit`: the final event number, a fixed code, and `timeout_ms` or
 `visit_limit`. It is `null` if this page does not contain the final failure
 or the saved marker has no recognized, valid limit. This does not rule out a
@@ -282,7 +282,7 @@ If the segment instead ended at a recorded workflow, execution, or node
 deadline, the text trace names the budget from that final event.
 
 Omit `--format text` for [versioned JSON](../schemas/gate-trace-0.1.0.schema.json).
-Both local stores work (use `--storage json` for standalone JSON state).
+Historical standalone JSON run documents can still be inspected read-only with `--storage json`.
 This reads one trusted saved run document, not the audit ledger, live service,
 visual graph, or a provider. It checks an adjacent waiting/decision pair
 for the same node. It does not initialize state, resolve credentials, take a

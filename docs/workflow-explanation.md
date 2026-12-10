@@ -24,7 +24,7 @@ PYTHONPATH=src python3 -m skill2workflow.cli explain \
 
 The JSON result uses the fixed
 `skill2workflow-workflow-explanation-0.1.0` contract in
-[`schemas/workflow-explanation-0.1.0.schema.json`](../schemas/workflow-explanation-0.1.0.schema.json).
+[`schemas/workflow-explanation-0.1.0.schema.json`](reference.md#standalone-json-schemas "workflow-explanation-0.1.0.schema.json").
 The text form is a presentation of the same result and is not an execution
 input.
 
@@ -114,7 +114,7 @@ input mappings, credentials, service policy and provider availability still
 need their own checks.
 
 Omit `--format text` to get the separate
-[node page JSON contract](../schemas/workflow-explanation-page-0.1.0.schema.json).
+[node page JSON contract](reference.md#standalone-json-schemas "workflow-explanation-page-0.1.0.schema.json").
 `next_page` is null on the last page. In each `review_index` group,
 `first_index` is the first match in the workflow and `next_index` is the
 first match **after** this page; either is null when absent. The checksum

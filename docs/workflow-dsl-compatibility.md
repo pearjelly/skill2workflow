@@ -1,12 +1,10 @@
 # Workflow DSL Compatibility
 
-CLI storage selection now defaults to SQLite. Existing JSON workspaces remain
-compatible with explicit `--storage json` on each command. JSON run files are
-not migrated. Selecting SQLite retains the existing one-time JSON registry/audit
-import into an empty control store. Python library defaults and DSL artifacts
-are unchanged.
-SQLite layout upgrades use the separate [state upgrade procedure](upgrade-migration.md);
-changing this CLI default does not convert a JSON workspace.
+CLI and Python runtime entry points default to SQLite. Migrate historical JSON
+workspaces with `state import-json --state-dir SOURCE --output-dir NEW`.
+Versioned split SQLite workspaces use the offline upgrade command. Both
+procedures publish a separate directory and preserve the source. See the
+[state migration guide](upgrade-migration.md).
 
 Checkout demo/pilot/smoke Python imports have moved from `skill2workflow.*` to
 `scripts.skill2workflow_testing.*`. They are contributor tools, excluded from
@@ -837,28 +835,20 @@ Breaking changes require:
 editor export pair. Only this read-only check requires an embedded DSL, a
 matching workflow header,
 matching visible connector configuration, action text and declared node
-timeouts, and consistent links at both ports
-with the same branch counts as the DSL. The editor checks port wiring and
-branch counts before DSL export; a recoverable disconnected-port draft can
-still be saved as Graph JSON. The optional **Reconnect missing ports** action
-only fills absent visual references to links confirmed by explicit source
-edges and transitions. It does not add link rows or modify DSL nodes or
-edges. Ordinary write-back, including
-inheritance for omitted legacy fields, and the Workflow DSL format are
-unchanged. See the [export check example](authoring.md#browser-graph-export).
-Add `--explain-mismatch` to the check for value-free locations and recovery
-guidance on stderr. Its verdict, exit status and successful output are the
-same as the plain check; the flag is not accepted for ordinary write-back.
-The editor can explicitly reconcile a matched visual connector with this
-same DSL write-back result. This changes only the graph draft, not the
-write-back allowlist, assertion behavior, credential handles used at runtime,
-or Workflow DSL schema.
+timeouts, and consistent links at both ports with the same branch counts as
+the DSL. The workspace applies this link check on graph import. If import is
+rejected and the embedded DSL can be opened, **Open embedded DSL** replaces
+the draft with that source. **Keep current draft** preserves your work. Review
+the recovered workflow in **Topology** or **Source** and choose **Save graph**
+to generate fresh wiring. Visual edits from the damaged graph are discarded.
+See the [export check example](authoring.md#browser-graph-export).
 
-The export check also rejects a graph that shows a concrete retry count or
-backoff on a node whose DSL inherits its whole retry policy. Such legacy
-fields still have no effect on ordinary write-back or execution. The editor
-can download a separate graph copy without them, keeping layout, active
-overrides, sparse retry patches and explicit inheritance unchanged.
+Add `--explain-mismatch` to the read-only export check for value-free field
+locations and recovery guidance. Its verdict, exit status and successful output
+match the plain check. Ordinary write-back inherits omitted legacy fields.
+The export check also detects a graph that displays a concrete retry count or
+backoff for a node that inherits its whole retry policy. Opening the saved DSL
+and choosing **Save graph** regenerates the graph with the inherited policy.
 
 For node timeouts, retry fields and changed HTTP request timeouts, ordinary
 write-back also accepts the editor's exact integer text (for example,
@@ -868,7 +858,7 @@ previously accepted integer spellings. The optional export-pair check
 distinguishes a CLI-only node field such as `"1_0"` from a browser-editable
 value. An unchanged legacy HTTP timeout retains its original JSON type.
 
-Visual write-back is allowlisted. The editor may update:
+The legacy graph parameter patch accepts these edits:
 
 - Node title
 - Node description
@@ -885,7 +875,7 @@ action. These are existing CLI write-back fields, not new DSL requirements.
 An untouched missing field stays absent. An existing second text field stays
 independently editable; unknown action kinds gain no new fields.
 
-The editor must not change:
+Ordinary CLI graph write-back preserves these fields:
 
 - Workflow node ids
 - Edge topology
@@ -895,28 +885,23 @@ The editor must not change:
 - Policy semantics
 - Connector id or kind
 
-For an edge whose label is absent or is not `success`, `failure`, or
-`fallback`, visualization and write-back use the existing transition target
-to select its graph output: fallback first, then failure, then success. This
-also defines the visual choice when multiple transitions share a target.
-The original edge and label remain unchanged in the Workflow DSL; graph
-topology changes are still rejected. Runtime routing is unchanged.
-The visual layer also accepts existing failure branches to recovery nodes and
-success branches to failure terminals when declared in the DSL. Terminal
-nodes still cannot have outgoing edges, and visual edits do not rewrite routes.
+The visual projection maps an explicitly named output to the matching port.
+DSL 0.3 also recognizes `next` as the success port. Older exports sometimes
+used `next` for failure or fallback edges. For these and unlabeled connections,
+the projection matches the destination, preferring fallback, then failure,
+then success when they share a target. The CLI retains the original edge
+metadata. **Topology** edits create a new DSL revision and preserve each
+condition when several edges share an output.
 
 Write-back rejects an explicitly declared graph node type or `node_type`
 that contradicts the source node's DSL type. Legacy graph nodes that omit
 either or both type fields remain accepted by the CLI. This is a graph
 write-back safety check, not a change to Workflow DSL or run semantics;
 existing graphs with explicit conflicts need their types corrected.
-The editor also refuses DSL checks and export when its visual connector
-identity differs from the embedded source. CLI write-back retains its existing
-compatibility behavior for omitted or null graph connector metadata: it makes
-no connector edit and keeps the source binding.
-If an HTTP request in the visual graph omits fields present in the source,
-the editor requires repair or regeneration before checking or saving DSL;
-CLI write-back continues to preserve omitted source request fields.
+Graph import rejects an explicitly changed connector identity. A graph that
+omits a legacy connector or an HTTP request field inherits it from the embedded
+DSL. The separate export-pair check also compares the visible connector fields,
+so regenerate a sparse graph from its saved DSL before sharing the pair.
 Unchanged legacy `method`, `url` and `headers` fields retain their JSON types.
 A changed graph field must supply a string for method or URL, or an object
 for headers. A new null is not the same as an omitted field. Previously some

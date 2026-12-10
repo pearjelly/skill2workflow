@@ -1,19 +1,18 @@
 """Value-free handoffs and reviewed decisions for standalone local Bundle runs."""
 
 import os
-import re
 import sqlite3
 import stat
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from uuid import uuid4
 
+from ._gate_evidence import TERMINAL_EVENTS, gate_decision
 from ._json_values import encode_finite_json
 from .executor import LocalExecutor
+from .ops.bundle import BUNDLE_RUN_SUMMARY_SCHEMA_VERSION, BundleEvidence, BundleRunSummary
 from .storage import ExecutionFencedError, MAX_EXPECTED_WAITING_SEQUENCE, read_existing_run_state
 
-
-BUNDLE_RUN_SUMMARY_SCHEMA_VERSION = "skill2workflow-workflow-bundle-summary-0.1.0"
 
 
 class BundleDecisionInterrupted(KeyboardInterrupt):
@@ -31,34 +30,17 @@ def bundle_run_summary(state: dict) -> dict:
     bundle_run = context.get("bundle_run") if isinstance(context, dict) else None
     events = state.get("events")
     node_results = state.get("node_results")
-    identity = {key: state.get(key) for key in
-                ("run_id", "workflow_id", "workflow_version", "status", "current_node")}
-    if (not all(isinstance(value, str) and value for value in identity.values())
-            or identity["status"] not in {
-                "created", "running", "waiting", "completed", "failed", "cancelled", "interrupted"
-            }
-            or not isinstance(events, list) or not isinstance(node_results, dict)):
-        raise ValueError("bundle run summary metadata is unavailable")
-    if (not isinstance(bundle_run, dict) or bundle_run.get("bundle_verified") is not True
-            or not isinstance(bundle_run.get("side_effects_authorized"), bool)
-            or not isinstance(bundle_run.get("bundle_sha256"), str)
-            or not re.fullmatch(r"[0-9a-f]{64}", bundle_run["bundle_sha256"])):
+    if not isinstance(events, list) or not isinstance(node_results, dict) or not isinstance(bundle_run, dict):
         raise ValueError("bundle run summary metadata is unavailable")
     try:
-        for value in identity.values():
-            value.encode("utf-8")
-    except UnicodeError:
+        return BundleRunSummary.model_validate({
+            "schema_version": BUNDLE_RUN_SUMMARY_SCHEMA_VERSION,
+            **{key: state.get(key) for key in ("run_id", "workflow_id", "workflow_version", "status", "current_node")},
+            "event_count": len(events), "node_result_count": len(node_results),
+            "bundle_run": {key: bundle_run.get(key) for key in BundleEvidence.model_fields},
+        }).model_dump()
+    except ValueError:
         raise ValueError("bundle run summary metadata is unavailable") from None
-    return {
-        "schema_version": BUNDLE_RUN_SUMMARY_SCHEMA_VERSION,
-        **identity,
-        "event_count": len(events),
-        "node_result_count": len(node_results),
-        "bundle_run": {
-            key: bundle_run[key]
-            for key in ("bundle_verified", "side_effects_authorized", "bundle_sha256")
-        },
-    }
 
 
 @contextmanager
@@ -195,10 +177,8 @@ def _recorded_gate_decision(state, review):
     if sequence >= len(events):
         return None
     waiting, decision = events[sequence - 1], events[sequence]
-    if (not isinstance(waiting, dict) or waiting.get("type") != "human_gate_waiting"
-            or not isinstance(decision, dict) or decision.get("type") != "human_gate_resumed"
-            or waiting.get("node_id") != node or decision.get("node_id") != node
-            or type(decision.get("approved")) is not bool or not _is_saved_human_gate(state, node)):
+    choice = gate_decision(waiting, decision, node)
+    if choice is None or not _is_saved_human_gate(state, node):
         return None
 
     # A later summary has a different node-result count. Reconstruct the count
@@ -208,14 +188,14 @@ def _recorded_gate_decision(state, review):
         event = events[index]
         if not isinstance(event, dict) or not isinstance(event.get("type"), str):
             return None
-        if event["type"] in {"run_completed", "run_failed", "run_cancelled", "run_interrupted"}:
+        if event["type"] in TERMINAL_EVENTS:
             return None
         if event["type"] in {"node_completed", "node_failed", "human_gate_resumed"}:
             result_node = event.get("node_id")
             if not isinstance(result_node, str) or result_node not in state["node_results"]:
                 return None
             results.add(result_node)
-    return decision["approved"] if len(results) == review["node_result_count"] else None
+    return choice if len(results) == review["node_result_count"] else None
 
 
 def read_reviewed_bundle_outcome(state_dir, storage, run_id, review, *, approved):

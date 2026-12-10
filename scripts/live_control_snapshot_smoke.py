@@ -5,13 +5,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import socket
-import subprocess
 import sys
-import time
 import urllib.error
-import urllib.request
 from pathlib import Path
 
 
@@ -20,9 +15,17 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+if not __package__:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.skill2workflow_testing.service import (
+    collect_service_output, linear_workflow, service_credentials, write_config, request_text, run_source_cli,
+    available_port as _available_port,
+    start_service,
+    wait_until_ready as _wait_until_ready,
+)
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.dashboard import SNAPSHOT_SCHEMA_VERSION
-from skill2workflow.service import SERVICE_SCHEMA_VERSION
 
 
 AUTH_TOKEN = "live-snapshot-smoke-token-0123456789abcdef"
@@ -36,65 +39,24 @@ def main(argv=None) -> int:
     work_dir = args.work_dir.resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
     state_dir = work_dir / "state"
-    credential_dir = work_dir / "credentials"
-    credential_dir.mkdir(exist_ok=True)
-    credential_dir.chmod(0o700)
-    token_file = work_dir / "ingress.token"
-    token_file.write_text(AUTH_TOKEN, encoding="utf-8")
-    token_file.chmod(0o600)
+    token_file, credential_dir = service_credentials(work_dir, AUTH_TOKEN, exist_ok=True)
     snapshot_file = work_dir / "live-snapshot.json"
     port = _available_port()
-    config_path = work_dir / "service.json"
-    config_path.write_text(
-        json.dumps(
-            {
-                "schema_version": SERVICE_SCHEMA_VERSION,
-                "service": {"host": "127.0.0.1", "port": port},
-                "runtime": {"state_dir": str(state_dir), "storage": "sqlite"},
-                "auth": {
-                    "provider": "bearer_token_file",
-                    "token_file": str(token_file),
-                },
-                "credentials": {
-                    "provider": "directory",
-                    "directory": str(credential_dir),
-                },
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+    config_path = write_config(work_dir / "service.json", state_dir, token_file, credential_dir, port, owner_only=False)
     control = LocalControlPlane(state_dir, storage="sqlite")
     control.publish_workflow(_workflow())
     control.run_published_workflow(PRIVATE_WORKFLOW_ID, "0.1.0")
     audit_count_before = len(control.list_audit_events())
 
-    process = _start_service(config_path)
-    stdout = stderr = ""
+    process = start_service(config_path, capture_stdout=True)
     try:
         _wait_until_ready(port, process)
         denied_status, _ = _request(
             f"http://127.0.0.1:{port}/api/v1/control-snapshot"
         )
-        client = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "skill2workflow.cli",
-                "control-snapshot",
-                "--service-url",
-                f"http://127.0.0.1:{port}",
-                "--auth-token-file",
-                str(token_file),
-                "--output",
-                str(snapshot_file),
-            ],
-            cwd=str(ROOT),
-            env=_environment(),
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=5,
+        client = run_source_cli(
+            "control-snapshot", "--service-url", f"http://127.0.0.1:{port}",
+            "--auth-token-file", token_file, "--output", snapshot_file, timeout=5,
         )
         snapshot = json.loads(snapshot_file.read_text(encoding="utf-8"))
         metrics_status, metrics = _request(
@@ -102,14 +64,7 @@ def main(argv=None) -> int:
             token=AUTH_TOKEN,
         )
     finally:
-        if process.poll() is None:
-            process.terminate()
-        try:
-            stdout, stderr = process.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            stdout, stderr = process.communicate(timeout=5)
-            raise RuntimeError("service did not stop after SIGTERM") from None
+        stdout, stderr = collect_service_output(process)
 
     audit_count_after = len(
         LocalControlPlane(state_dir, storage="sqlite").list_audit_events()
@@ -161,85 +116,15 @@ def main(argv=None) -> int:
     return 0 if evidence["status"] == "passed" else 1
 
 
-def _start_service(config_path: Path):
-    return subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "skill2workflow.cli",
-            "service",
-            "--config",
-            str(config_path),
-        ],
-        cwd=str(ROOT),
-        env=_environment(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-
-
-def _environment():
-    environment = dict(os.environ)
-    environment["PYTHONPATH"] = str(SRC) + (
-        os.pathsep + environment["PYTHONPATH"]
-        if environment.get("PYTHONPATH")
-        else ""
-    )
-    return environment
-
-
-def _wait_until_ready(port: int, process) -> None:
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            raise RuntimeError("service stopped before readiness")
-        status, payload = _request(f"http://127.0.0.1:{port}/readyz")
-        if status == 200 and json.loads(payload).get("status") == "ready":
-            return
-        time.sleep(0.05)
-    raise RuntimeError("service readiness timed out")
-
-
 def _request(url: str, token=None):
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    request = urllib.request.Request(url, headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(request, timeout=2) as response:
-            return response.status, response.read().decode("utf-8")
-    except urllib.error.HTTPError as error:
-        try:
-            return error.code, error.read().decode("utf-8")
-        finally:
-            error.close()
+        return request_text(url, token)
     except urllib.error.URLError:
         return 0, ""
 
 
-def _available_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 def _workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": PRIVATE_WORKFLOW_ID,
-            "name": "Private live snapshot workflow",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "end"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "edge_start_end", "from": "start", "to": "end", "label": "next"}
-        ],
-    }
+    return linear_workflow(PRIVATE_WORKFLOW_ID, "Private live snapshot workflow")
 
 
 if __name__ == "__main__":

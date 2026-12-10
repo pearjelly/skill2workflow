@@ -15,6 +15,28 @@ from scripts.production_baseline_smoke import (
 
 
 class ProductionBaselineSmokeTests(TestCase):
+    def test_parallel_release_runs_units_alongside_the_ordered_smokes(self):
+        from threading import Event
+        with TemporaryDirectory() as temp:
+            work = Path(temp).resolve() / "baseline"
+            suite = _suite(work)
+            names = {tuple(command): name for name, command, _ in suite}
+            smoke_started = Event()
+            unit_started = Event()
+            smokes = []
+            def runner(command, cwd):
+                name = names[tuple(command)]
+                if name == "unit_tests":
+                    unit_started.set()
+                    return 0 if smoke_started.wait(3) else 1
+                smokes.append(name)
+                smoke_started.set()
+                return 0 if unit_started.wait(3) else 1
+            report = run_baseline(work, command_runner=runner, parallel=True)
+            self.assertEqual(report["status"], "passed")
+            self.assertEqual(smokes, [name for name, _, _ in suite[1:]])
+            self.assertEqual([row["name"] for row in report["checks"]], [name for name, _, _ in suite])
+
     def test_private_unit_diagnostics_are_opt_in_and_documented_without_redaction_claim(self):
         root = Path(__file__).resolve().parents[1]
         guide = (root / 'docs/production-baseline-evidence.md').read_text(encoding='utf-8')

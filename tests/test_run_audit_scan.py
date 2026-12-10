@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
+import skill2workflow
 from skill2workflow import service_client
 from skill2workflow.control_plane import LocalControlPlane
 from tests.test_approval_review import _invoke
@@ -146,7 +147,7 @@ class RunAuditScanTests(TestCase):
                 argv = _command(f'http://{host}:{port}', config.auth_token_file) + ['--max-items', '1']
                 command = [sys.executable, '-I', '-c', 'import sys; sys.path.insert(0, sys.argv.pop(1)); '
                            'from skill2workflow.cli import main; raise SystemExit(main())',
-                           str(Path(service_client.__file__).resolve().parents[1]), *argv]
+                           str(Path(skill2workflow.__file__).resolve().parents[1]), *argv]
                 with patch.object(LocalControlPlane, 'inspect_run_audit_page', new=hold_second):
                     try:
                         with subprocess.Popen(command, cwd=tmp, stdout=subprocess.PIPE,

@@ -11,6 +11,7 @@ from unittest.mock import patch
 from skill2workflow import schedules
 from skill2workflow.schedules import LocalScheduleRunner, RecurringScheduleDispatcher, SchedulerLeaseError
 from skill2workflow.service import ServiceScheduleLoop
+from tests.support.lease_races import trace_writer
 from tests.test_recurring_schedules import _recurring_definition
 
 
@@ -26,24 +27,41 @@ class SchedulerTransactionClockTests(TestCase):
             worker_id = threading.get_ident()
             return operation()
 
-        @contextmanager
-        def observed():
-            with original() as connection:
-                if threading.get_ident() == worker_id:
-                    def trace(sql):
-                        statement = sql.lower().strip()
-                        if statement == "begin immediate" or statement.startswith("update scheduler_leases"):
-                            entered.set()
-                    connection.set_trace_callback(trace)
-                yield connection
-
-        with ThreadPoolExecutor(max_workers=1) as pool, patch.object(store, "_connection", side_effect=observed):
+        with ThreadPoolExecutor(max_workers=1) as pool, trace_writer(store, "_connection", lambda: worker_id, entered, renewal=True):
             with original() as connection:
                 connection.execute("begin immediate")
                 future = pool.submit(run)
                 self.assertTrue(entered.wait(3), "scheduler did not reach the contended SQLite writer")
                 during_wait(connection)
             return future.result(timeout=5)
+
+    def test_takeover_renews_only_between_full_progressing_batches(self):
+        from contextlib import ExitStack
+        with TemporaryDirectory() as tmp, ExitStack() as stack:
+            loop = ServiceScheduleLoop(Path(tmp))
+            dispatcher = loop.dispatcher
+            stack.callback(dispatcher.control_plane.close)
+            stack.callback(dispatcher.store._connections.close)
+            self.assertTrue(dispatcher.try_acquire())
+            trace = []
+            def batch(label, values):
+                results = iter(values)
+                def invoke(**options):
+                    trace.append((label, options.get("after_run_id")))
+                    return next(results)
+                return invoke
+            stack.enter_context(patch("skill2workflow.service.MAX_SERVICE_SCHEDULER_BATCH", 1))
+            for owner, name, operation in (
+                (dispatcher, "recover_stale_claims", batch("claims", [1, 0])),
+                (dispatcher.control_plane, "recover_interrupted_runs_batch", batch("runs", [([], 1), ([], 0)])),
+                (dispatcher.control_plane, "reconcile_interrupted_run_audits_batch", batch("audit", [(0, 1, "r"), (0, 1, "r")])),
+                (dispatcher, "renew", batch("renew", [True] * 3)),
+                (loop, "_sweep_workflow_deadlines", batch("deadline", [None])),
+            ):
+                stack.enter_context(patch.object(owner, name, side_effect=operation))
+            loop._recover_after_acquire()
+            self.assertEqual(trace, [(name, None) for name in ("claims", "renew", "claims", "runs", "renew", "runs")]
+                             + [("audit", ""), ("renew", None), ("audit", "r"), ("deadline", None)])
 
     def test_heartbeat_cannot_renew_a_lease_that_expires_while_waiting(self):
         with TemporaryDirectory() as tmp:
@@ -145,7 +163,7 @@ class SchedulerTransactionClockTests(TestCase):
                         clock[0] = 1010.0
 
                 with patch("skill2workflow.schedules.time.time", side_effect=lambda clock=clock: clock[0]), patch.object(
-                    scheduler._dispatch_stop, "wait", side_effect=lambda _, scheduler=scheduler: scheduler._dispatch_stop.set(),
+                    scheduler.dispatcher.store.changed, "wait", side_effect=lambda _, scheduler=scheduler: scheduler._dispatch_stop.set(),
                 ), patch.object(dispatcher.control_plane, "trigger_workflow") as trigger:
                     self._wait_on_scheduler_writer(scheduler, scheduler._dispatch, invalidate)
                     trigger.assert_not_called()

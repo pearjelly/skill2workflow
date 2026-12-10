@@ -38,6 +38,44 @@ class DiagnosticContractTests(TestCase):
             self.assertEqual(control.list_workflows(), [])
             self.assertEqual(workflow, original)
 
+    def test_legacy_diagnostics_distinguish_a_missing_node_from_a_malformed_edge(self):
+        source = Path(__file__).resolve().parents[1] / "examples/workflows/approval-flow.workflow.json"
+        workflow = json.loads(source.read_bytes())
+        workflow["edges"][0]["to"] = "missing_target"
+        for legacy in (False, True):
+            errors = validate_workflow_structured(workflow, legacy_diagnostics=legacy)
+            self.assertEqual([issue["code"] for issue in errors], ["edge_target_missing", "transition_edge_missing"])
+            edge = errors[0]
+            self.assertEqual(edge["path"], ["edges", 0, "to"])
+            self.assertEqual(edge["message"], f"{workflow['edges'][0]['id']}.to references missing node missing_target")
+        workflow["edges"][0]["to"] = []
+        errors = validate_workflow_structured(workflow, legacy_diagnostics=True)
+        self.assertEqual(errors, [{"code": "edge_target_invalid", "path": ["edges", 0, "to"],
+                                   "message": "edge.to must be a non-empty string", "severity": "error"}])
+
+    def test_legacy_metadata_and_graph_shape_findings_keep_the_published_order(self):
+        source = Path(__file__).resolve().parents[1] / "examples/workflows/approval-flow.workflow.json"
+        workflow = json.loads(source.read_bytes())
+        workflow["workflow"]["status"] = ""
+        workflow["state_schema"] = False
+        workflow["nodes"][0]["title"] = None
+        workflow["edges"][0]["to"] = ""
+        errors = validate_workflow_structured(workflow, legacy_diagnostics=True)
+        self.assertEqual([(e["code"], e["path"]) for e in errors], [
+            ("workflow_metadata_invalid", ["workflow", "status"]), ("edge_target_invalid", ["edges", 0, "to"]),
+            ("workflow_field_invalid", ["state_schema"]), ("node_title_invalid", ["nodes", 0, "title"]),
+        ])
+
+    def test_legacy_binding_credentials_are_reported_before_request_fields(self):
+        source = Path(__file__).resolve().parents[1] / "examples/workflows/http-connector.workflow.json"
+        workflow = json.loads(source.read_bytes())
+        index = next(i for i, node in enumerate(workflow["nodes"]) if node.get("connector", {}).get("id") == "http")
+        binding = workflow["nodes"][index]["connector"]
+        binding["credentials"] = False
+        binding["request"]["url"] = 0
+        errors = validate_workflow_structured(workflow, legacy_diagnostics=True)
+        self.assertEqual([e["path"][3:] for e in errors], [["credentials"], ["request", "url"]])
+
     def test_newer_http_errors_still_appear_with_legacy_metadata_codes(self):
         source = Path(__file__).resolve().parents[1] / "examples/workflows/http-connector.workflow.json"
         workflow = json.loads(source.read_bytes())

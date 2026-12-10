@@ -1,8 +1,12 @@
+import io
+import json
 import os
 import stat
 import subprocess
 import sys
 import tempfile
+from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
 from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
@@ -11,11 +15,53 @@ from scripts import package_smoke
 from scripts.skill2workflow_testing import quickstart_smoke
 from scripts.skill2workflow_testing import _smoke_workspace as guard
 
+from tests.support.smoke_workspace import assert_unmarked_cli, linked_workspace
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class SmokeWorkspaceRegressionTests(TestCase):
+    def test_service_boundary_evidence_preserves_bytes_and_records_failed_cycles(self):
+        from scripts import service_boundary_smoke as drill
+        from skill2workflow.control_plane import LocalControlPlane
+        from skill2workflow.service import load_service_config
+
+        def cycle(work, exit_code, config_path, port, key):
+            config = load_service_config(config_path)
+            self.assertEqual((config.host, config.port), ('127.0.0.1', port))
+            self.assertEqual(config.state_dir, work.resolve() / 'state')
+            self.assertEqual(config.auth_token_file.read_text(), drill.AUTH_TOKEN)
+            control = LocalControlPlane(config.state_dir, storage='sqlite')
+            run = control.run_published_workflow('workflow_service_boundary', '0.1.0')
+            return run, exit_code
+
+        with tempfile.TemporaryDirectory() as temporary:
+            for exit_code in (0, 1):
+                work = Path(temporary) / f'cycle-{exit_code}'
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with self.subTest(exit_code=exit_code), patch.object(
+                    drill, '_service_cycle', side_effect=partial(cycle, work, exit_code),
+                ) as send:
+                    with redirect_stdout(stdout), redirect_stderr(stderr):
+                        self.assertEqual(drill.main(['--work-dir', str(work)]), exit_code)
+                    self.assertEqual([call.args[-1] for call in send.call_args_list], ['restart-cycle-1', 'restart-cycle-2'])
+                    receipt = {
+                        'schema_version': 'skill2workflow-service-boundary-evidence-0.1.0',
+                        'status': 'passed' if exit_code == 0 else 'failed',
+                        'checks': {'health': True, 'readiness': True, 'graceful_sigterm': exit_code == 0,
+                                   'sqlite_restart_continuity': True},
+                        'cycles': 2, 'persisted_run_count': 2,
+                    }
+                    artifact = work / 'service-boundary-smoke.json'
+                    expected = json.dumps(receipt, indent=2)
+                    self.assertEqual(artifact.read_bytes(), expected.encode())
+                    self.assertEqual(stdout.getvalue(), expected + '\n')
+                    self.assertEqual(stderr.getvalue(), '')
+                    reference = work / 'reference'
+                    reference.touch()
+                    self.assertEqual(stat.S_IMODE(artifact.stat().st_mode), stat.S_IMODE(reference.stat().st_mode))
+
     def test_existing_unmarked_data_is_never_reset(self):
         with tempfile.TemporaryDirectory() as temporary:
             work = Path(temporary) / 'private-path-canary'
@@ -39,16 +85,7 @@ class SmokeWorkspaceRegressionTests(TestCase):
                     remove.assert_not_called()
 
     def test_quickstart_does_not_resolve_away_a_symlink_before_admission(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            target = Path(temporary) / 'private-target-canary'
-            target.mkdir()
-            artifact = target / 'unrelated-data'
-            artifact.write_text('keep')
-            link = Path(temporary) / 'work'
-            try:
-                link.symlink_to(target, target_is_directory=True)
-            except (NotImplementedError, OSError):
-                self.skipTest('symlinks unavailable')
+        with linked_workspace(self, target_name="private-target-canary") as (link, artifact):
             for reset in (True, False):
                 with self.subTest(reset=reset), \
                      patch.object(quickstart_smoke, '_package_process_groups_available', return_value=True), \
@@ -61,15 +98,7 @@ class SmokeWorkspaceRegressionTests(TestCase):
                 self.assertEqual(artifact.read_text(), 'keep')
 
     def test_package_does_not_resolve_away_a_symlink_before_admission(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            target = Path(temporary) / 'target'
-            target.mkdir()
-            (target / 'unrelated-data').write_text('keep')
-            link = Path(temporary) / 'work'
-            try:
-                link.symlink_to(target, target_is_directory=True)
-            except (NotImplementedError, OSError):
-                self.skipTest('symlinks unavailable')
+        with linked_workspace(self) as (link, artifact):
             for reset in (True, False):
                 with self.subTest(reset=reset), patch('shutil.rmtree') as remove, \
                      patch.object(package_smoke.venv, 'EnvBuilder', side_effect=RuntimeError('must not build')) as build:
@@ -77,7 +106,7 @@ class SmokeWorkspaceRegressionTests(TestCase):
                         package_smoke.run_package_smoke(ROOT, link, reset=reset)
                 remove.assert_not_called()
                 build.assert_not_called()
-                self.assertEqual((target / 'unrelated-data').read_text(), 'keep')
+                self.assertEqual(artifact.read_text(), 'keep')
 
     def test_no_reset_does_not_bypass_unmarked_directory_admission(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -197,19 +226,4 @@ class SmokeWorkspaceRegressionTests(TestCase):
         self.assertEqual(result.stdout.strip(), '[]')
 
     def test_script_refusals_are_concise_and_leave_unmarked_data_untouched(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            work = Path(temporary) / 'private-path-canary'
-            work.mkdir()
-            (work / 'unrelated-data').write_text('private-value-canary')
-            for script in ('package_smoke.py', 'quickstart_smoke.py'):
-                for extra in ([], ['--no-reset']):
-                    with self.subTest(script=script, extra=extra):
-                        result = subprocess.run([sys.executable, str(ROOT / 'scripts' / script),
-                                                 '--work-dir', str(work)] + extra,
-                                                capture_output=True, text=True, timeout=10)
-                        self.assertEqual(result.returncode, 1)
-                        self.assertEqual(result.stdout, '')
-                        self.assertNotIn('Traceback', result.stderr)
-                        self.assertNotIn('private-path-canary', result.stderr)
-                        self.assertNotIn('private-value-canary', result.stderr)
-            self.assertEqual((work / 'unrelated-data').read_text(), 'private-value-canary')
+        assert_unmarked_cli(self, ('package_smoke.py', 'quickstart_smoke.py'))

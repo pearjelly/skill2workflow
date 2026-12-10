@@ -6,6 +6,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow.preflight import build_workflow_preflight
+from tests.support.review import HTTP_CREDENTIALS, HTTP_SEND, no_calls
 from tests.test_ui_draft_preflight import post, workflow
 
 
@@ -15,8 +16,7 @@ class EditorHttpMappingTests(TestCase):
         supplied = {'record_id': 'example', 'title': 'Example request'}
         target = next(node for node in draft['nodes'] if node.get('connector', {}).get('id') == 'http')
         original = target['connector'].pop('request')
-        with patch('skill2workflow.connectors._open_http_request') as transport, \
-             patch('skill2workflow.connectors._apply_http_credentials') as credentials:
+        with no_calls(HTTP_SEND, HTTP_CREDENTIALS):
             for configured in (False, True):
                 if configured:
                     target['connector']['request'] = original
@@ -30,8 +30,6 @@ class EditorHttpMappingTests(TestCase):
                 self.assertIn({'node_id': target['id'], 'status': 'configured' if configured else 'missing_request'},
                               report['http_requests'])
                 self.assertEqual(draft, before)
-            transport.assert_not_called()
-            credentials.assert_not_called()
 
     def test_opt_in_checks_block_runtime_mapping_failures_without_effects(self):
         cases = [
@@ -56,9 +54,8 @@ class EditorHttpMappingTests(TestCase):
                     node['connector'] = {'id': 'manual', 'kind': 'manual'}
             before = copy.deepcopy((draft, supplied))
             self.assertTrue(build_workflow_preflight(draft, supplied, input_present=True)['ready'])
-            with self.subTest(code=code), patch('skill2workflow.connectors._open_http_request') as transport, \
-                 patch('skill2workflow.connectors._apply_http_credentials') as credentials, \
-                 patch('skill2workflow.ui.read_service_bearer_token') as token:
+            with self.subTest(code=code), \
+                    no_calls(HTTP_SEND, HTTP_CREDENTIALS, 'skill2workflow.ui.read_service_bearer_token'):
                 status, headers, raw = post({'workflow': draft, 'input': supplied, 'report_version': '0.2.0'})
                 self.assertEqual(status, 200)
                 self.assertEqual(headers['Cache-Control'], 'no-store')
@@ -67,9 +64,6 @@ class EditorHttpMappingTests(TestCase):
                 self.assertFalse(report['ready'])
                 self.assertEqual({issue['code'] for issue in report['issues']}, {code})
                 self.assertNotIn(b'private-value-canary', raw)
-                transport.assert_not_called()
-                credentials.assert_not_called()
-                token.assert_not_called()
             self.assertEqual((draft, supplied), before)
 
     def test_detailed_valid_input_and_default_report_remain_compatible(self):

@@ -5,14 +5,14 @@ import os
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from tests.support.bundles import start_reviewed_bundle
 from skill2workflow.approval_review import APPROVAL_OUTCOME_SCHEMA_VERSION
-from skill2workflow.bundles import create_workflow_bundle
 from skill2workflow import bundle_runs
 from skill2workflow.storage import SqliteRunStore
 from skill2workflow.compiler import compile_ir_to_workflow
@@ -22,28 +22,21 @@ from tests.test_quickstart_approval_preconditions import TWO_GATES
 
 
 class ReviewedBundleResumeTests(TestCase):
-    def start(self, root, storage, workflow=None):
-        bundle = root / "two-gates.s2w"
-        create_workflow_bundle(workflow or compile_ir_to_workflow(parse_skill_text(TWO_GATES)), bundle)
-        payload = root / "input.json"
-        payload.write_text('{"review": "private-handoff-canary"}', encoding="utf-8")
-        args = ["--state-dir", str(root / "state"), "--storage", storage]
-        code, out, err = _invoke(["bundle-run", str(bundle), *args, "--input", str(payload), "--summary"])
-        self.assertEqual((code, err), (0, ""))
-        bundle.unlink()  # A decision on saved state does not reopen the source.
-        review = root / "review.json"
-        review.write_text(out, encoding="utf-8")
-        return json.loads(out), ["--reviewed-bundle-summary", str(review)], args
+    @contextmanager
+    def waiting_bundle(self, storage, workflow=None):
+        workflow = workflow or compile_ir_to_workflow(parse_skill_text(TWO_GATES))
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            result = start_reviewed_bundle(self, root, storage, workflow, {"review": "private-handoff-canary"})
+            yield (root, *result)
 
     def test_review_is_single_gate_for_both_decisions_and_backends(self):
         for storage in ("json", "sqlite"):
-            with self.subTest(storage=storage), TemporaryDirectory() as tmp:
-                first, review, args = self.start(Path(tmp), storage)
+            with self.subTest(storage=storage), self.waiting_bundle(storage) as (root, first, review, args):
                 run = first["run_id"]
                 decide = ["resume", run, *args, *review]
                 show = ["show", run, *args, "--bundle-summary"]
-                code, out, err = _invoke(decide)
-                self.assertEqual((code, err), (0, ""))
+                out = _invoke(decide).checked_stdout(self)
                 self.assertNotIn("private-handoff-canary", out)
                 next_gate = json.loads(out)
                 self.assertEqual(_invoke(show), (0, out, ""))
@@ -60,8 +53,7 @@ class ReviewedBundleResumeTests(TestCase):
                         connectors.assert_not_called()
                     self.assertEqual(_invoke(show), (0, out, ""))
                 Path(review[1]).write_text(json.dumps(next_gate, sort_keys=True), encoding="utf-8")
-                code, final, err = _invoke(decide + ["--reject"])
-                self.assertEqual((code, err), (0, ""))
+                final = _invoke(decide + ["--reject"]).checked_stdout(self)
                 self.assertEqual(json.loads(final)["status"], "failed")
                 self.assertEqual(_invoke(show), (0, final, ""))
                 self.assertEqual(_invoke(decide)[0], 1)
@@ -71,9 +63,7 @@ class ReviewedBundleResumeTests(TestCase):
 
     def test_outcome_only_uses_the_original_gate_even_after_a_later_opposite_decision(self):
         for storage in ("json", "sqlite"):
-            with self.subTest(storage=storage), TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                first, review, args = self.start(root, storage)
+            with self.subTest(storage=storage), self.waiting_bundle(storage) as (root, first, review, args):
                 run = first["run_id"]
                 decide = ["resume", run, *args, *review]
 
@@ -96,8 +86,7 @@ class ReviewedBundleResumeTests(TestCase):
 
                 lookup(decide, first["event_count"], None, "unconfirmed")
                 self.assertFalse((root / "state" / ".bundle-decision.lock").exists())
-                code, out, err = _invoke(decide)
-                self.assertEqual((code, err), (0, ""))
+                out = _invoke(decide).checked_stdout(self)
                 second = json.loads(out)
                 next_review = root / "next-gate.json"
                 next_review.write_text(out, encoding="utf-8")
@@ -111,32 +100,28 @@ class ReviewedBundleResumeTests(TestCase):
                 self.assertEqual(_invoke(show), before)
 
     def test_outcome_never_uses_an_unrelated_event_or_later_matching_pair(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            first, review, args = self.start(root, "json")
+        with self.waiting_bundle("json") as (root, first, review, args):
             decide = ["resume", first["run_id"], *args, *review]
             self.assertEqual(_invoke(decide)[0], 0)
-            path = root / "state" / "runs" / (first["run_id"] + ".json")
-            state = json.loads(path.read_bytes())
+            store = SqliteRunStore(root / "state")
+            state = store.load(first["run_id"])
             seq = first["event_count"]
             prefix, decision = state["events"][:seq], state["events"][seq]
-            for events in (prefix[:-1], prefix,
+            for index, events in enumerate((prefix[:-1], prefix,
                            [*prefix, {"type": "note"}, prefix[-1], decision],
                            [*prefix, {**decision, "approved": "true"}],
                            [*prefix, {**decision, "node_id": "other_gate"}],
-                           [*prefix[:-1], {**prefix[-1], "node_id": "other_gate"}, decision]):
-                with self.subTest(events=len(events)):
-                    path.write_text(json.dumps({**state, "events": events}), encoding="utf-8")
-                    code, out, err = _invoke(decide + ["--outcome-only"])
-                    self.assertEqual((code, err), (1, ""))
-                    report = json.loads(out)
+                           [*prefix[:-1], {**prefix[-1], "node_id": "other_gate"}, decision])):
+                with self.subTest(case=index, events=len(events)):
+                    fixture = root / f"history-{index}"
+                    SqliteRunStore(fixture).save({**state, "events": events})
+                    report = json.loads(_invoke(["resume", first["run_id"], "--state-dir", str(fixture),
+                                              "--storage", "json", *review, "--outcome-only"]).checked_stdout(self, status=1))
                     self.assertEqual((report["status"], report["recorded_approved"], report["decision_event_sequence"]),
                                      ("unconfirmed", None, None))
 
     def test_outcome_rejects_wrong_bundle_and_malformed_review_without_creating_state(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            first, review, args = self.start(root, "json")
+        with self.waiting_bundle("json") as (root, first, review, args):
             query = ["resume", first["run_id"], *review, "--outcome-only"]
             missing = root / "absent"
             for choice in (None, 0, 1, "false"):
@@ -161,8 +146,7 @@ class ReviewedBundleResumeTests(TestCase):
             self.assertFalse(missing.exists())
 
     def test_interrupted_decision_points_to_read_only_lookup_with_the_same_review(self):
-        with TemporaryDirectory() as tmp:
-            first, review, args = self.start(Path(tmp), "json")
+        with self.waiting_bundle("json") as (root, first, review, args):
             with patch.object(bundle_runs.LocalExecutor, "resume", side_effect=KeyboardInterrupt):
                 code, out, err = _invoke(["resume", first["run_id"], *review, *args, "--reject"])
             self.assertEqual((code, out), (130, ""))
@@ -171,9 +155,7 @@ class ReviewedBundleResumeTests(TestCase):
 
     def test_interrupt_after_decision_marks_only_that_run_and_keeps_the_recorded_choice(self):
         for storage in ("json", "sqlite"):
-            with self.subTest(storage=storage), TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                first, review, args = self.start(root, storage)
+            with self.subTest(storage=storage), self.waiting_bundle(storage) as (root, first, review, args):
                 other = json.loads(_invoke(["run", str(Path(__file__).resolve().parents[1] /
                                    "examples/workflows/approval-flow.workflow.json"), *args])[1])
                 if storage == "sqlite":
@@ -196,15 +178,13 @@ class ReviewedBundleResumeTests(TestCase):
                 self.assertEqual(_invoke(decide)[:2], (1, ""))
                 self.assertEqual(json.loads(_invoke(["show", other["run_id"], *args])[1]), other)
                 if storage == "sqlite":
-                    with closing(sqlite3.connect(root / "state" / "runs.sqlite3")) as db:
+                    with closing(sqlite3.connect(root / "state" / "state.sqlite3")) as db:
                         self.assertEqual(dict(db.execute("select run_id,status from run_executions")),
                                          {run: "interrupted", other["run_id"]: "active"})
 
     def test_interrupt_before_first_save_keeps_original_gate_reviewable(self):
         for storage in ("json", "sqlite"):
-            with self.subTest(storage=storage), TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                first, review, args = self.start(root, storage)
+            with self.subTest(storage=storage), self.waiting_bundle(storage) as (root, first, review, args):
                 run = first["run_id"]
                 decide = ["resume", run, *args, *review]
                 before = _invoke(["show", run, *args])
@@ -213,15 +193,14 @@ class ReviewedBundleResumeTests(TestCase):
                 self.assertEqual(_invoke(["show", run, *args]), before)
                 self.assertEqual(json.loads(_invoke(decide + ["--outcome-only"])[1])["status"], "unconfirmed")
                 if storage == "sqlite":
-                    with closing(sqlite3.connect(root / "state" / "runs.sqlite3")) as db:
+                    with closing(sqlite3.connect(root / "state" / "state.sqlite3")) as db:
                         self.assertEqual(db.execute("select status from run_executions where run_id=?", (run,)).fetchone(),
                                          ("released",))
                 self.assertEqual(_invoke(decide + ["--reject"])[0], 0)
 
     def test_interrupt_after_new_wait_or_terminal_commit_preserves_that_checkpoint(self):
         for storage in ("json", "sqlite"):
-            with self.subTest(storage=storage), TemporaryDirectory() as tmp:
-                first, review, args = self.start(Path(tmp), storage)
+            with self.subTest(storage=storage), self.waiting_bundle(storage) as (root, first, review, args):
                 run = first["run_id"]
                 decide = ["resume", run, *args, *review]
                 resume = bundle_runs.LocalExecutor.resume
@@ -239,26 +218,21 @@ class ReviewedBundleResumeTests(TestCase):
                     Path(review[1]).write_text(current, encoding="utf-8")
 
     def test_interrupted_json_checkpoint_never_overwrites_the_last_complete_document(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            first, review, args = self.start(root, "json")
+        with self.waiting_bundle("json") as (root, first, review, args):
             run = first["run_id"]
-            run_path = root / "state" / "runs" / (run + ".json")
-            run_path.chmod(0o600)
-            original_mode = run_path.stat().st_mode & 0o777
-            before = run_path.read_bytes()
+            store = SqliteRunStore(root / "state")
+            before = store.load(run)
+            original_mode = store.db_path.stat().st_mode & 0o777
             decide = ["resume", run, *args, *review]
-            with patch("skill2workflow.storage.os.replace", side_effect=KeyboardInterrupt):
+            # Interrupt inside the writer transaction after the primary row and events.
+            with patch("skill2workflow.storage._upsert_sqlite_summary", side_effect=KeyboardInterrupt):
                 self.assertEqual(_invoke(decide)[:2], (130, ""))
-            self.assertEqual(run_path.read_bytes(), before)
-            self.assertEqual(list(run_path.parent.iterdir()), [run_path])
+            self.assertEqual(store.load(run), before)
             self.assertEqual(_invoke(decide + ["--reject"])[0], 0)
-            self.assertEqual(run_path.stat().st_mode & 0o777, original_mode)
+            self.assertEqual(store.db_path.stat().st_mode & 0o777, original_mode)
 
     def test_a_foreign_ticket_is_not_released_and_failed_cleanup_never_claims_interruption(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            first, review, args = self.start(root, "sqlite")
+        with self.waiting_bundle("sqlite") as (root, first, review, args):
             run = first["run_id"]
             decide = ["resume", run, *args, *review]
             with patch.object(bundle_runs.LocalExecutor, "_drive", side_effect=KeyboardInterrupt), \
@@ -275,13 +249,12 @@ class ReviewedBundleResumeTests(TestCase):
                              expected_state={}, approved=True), "unchanged")
             self.assertEqual(_invoke(show), before)
             self.assertEqual(_invoke(decide + ["--outcome-only"])[0], 0)
-            with closing(sqlite3.connect(root / "state" / "runs.sqlite3")) as db:
+            with closing(sqlite3.connect(root / "state" / "state.sqlite3")) as db:
                 self.assertEqual(db.execute("select status from run_executions where run_id=?", (run,)).fetchone(),
                                  ("active",))
 
     def test_wrong_run_digest_types_or_partial_reports_cannot_start_a_decision(self):
-        with TemporaryDirectory() as tmp:
-            first, review, args = self.start(Path(tmp), "json")
+        with self.waiting_bundle("json") as (root, first, review, args):
             run = first["run_id"]
             changes = [
                 {}, {**first, "run_id": "run_elsewhere"}, {**first, "event_count": float(first["event_count"])},
@@ -292,8 +265,7 @@ class ReviewedBundleResumeTests(TestCase):
             for report in changes:
                 Path(review[1]).write_text(json.dumps(report), encoding="utf-8")
                 with patch("skill2workflow.cli._connector_runtime") as connectors:
-                    code, out, err = _invoke(["resume", run, *args, *review])
-                    self.assertEqual((code, out), (1, ""))
+                    err = _invoke(["resume", run, *args, *review]).refusal(self)
                     self.assertNotIn("private-handoff-canary", err)
                     connectors.assert_not_called()
                 self.assertEqual(json.loads(_invoke(["show", run, *args, "--bundle-summary"])[1]), first)
@@ -304,17 +276,15 @@ class ReviewedBundleResumeTests(TestCase):
         edge = next(edge for edge in workflow["edges"] if edge["from"] == gate["id"]
                     and edge["to"] == gate["on_failure"])
         edge["to"] = gate["on_failure"] = gate["id"]
-        with TemporaryDirectory() as tmp:
-            first, review, args = self.start(Path(tmp), "sqlite", workflow)
+        with self.waiting_bundle("sqlite", workflow) as (root, first, review, args):
             decide = ["resume", first["run_id"], *args, *review]
-            code, out, err = _invoke(decide + ["--reject"])
-            self.assertEqual((code, err), (0, ""))
+            out = _invoke(decide + ["--reject"]).checked_stdout(self)
             again = json.loads(out)
             self.assertEqual((again["status"], again["current_node"]), ("waiting", first["current_node"]))
             self.assertGreater(again["event_count"], first["event_count"])
             self.assertEqual(_invoke(decide)[:2], (1, ""))
             self.assertEqual(_invoke(["show", first["run_id"], *args, "--bundle-summary"]), (0, out, ""))
-            next_review = Path(tmp) / "repeat.json"
+            next_review = root / "repeat.json"
             next_review.write_text(out, encoding="utf-8")
             repeat = ["resume", first["run_id"], *args, "--reviewed-bundle-summary", str(next_review)]
             self.assertEqual(_invoke(repeat)[0], 0)
@@ -328,9 +298,7 @@ class ReviewedBundleResumeTests(TestCase):
             self.assertEqual((code, err, json.loads(out)["status"]), (1, "", "unconfirmed"))
 
     def test_missing_state_bad_review_and_non_bundle_run_do_not_create_a_decision(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            first, review, args = self.start(root, "sqlite")
+        with self.waiting_bundle("sqlite") as (root, first, review, args):
             missing = root / "missing"
             self.assertEqual(_invoke(["resume", first["run_id"], *review, "--state-dir", str(missing)])[0], 1)
             self.assertFalse(missing.exists())
@@ -344,9 +312,7 @@ class ReviewedBundleResumeTests(TestCase):
 
     def test_another_process_cannot_enter_a_busy_decision_or_leave_a_stuck_lock(self):
         for storage in ("json", "sqlite"):
-            with self.subTest(storage=storage), TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                first, review, args = self.start(root, storage)
+            with self.subTest(storage=storage), self.waiting_bundle(storage) as (root, first, review, args):
                 # Pin the subprocess to the same source package or installed wheel.
                 env = dict(os.environ, PYTHONPATH=str(Path(bundle_runs.__file__).resolve().parents[1]))
                 cmd = [sys.executable, "-m", "skill2workflow.cli", "resume", first["run_id"], *args, *review]
@@ -360,31 +326,26 @@ class ReviewedBundleResumeTests(TestCase):
                 self.assertNotEqual(json.loads(after.stdout)["current_node"], first["current_node"])
 
     def test_unavailable_writer_and_uncertain_execution_have_distinct_source_free_errors(self):
-        with TemporaryDirectory() as tmp:
-            first, review, args = self.start(Path(tmp), "sqlite")
+        with self.waiting_bundle("sqlite") as (root, first, review, args):
             decide = ["resume", first["run_id"], *args, *review]
             error = sqlite3.OperationalError("private-storage-canary")
             with patch.object(bundle_runs, "LocalExecutor", side_effect=error):
-                code, out, err = _invoke(decide)
-                self.assertEqual((code, out), (1, ""))
+                err = _invoke(decide).refusal(self)
                 self.assertIn("before submission", err)
                 self.assertNotIn("private-storage-canary", err)
             with patch.object(bundle_runs.LocalExecutor, "resume", side_effect=error):
-                code, out, err = _invoke(decide)
-                self.assertEqual((code, out), (1, ""))
+                err = _invoke(decide).refusal(self)
                 self.assertIn("outcome unconfirmed", err)
                 self.assertNotIn("private-storage-canary", err)
 
     def test_second_read_refuses_a_decision_that_advanced_before_lock_acquisition(self):
         for storage in ("json", "sqlite"):
-            with self.subTest(storage=storage), TemporaryDirectory() as tmp:
-                first, review, args = self.start(Path(tmp), storage)
+            with self.subTest(storage=storage), self.waiting_bundle(storage) as (root, first, review, args):
                 run = first["run_id"]
                 lock = bundle_runs._decision_lock
                 def advance(directory, args=args, first=first, lock=lock, run=run):
                     # Model a winning decision between initial admission and ownership.
-                    code, out, err = _invoke(["resume", run, *args])
-                    self.assertEqual((code, err), (0, ""))
+                    out = _invoke(["resume", run, *args]).checked_stdout(self)
                     self.assertNotEqual(json.loads(out)["current_node"], first["current_node"])
                     return lock(directory)
                 with patch.object(bundle_runs, "_decision_lock", side_effect=advance):

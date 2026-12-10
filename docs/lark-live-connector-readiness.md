@@ -56,8 +56,8 @@ Explicit non-goals:
 - No automatic connector discovery.
 - No generic OAuth or token-refresh system. Loop 261 adds only an optional
   self-hosted Feishu China descriptor that exchanges a reserved App Secret for
-  one in-memory tenant token at connector execution time; it does not cache or
-  persist tokens.
+  one in-memory tenant token at connector execution time. The provider can reuse it in memory
+  for up to 60 seconds within the advertised expiry.
 - No connector marketplace or package installer.
 - No queue, worker pool, or production scheduler.
 - No broad Lark/Feishu connector catalog.
@@ -166,7 +166,7 @@ Required tests before any live API implementation can merge:
 The existing dry-run tests and smoke commands continue to pass unchanged. After CI-safe fake-transport tests pass, an operator may run the separately guarded validation helper outside CI:
 
 ```bash
-vibe vault run --env LARK_BOT_ACCESS_TOKEN -- env SKILL2WORKFLOW_LARK_TASK_LIVE=1 python3 scripts/lark_task_live_validation.py \
+vibe vault run --env LARK_BOT_ACCESS_TOKEN -- env SKILL2WORKFLOW_LARK_TASK_LIVE=1 python3 archive/lark-pilot/lark_task_live_validation.py \
   --confirm-live-create \
   --validation-run-id '<stable-run-id>' \
   --assignee-open-id '<open_id>' \

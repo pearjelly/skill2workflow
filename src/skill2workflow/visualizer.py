@@ -6,6 +6,10 @@ import copy
 import re
 from typing import Dict, Iterable, List, Optional, Tuple
 
+from ._deadlines import MAX_NODE_TIMEOUT_MS
+from .retry_policy import MAX_RETRY_BACKOFF_MS
+from ._skill_source import node_source
+from .domain.graph import declared_routes
 from ._json_values import encode_finite_json
 
 
@@ -42,41 +46,33 @@ def workflow_to_litegraph(
     creates a view model that LiteGraph can render and annotate.
     """
     nodes = _workflow_nodes(workflow)
-    edges = _workflow_edges(workflow, nodes)
-    node_id_map = {}
-    source_nodes = {}
-    for index, node in enumerate(nodes, start=1):
-        node_id = node["id"]
-        node_id_map[str(node_id)] = index
-        # Duplicate IDs in unvalidated drafts use the first literal source for port selection.
-        if isinstance(node_id, str):
-            source_nodes.setdefault(node_id, node)
+    node_id_map = {str(node["id"]): index for index, node in enumerate(nodes, start=1)}
     overlay_by_node = {}
     if isinstance(run_state, dict):
         overlay_by_node = run_overlay_for_nodes((str(node["id"]) for node in nodes), run_state, audit_events)
+    node_ports = [_output_ports(node) for node in nodes]
     graph_nodes = [
-        _litegraph_node(node, node_id_map[str(node["id"])], run_state, overlay_by_node.get(str(node["id"])))
-        for node in nodes
+        _litegraph_node(node, node_id_map[str(node["id"])], ports, overlay_by_node.get(str(node["id"])))
+        for node, ports in zip(nodes, node_ports, strict=True)
     ]
 
     links = []
     incoming_counts = [0] * len(nodes)
-    last_link_id = 0
-    for edge in edges:
-        source = str(edge["from"])
-        target = str(edge["to"])
+    for source, target, source_slot, _branch in _projected_connections(workflow, nodes, node_ports):
         if source not in node_id_map or target not in node_id_map:
             continue
-
-        last_link_id += 1
-        source_graph_id = node_id_map[source]
-        target_graph_id = node_id_map[target]
-        source_slot = _source_slot(edge, source_nodes.get(source, {}))
-        target_slot = incoming_counts[target_graph_id - 1]
-        incoming_counts[target_graph_id - 1] += 1
-        links.append([last_link_id, source_graph_id, source_slot, target_graph_id, target_slot, "flow"])
-        _attach_output_link(graph_nodes[source_graph_id - 1], source_slot, last_link_id)
-        _attach_input_link(graph_nodes[target_graph_id - 1], target_slot, last_link_id)
+        link_id = len(links) + 1
+        source_id, target_id = node_id_map[source], node_id_map[target]
+        target_slot = incoming_counts[target_id - 1]
+        incoming_counts[target_id - 1] += 1
+        links.append([link_id, source_id, source_slot, target_id, target_slot, "flow"])
+        outputs = graph_nodes[source_id - 1]["outputs"]
+        if source_slot < len(outputs):
+            outputs[source_slot]["links"].append(link_id)
+        inputs = graph_nodes[target_id - 1]["inputs"]
+        if target_slot == len(inputs):
+            inputs.append({"name": f"in_{target_slot + 1}", "type": "flow", "link": None})
+        inputs[target_slot]["link"] = link_id
 
     extra = {
         "source_schema_version": workflow.get("schema_version"),
@@ -84,13 +80,21 @@ def workflow_to_litegraph(
         "source_workflow": copy.deepcopy(workflow),
     }
     if isinstance(run_state, dict):
-        extra["run_overlay"] = _run_overlay_summary(run_state, overlay_by_node)
+        # The exported nodes hold their own copies. The summary owns this fresh projection.
+        extra["run_overlay"] = {
+            "run_id": str(run_state.get("run_id", "")),
+            "status": str(run_state.get("status", "")),
+            "current_node": str(run_state.get("current_node", "")),
+            "trigger": _compact_trigger(run_state),
+            "node_count": len(overlay_by_node),
+            "nodes": overlay_by_node,
+        }
 
     return {
         "version": LITEGRAPH_FORMAT_VERSION,
         "workflow": litegraph_workflow_header(workflow),
         "last_node_id": len(graph_nodes),
-        "last_link_id": last_link_id,
+        "last_link_id": len(links),
         "nodes": graph_nodes,
         "links": links,
         "groups": [],
@@ -99,42 +103,81 @@ def workflow_to_litegraph(
     }
 
 
+_LIFECYCLE_EVENT_KEYS = frozenset({"type", "node_id", "execution", "timestamp"})
+_BASIC_RESULT_KEYS = frozenset({"status", "title", "execution", "timestamp"})
+OVERLAY_DEFAULTS = {
+    "status": "not_started", "current": False, "event_count": 0, "latest_event_type": "",
+    "result_status": "", "execution": "", "retry_count": 0, "recovered": False, "audit_event_count": 0,
+    "attempts": 0, "max_attempts": 0, "backoff_ms": 0, "connector_id": "",
+    "connector_kind": "", "connector_status": "", "error": "",
+}
+
+
 def run_overlay_for_nodes(
     node_ids: Iterable[str],
     run_state: Optional[RunState],
     audit_events: Optional[List[Dict[str, object]]] = None,
+    *, compact: bool = False,
 ) -> Dict[str, Dict[str, object]]:
     """Return compact read-only run evidence keyed by workflow node id."""
 
-    normalized_node_ids = [str(node_id) for node_id in node_ids]
-    events_by_node = _events_by_node(run_state.get("events", []) if isinstance(run_state, dict) else [])
+    run_state = run_state if isinstance(run_state, dict) else {}
+    results = run_state.get("node_results", {})
+    results = results if isinstance(results, dict) else {}
+    current = run_state.get("current_node")
+    events = run_state.get("events", [])
+    if compact and not events and not results and not audit_events:
+        overlays = {str(node_id): {} for node_id in node_ids}
+        if isinstance(current, str) and current in overlays:
+            overlays[current] = {"current": True, "status": _node_status({}, True, run_state)}
+            if overlays[current]["status"] == "not_started":
+                del overlays[current]["status"]
+        return overlays
+    events_by_node = _events_by_node(events)
     audit_by_node = _events_by_node(audit_events or [])
     overlays: Dict[str, Dict[str, object]] = {}
-    for node_id in normalized_node_ids:
+    for node_id in map(str, node_ids):
         node_events = events_by_node.get(node_id, [])
         node_audit_events = audit_by_node.get(node_id, [])
-        result = _node_result(run_state, node_id)
-        latest_event = node_events[-1] if node_events else {}
-        overlay = {
-            "node_id": node_id,
-            "status": _run_status(node_id, run_state),
-            "current": bool(isinstance(run_state, dict) and run_state.get("current_node") == node_id),
-            "event_count": len(node_events),
-            "latest_event_type": _overlay_string(latest_event.get("type", "")) if isinstance(latest_event, dict) else "",
-            "result_status": str(result.get("status", "")) if result else "",
-            "execution": _overlay_text(result, node_events, "execution"),
-            "attempts": _overlay_int(result.get("attempts") if result else None, node_events, "attempt"),
-            "max_attempts": _overlay_int(result.get("max_attempts") if result else None, node_events, "max_attempts"),
-            "backoff_ms": _overlay_int(result.get("backoff_ms") if result else None, node_events, "backoff_ms"),
-            "retry_count": sum(1 for event in node_events if event.get("type") == "node_retrying"),
-            "recovered": any(event.get("type") == "node_recovered" for event in node_events),
-            "connector_id": _overlay_text(result, node_events, "connector_id"),
-            "connector_kind": _overlay_text(result, node_events, "connector_kind"),
-            "connector_status": _overlay_text(result, node_events, "connector_status"),
-            "error": _overlay_error(result, node_events),
-            "audit_event_count": len(node_audit_events),
-        }
-        overlays[node_id] = overlay
+        result = results.get(node_id)
+        result = result if isinstance(result, dict) else {}
+        overlay = {}
+        if current == node_id:
+            overlay["current"] = True
+        status = _node_status(result, current == node_id, run_state)
+        if status != "not_started":
+            overlay["status"] = status
+        if result and (result_status := str(result.get("status", ""))):
+            overlay["result_status"] = result_status
+        if execution := _overlay_text(result, node_events, "execution"):
+            overlay["execution"] = execution
+        if node_audit_events:
+            overlay["audit_event_count"] = len(node_audit_events)
+        basic = result.keys() <= _BASIC_RESULT_KEYS
+        if node_events:
+            overlay["event_count"] = len(node_events)
+            if latest := _overlay_string(node_events[-1].get("type")):
+                overlay["latest_event_type"] = latest
+            for event in node_events:
+                kind = event.get("type")
+                if kind == "node_retrying":
+                    overlay["retry_count"] = overlay.get("retry_count", 0) + 1
+                elif kind == "node_recovered":
+                    overlay["recovered"] = True
+                if basic and not event.keys() <= _LIFECYCLE_EVENT_KEYS:
+                    basic = False
+        if not basic:
+            evidence = {
+                "attempts": _overlay_int(result.get("attempts"), node_events, "attempt"),
+                "max_attempts": _overlay_int(result.get("max_attempts"), node_events, "max_attempts"),
+                "backoff_ms": _overlay_int(result.get("backoff_ms"), node_events, "backoff_ms"),
+                "connector_id": _overlay_text(result, node_events, "connector_id"),
+                "connector_kind": _overlay_text(result, node_events, "connector_kind"),
+                "connector_status": _overlay_text(result, node_events, "connector_status"),
+                "error": _overlay_error(result, node_events),
+            }
+            overlay.update((key, value) for key, value in evidence.items() if value)
+        overlays[node_id] = overlay if compact else {"node_id": node_id, **OVERLAY_DEFAULTS, **overlay}
     return overlays
 
 
@@ -150,16 +193,6 @@ def _events_by_node(events: object) -> Dict[str, List[Dict[str, object]]]:
             continue
         grouped.setdefault(node_id, []).append(event)
     return grouped
-
-
-def _node_result(run_state: Optional[RunState], node_id: str) -> Dict[str, object]:
-    if not isinstance(run_state, dict):
-        return {}
-    node_results = run_state.get("node_results", {})
-    if not isinstance(node_results, dict):
-        return {}
-    result = node_results.get(node_id)
-    return result if isinstance(result, dict) else {}
 
 
 def _overlay_int(explicit: object, events: List[Dict[str, object]], key: str) -> int:
@@ -206,22 +239,6 @@ def _overlay_string(value: object, limit: int = 256) -> str:
     return value[:limit]
 
 
-def _run_overlay_summary(
-    run_state: Optional[RunState],
-    overlay_by_node: Dict[str, Dict[str, object]],
-) -> Dict[str, object]:
-    if not isinstance(run_state, dict):
-        return {}
-    return {
-        "run_id": str(run_state.get("run_id", "")),
-        "status": str(run_state.get("status", "")),
-        "current_node": str(run_state.get("current_node", "")),
-        "trigger": _compact_trigger(run_state),
-        "node_count": len(overlay_by_node),
-        "nodes": copy.deepcopy(overlay_by_node),
-    }
-
-
 def _compact_trigger(run_state: RunState) -> Dict[str, object]:
     context = run_state.get("context", {})
     if not isinstance(context, dict):
@@ -248,17 +265,13 @@ def apply_litegraph_edits_to_workflow(workflow: Workflow, graph: LiteGraph, *, p
     stay in the Workflow DSL. The LiteGraph view may update only allowlisted
     authoring parameters.
     """
-    workflow_nodes = _workflow_nodes(workflow)
-    graph_nodes = _graph_nodes(graph)
-    _assert_matching_node_ids(workflow_nodes, graph_nodes)
-    _assert_matching_node_types(workflow_nodes, graph_nodes)
-    _assert_matching_topology(workflow, graph)
+    return _replay_graph_edits(workflow, graph, _assert_matching_topology, preserve_http_draft)
 
-    graph_by_workflow_id = {
-        str(node["properties"]["workflow_node_id"]): node
-        for node in graph_nodes
-        if isinstance(node.get("properties"), dict)
-    }
+
+def _replay_graph_edits(workflow, graph, check_wiring, preserve_http_draft, expected=None):
+    graph_by_workflow_id = _index_graph_nodes(_workflow_nodes(workflow), _graph_nodes(graph))
+    check_wiring(graph, expected if expected is not None else workflow_branch_connections(workflow))
+
     updated = copy.deepcopy(workflow)
     for node in updated.get("nodes", []):
         if not isinstance(node, dict) or not node.get("id"):
@@ -269,16 +282,14 @@ def apply_litegraph_edits_to_workflow(workflow: Workflow, graph: LiteGraph, *, p
             raise ValueError(f"graph node {node['id']} title must not be empty")
         if title != node.get("title"):
             node["title"] = title.strip()
-        properties = graph_node.get("properties", {})
-        if isinstance(properties, dict):
-            description = str(properties.get("description") or "")
-            if description or "description" in node:
-                node["description"] = description
-            if "timeout_ms" in properties:
-                _apply_node_timeout_edit(node, properties.get("timeout_ms"))
-            _apply_action_edits(node, properties.get("action"))
-            _apply_retry_edits(node, properties.get("retry"), declare=properties.get("declare_retry") is True)
-            _apply_connector_edits(node, properties.get("connector"), preserve_http_draft)
+        properties = graph_node["properties"]
+        description = str(properties.get("description") or "")
+        if description or "description" in node:
+            node["description"] = description
+        _apply_integer_edit(node, properties, "timeout_ms", f"{node['id']} timeout_ms", MAX_NODE_TIMEOUT_MS)
+        _apply_action_edits(node, properties.get("action"))
+        _apply_retry_edits(node, properties.get("retry"), declare=properties.get("declare_retry") is True)
+        _apply_connector_edits(node, properties.get("connector"), preserve_http_draft)
     return updated
 
 
@@ -299,16 +310,18 @@ def _apply_action_edits(node: Dict[str, object], graph_action: object) -> None:
             action[key] = str(value or "")
 
 
-def _apply_node_timeout_edit(node: Dict[str, object], graph_timeout: object) -> None:
-    """Apply only an explicitly represented node timeout from the graph."""
-
-    if graph_timeout is None:
-        node.pop("timeout_ms", None)
+def _apply_integer_edit(target, edits, key, label, maximum, *, keep_legacy_null=False):
+    if key not in edits:
         return
-    timeout_ms = _non_negative_int(graph_timeout, f"{node['id']} timeout_ms")
-    if timeout_ms > 86_400_000:
-        raise ValueError(f"{node['id']} timeout_ms must be at most 86400000")
-    node["timeout_ms"] = timeout_ms
+    if edits[key] is None:
+        # Old retry overrides may explicitly contain null. New inheritance choices omit the field.
+        if not keep_legacy_null or target.get(key) is not None:
+            target.pop(key, None)
+        return
+    value = _non_negative_int(edits[key], label)
+    if maximum is not None and value > maximum:
+        raise ValueError(f"{label} must be at most {maximum}")
+    target[key] = value
 
 
 def _action_kind_supports_key(kind: object, key: str) -> bool:
@@ -329,19 +342,8 @@ def _apply_retry_edits(node: Dict[str, object], graph_retry: object, *, declare:
         retry = {}
     if not isinstance(retry, dict) or not isinstance(graph_retry, dict):
         raise ValueError(f"{node['id']} retry must remain an object")
-    for key in ("max_attempts", "backoff_ms"):
-        if key not in graph_retry:
-            continue
-        if graph_retry[key] is None:
-            # Keep an existing legacy null, but encode a new inheritance choice
-            # as omission, as required by the published Workflow DSL schema.
-            if retry.get(key) is not None:
-                del retry[key]
-            continue
-        value = _non_negative_int(graph_retry[key], f"{node['id']} retry.{key}")
-        if key == "backoff_ms" and value > 60000:
-            raise ValueError(f"{node['id']} retry.backoff_ms must be at most 60000")
-        retry[key] = value
+    for key, maximum in (("max_attempts", None), ("backoff_ms", MAX_RETRY_BACKOFF_MS)):
+        _apply_integer_edit(retry, graph_retry, key, f"{node['id']} retry.{key}", maximum, keep_legacy_null=True)
     if creating and retry:
         node["retry"] = retry
 
@@ -431,19 +433,15 @@ def editor_integer_text(text: str) -> Optional[int]:
 
 
 def _non_negative_int(value: object, label: str) -> int:
-    if type(value) not in (int, str, float) or (type(value) is float and not value.is_integer()):
-        raise ValueError(f"{label} must be a non-negative integer")
-    try:
-        integer = int(value)
-    except (TypeError, ValueError):
-        # Keep established integer spellings and the DSL's native int range.
-        # Portable decimal/exponent text is an additional *graph edit* syntax.
-        integer = editor_integer_text(value) if isinstance(value, str) else None
-        if integer is None:
-            raise ValueError(f"{label} must be a non-negative integer") from None
-    if integer < 0:
-        raise ValueError(f"{label} must be a non-negative integer")
-    return integer
+    if type(value) in (int, str) or type(value) is float and value.is_integer():
+        try:
+            integer = int(value)
+        except ValueError:
+            # Only text can fail here. Decimal/exponent spellings must also be portable editor integers.
+            integer = editor_integer_text(value)
+        if integer is not None and integer >= 0:
+            return integer
+    raise ValueError(f"{label} must be a non-negative integer") from None
 
 
 def _workflow_nodes(workflow: Workflow) -> List[Dict[str, object]]:
@@ -460,103 +458,95 @@ def _graph_nodes(graph: LiteGraph) -> List[Dict[str, object]]:
     return [node for node in nodes if isinstance(node, dict)]
 
 
-def _workflow_edges(workflow: Workflow, nodes: List[Dict[str, object]]) -> List[Dict[str, object]]:
-    edges = workflow.get("edges", [])
-    if isinstance(edges, list) and edges:
-        return [
-            edge
-            for edge in edges
-            if isinstance(edge, dict) and edge.get("from") is not None and edge.get("to") is not None
-        ]
-
-    derived_edges = []
-    for node in nodes:
-        node_id = node.get("id")
-        if node.get("type") == "decision":
-            for index, branch in enumerate(node.get("branches", [])):
-                derived_edges.append({"id": f"derived_{node_id}_branch_{index}", "from": node_id, "to": branch["to"], "label": f"branch_{index}"})
-            derived_edges.append({"id": f"derived_{node_id}_default", "from": node_id, "to": node.get("default"), "label": "default"})
-            continue
-        for transition, label in (
-            ("on_success", "success"),
-            ("on_failure", "failure"),
-            ("on_fallback", "fallback"),
-        ):
-            target = node.get(transition)
-            if target:
-                derived_edges.append(
-                    {
-                        "id": f"derived_{node_id}_{label}",
-                        "from": node_id,
-                        "to": target,
-                        "label": label,
-                    }
-                )
-    return derived_edges
-
-
-def _assert_matching_node_ids(
-    workflow_nodes: List[Dict[str, object]],
-    graph_nodes: List[Dict[str, object]],
-) -> None:
-    workflow_ids = {str(node["id"]) for node in workflow_nodes}
-    graph_ids = []
+def _index_graph_nodes(workflow_nodes, graph_nodes):
+    source_types = {str(node["id"]): str(node.get("type") or "step") for node in workflow_nodes}
+    indexed = {}
+    wrong_type = False
     for node in graph_nodes:
-        properties = node.get("properties", {})
+        properties = node.get("properties")
         if not isinstance(properties, dict) or not properties.get("workflow_node_id"):
             raise ValueError("LiteGraph node is missing properties.workflow_node_id")
-        graph_ids.append(str(properties["workflow_node_id"]))
-
-    if len(graph_ids) != len(set(graph_ids)) or workflow_ids != set(graph_ids):
+        key = str(properties["workflow_node_id"])
+        indexed[key] = node
+        expected = source_types.get(key)
+        # Older graphs may omit view types. Defer contradictions until the complete node set is admitted.
+        if node.get("type") not in (None, f"skill2workflow/{expected}") or properties.get("node_type") not in (None, expected):
+            wrong_type = True
+    if len(indexed) != len(graph_nodes) or indexed.keys() != source_types.keys():
         raise ValueError("graph node set does not match workflow DSL")
+    if wrong_type:
+        raise ValueError("graph node type does not match workflow DSL")
+    return indexed
 
 
-def _assert_matching_node_types(
-    workflow_nodes: List[Dict[str, object]], graph_nodes: List[Dict[str, object]]
-) -> None:
-    source = {str(node["id"]): str(node.get("type") or "step") for node in workflow_nodes}
-    for node in graph_nodes:
-        properties = node["properties"]
-        expected = source[str(properties["workflow_node_id"])]
-        graph_type = node.get("type")
-        property_type = properties.get("node_type")
-        # Older graphs may omit these view fields. Explicit contradictions are
-        # not safe to present as the source node's execution identity.
-        if (graph_type is not None and graph_type != f"skill2workflow/{expected}") or (
-            property_type is not None and property_type != expected
-        ):
-            raise ValueError("graph node type does not match workflow DSL")
+def _projected_connections(workflow, nodes, node_ports=None):
+    if node_ports is None:
+        node_ports = [_output_ports(node) for node in nodes]
+    ports_by_node, fanout_slots = {}, {}
+    for node, ports in zip(nodes, node_ports, strict=True):
+        # Old unvalidated graphs use the first literal source ID for port selection.
+        if isinstance(node["id"], str) and node["id"] not in ports_by_node:
+            ports_by_node[node["id"]] = ports
+            if len(ports) > 3:
+                labels = {name: index for index, (name, _) in enumerate(ports)}
+                targets = ({target: index for index, (_, target) in enumerate(ports)}
+                           if all(type(target) is str for _, target in ports) else None)
+                fanout_slots[node["id"]] = labels, targets
+    edges = workflow.get("edges")
+    if not isinstance(edges, list) or not edges:
+        edges = ({"from": node["id"], "to": target, "label": name}
+                 for node, ports in zip(nodes, node_ports, strict=True) for name, target in ports if target)
+    v3 = workflow.get("schema_version") == "0.3.0"
+    for edge in edges:
+        if not isinstance(edge, dict) or edge.get("from") is None or edge.get("to") is None:
+            continue
+        source, target = str(edge["from"]), str(edge["to"])
+        ports = ports_by_node.get(source, ())
+        label = str(edge.get("label") or "").lower()
+        if label == "next" and v3:
+            label = "success"
+        slots = fanout_slots.get(source)
+        slot = slots[0].get(label) if slots else next((i for i, (name, _) in enumerate(ports) if name == label), None)
+        if slot is None:
+            # Historical links are resolved by target, preferring the last matching port.
+            if slots and slots[1] is not None and type(edge["to"]) is str:
+                slot = slots[1].get(edge["to"], 0)
+            else:
+                slot = next((i for i in reversed(range(len(ports))) if ports[i][1] == edge["to"]), 0)
+        yield source, target, slot, ports[slot][0] if ports else "success"
 
 
 def workflow_branch_connections(workflow: Workflow) -> Iterable[Tuple[str, str, str]]:
     """Yield one (source, target, branch) per DSL edge in its visual projection."""
-    workflow_nodes = _workflow_nodes(workflow)
-    node_by_id = {str(node["id"]): node for node in workflow_nodes}
-    for edge in _workflow_edges(workflow, workflow_nodes):
-        source = str(edge["from"])
-        yield source, str(edge["to"]), _edge_label(edge, node_by_id.get(source, {}))
+    for source, target, _slot, branch in _projected_connections(workflow, _workflow_nodes(workflow)):
+        yield source, target, branch
 
 
-def _assert_matching_topology(workflow: Workflow, graph: LiteGraph) -> None:
-    if set(workflow_branch_connections(workflow)) != _graph_edge_set(graph):
+def _assert_matching_topology(graph: LiteGraph, expected):
+    if set(expected) != _graph_edge_set(graph):
         raise ValueError("graph topology does not match workflow DSL")
 
 
 def _graph_edge_set(graph: LiteGraph) -> set:
-    graph_nodes = _graph_nodes(graph)
-    graph_nodes_by_id = {node.get("id"): node for node in graph_nodes}
-    graph_workflow_ids = {
-        node.get("id"): str(node.get("properties", {}).get("workflow_node_id"))
-        for node in graph_nodes
-        if isinstance(node.get("properties"), dict)
-    }
+    graph_nodes_by_id = {node.get("id"): node for node in _graph_nodes(graph)}
 
+    links = graph.get("links", [])
+    if isinstance(links, dict):
+        links = links.values()
+    elif not isinstance(links, list):
+        return set()
     edges = set()
-    for link in _graph_links(graph):
-        normalized = _normalize_graph_link(link)
-        if normalized is None:
+    for link in links:
+        if isinstance(link, list) and len(link) >= 5:
+            source_graph_id, raw_slot, target_graph_id = link[1:4]
+        elif isinstance(link, dict):
+            source_graph_id, raw_slot, target_graph_id = link.get("origin_id"), link.get("origin_slot", 0), link.get("target_id")
+        else:
             continue
-        source_graph_id, source_slot, target_graph_id = normalized
+        try:
+            source_slot = int(raw_slot)
+        except (TypeError, ValueError):
+            continue
         source_node = graph_nodes_by_id.get(source_graph_id)
         if not isinstance(source_node, dict):
             continue
@@ -566,53 +556,31 @@ def _graph_edge_set(graph: LiteGraph) -> set:
             output = source_outputs[source_slot]
             if isinstance(output, dict):
                 output_name = str(output.get("name") or "success")
-        if output_name not in {"failure", "fallback", "default"} and not re.fullmatch(r"branch_[0-9]+", output_name):
+        if output_name not in {"failure", "fallback", "default", "body"} and not re.fullmatch(r"(?:branch|parallel)_[0-9]+", output_name):
             output_name = "success"
-        if source_graph_id in graph_workflow_ids and target_graph_id in graph_workflow_ids:
-            edges.add((graph_workflow_ids[source_graph_id], graph_workflow_ids[target_graph_id], output_name))
+        target = graph_nodes_by_id.get(target_graph_id)
+        if target is not None:
+            edges.add((str(source_node["properties"]["workflow_node_id"]),
+                       str(target["properties"]["workflow_node_id"]), output_name))
     return edges
-
-
-def _graph_links(graph: LiteGraph) -> List[object]:
-    links = graph.get("links", [])
-    if isinstance(links, list):
-        return [link for link in links if isinstance(link, (list, dict))]
-    if isinstance(links, dict):
-        return [link for link in links.values() if isinstance(link, (list, dict))]
-    return []
-
-
-def _normalize_graph_link(link: object) -> Optional[Tuple[object, int, object]]:
-    try:
-        if isinstance(link, list) and len(link) >= 5:
-            return link[1], int(link[2]), link[3]
-        if isinstance(link, dict):
-            return link.get("origin_id"), int(link.get("origin_slot", 0)), link.get("target_id")
-    except (TypeError, ValueError):
-        return None
-    return None
 
 
 def _litegraph_node(
     node: Dict[str, object],
     graph_id: int,
-    run_state: Optional[RunState],
+    ports: List[Tuple[str, str]],
     run_overlay: Optional[Dict[str, object]] = None,
 ) -> Dict[str, object]:
     node_id = str(node["id"])
     node_type = str(node.get("type") or "step")
-    has_success = bool(node.get("on_success"))
-    has_failure = bool(node.get("on_failure"))
-    has_fallback = bool(node.get("on_fallback"))
-    source = _source_metadata(node)
 
     properties = {
         "workflow_node_id": node_id,
         "node_type": node_type,
         "description": str(node.get("description") or ""),
         **({"timeout_ms": node["timeout_ms"]} if "timeout_ms" in node else {}),
-        "run_status": _run_status(node_id, run_state),
-        "source": source,
+        "run_status": run_overlay["status"] if run_overlay else "not_started",
+        "source": node_source(node),
         "requires": copy.deepcopy(node.get("requires", [])),
         "produces": copy.deepcopy(node.get("produces", [])),
         "guard": copy.deepcopy(node.get("guard")),
@@ -637,42 +605,13 @@ def _litegraph_node(
         "mode": 0,
         "title": str(node.get("title") or node_id),
         "inputs": [] if node_type == "start" else [{"name": "in", "type": "flow", "link": None}],
-        "outputs": ([{"name": name, "type": "flow", "links": []} for name in _decision_output_names(node)]
-                    if node_type == "decision" else _outputs(has_success, has_failure, has_fallback)),
+        "outputs": [{"name": name, "type": "flow", "links": []} for name, _ in ports],
         "properties": properties,
     }
 
 
-def _outputs(has_success: bool, has_failure: bool, has_fallback: bool) -> List[Dict[str, object]]:
-    return [
-        {"name": name, "type": "flow", "links": []}
-        for name in _output_names(has_success, has_failure, has_fallback)
-    ]
-
-
-def _decision_output_names(node):
-    return [f"branch_{index}" for index, _ in enumerate(node.get("branches", []))] + ["default"]
-
-
-def _output_names(has_success: bool, has_failure: bool, has_fallback: bool) -> List[str]:
-    names = []
-    if has_success:
-        names.append("success")
-    if has_failure:
-        names.append("failure")
-    if has_fallback:
-        names.append("fallback")
-    return names
-
-
-def _source_metadata(node: Dict[str, object]) -> Dict[str, object]:
-    metadata = node.get("metadata", {})
-    if not isinstance(metadata, dict):
-        return {}
-    source = metadata.get("source", {})
-    if not isinstance(source, dict):
-        return {}
-    return source
+def _output_ports(node):
+    return [("success" if label == "next" else label, target) for label, target in declared_routes(node)]
 
 
 def _node_position(graph_id: int, node_type: str) -> List[int]:
@@ -683,72 +622,9 @@ def _node_position(graph_id: int, node_type: str) -> List[int]:
     return [260 * (graph_id - 1) + 80, 80]
 
 
-def _run_status(node_id: str, run_state: Optional[RunState]) -> str:
-    if not run_state:
-        return "not_started"
-
-    node_results = run_state.get("node_results", {})
-    if isinstance(node_results, dict):
-        result = node_results.get(node_id)
-        if isinstance(result, dict) and result.get("status"):
-            return _overlay_string(result["status"])
-
-    if run_state.get("current_node") == node_id:
+def _node_status(result, current, run_state):
+    if result.get("status"):
+        return _overlay_string(result["status"])
+    if current:
         return _overlay_string(run_state.get("status")) or "active"
-
     return "not_started"
-
-
-def _source_slot(edge: Dict[str, object], source_node: Dict[str, object]) -> int:
-    label = str(edge.get("label") or "").lower()
-    if source_node.get("type") == "decision":
-        names = _decision_output_names(source_node)
-        return names.index(label) if label in names else 0
-    if label not in {"success", "failure", "fallback"}:
-        if edge.get("to") == source_node.get("on_fallback"):
-            label = "fallback"
-        elif edge.get("to") == source_node.get("on_failure"):
-            label = "failure"
-        else:
-            label = "success"
-    output_names = _output_names(
-        bool(source_node.get("on_success")),
-        bool(source_node.get("on_failure")),
-        bool(source_node.get("on_fallback")),
-    )
-    return output_names.index(label) if label in output_names else 0
-
-
-def _edge_label(edge: Dict[str, object], source_node: Dict[str, object]) -> str:
-    """Use the same branch slot for topology checks as for visualization."""
-    if source_node.get("type") == "decision":
-        names = _decision_output_names(source_node)
-        return names[_source_slot(edge, source_node)] if names else "default"
-    names = _output_names(
-        bool(source_node.get("on_success")),
-        bool(source_node.get("on_failure")),
-        bool(source_node.get("on_fallback")),
-    )
-    return names[_source_slot(edge, source_node)] if names else "success"
-
-
-def _attach_output_link(node: Dict[str, object], source_slot: int, link_id: int) -> None:
-    outputs = node.get("outputs", [])
-    if not isinstance(outputs, list) or source_slot >= len(outputs):
-        return
-    output = outputs[source_slot]
-    if isinstance(output, dict):
-        links = output.setdefault("links", [])
-        if isinstance(links, list):
-            links.append(link_id)
-
-
-def _attach_input_link(node: Dict[str, object], target_slot: int, link_id: int) -> None:
-    inputs = node.get("inputs", [])
-    if not isinstance(inputs, list):
-        return
-    while target_slot >= len(inputs):
-        inputs.append({"name": f"in_{target_slot + 1}", "type": "flow", "link": None})
-    input_slot = inputs[target_slot]
-    if isinstance(input_slot, dict):
-        input_slot["link"] = link_id

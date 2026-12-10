@@ -32,6 +32,31 @@ def invoke(arguments):
 
 
 class CliStartupTests(TestCase):
+    def test_import_defers_the_command_inventory_until_it_is_used(self):
+        report = self.observe('''before="skill2workflow.command_spec" in sys.modules
+reply=invoke(["--version"])
+print(json.dumps({"inventory_loaded":before,"reply":reply}))
+''')
+        self.assertFalse(report["inventory_loaded"])
+        self.assertEqual(report["reply"]["stdout"], "skill2workflow " + skill2workflow.__version__ + "\n")
+
+    def test_repeat_invocations_resolve_the_current_operation_in_its_owner(self):
+        report = self.observe('''from pathlib import Path
+from unittest.mock import patch
+from skill2workflow import compiler
+workflow=str(Path(sys.argv[2])/"examples/workflows/approval-flow.workflow.json")
+arguments=["validate",workflow,"--format","json"]
+first=invoke(arguments)
+with patch.object(compiler,"validate_workflow_structured",return_value=[{"message":"temporary refusal"}]) as changed:
+    rejected=invoke(arguments)
+last=invoke(arguments)
+print(json.dumps({"first":first,"rejected":rejected,"last":last,"calls":changed.call_count}))
+''')
+        self.assertEqual(report["calls"], 1)
+        self.assertEqual(report["rejected"]["status"], 1)
+        self.assertEqual(json.loads(report["rejected"]["stdout"])["errors"], [{"message": "temporary refusal"}])
+        self.assertEqual(report["first"], report["last"])
+
     def authoring_commands(self):
         workflow = str(ROOT / 'examples/workflows/approval-flow.workflow.json')
         skill = str(ROOT / 'examples/skills/approval-flow/SKILL.md')
@@ -203,6 +228,13 @@ print(json.dumps({"before":before,"after":loaded(),"calls":calls,"probe_loaded":
         for call in report['calls'][1:]:
             self.assertIn('usage: skill2workflow', call['stdout'])
 
+    def test_selecting_a_runtime_binding_imports_only_its_owner(self):
+        report = self.observe('''binding=cli.probe_sqlite_locks
+print(json.dumps({"module":binding.__module__,"after":loaded_service_runtime()}))
+''')
+        self.assertEqual(report["module"], "skill2workflow.sqlite_lock_probe")
+        self.assertEqual(report["after"], [])
+
     def test_argument_refusals_do_not_load_execution_or_service_modules(self):
         report = self.observe('''calls=[invoke(arguments) for arguments in ([],["unknown-command"],["ui","--unknown-option"],["backup-readiness","--state-dir","private-path","--format","unknown"],["sqlite-lock-probe","--iterations","0"])]
 print(json.dumps({"after":loaded(),"calls":calls}))
@@ -261,7 +293,7 @@ print(json.dumps(dict(builds=count,localized=localized,help_same=help1==help2,in
         with ThreadPoolExecutor(max_workers=2) as workers:
             results = list(workers.map(parse, ['https://one.invalid', 'https://two.invalid']))
         self.assertIsNot(results[0][0], results[1][0])
-        for (parser, again, actual, omitted), expected in zip(results, ['https://one.invalid', 'https://two.invalid']):
+        for (parser, again, actual, omitted), expected in zip(results, ['https://one.invalid', 'https://two.invalid'], strict=True):
             self.assertIs(parser, again)
             self.assertEqual(actual, [expected])
             self.assertIsNone(omitted)

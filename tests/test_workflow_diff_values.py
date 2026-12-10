@@ -77,6 +77,23 @@ class WorkflowDiffValueTests(TestCase):
         self.assertEqual(workflow_diff_changes(before, after)["sections"], ["other"])
         self.assertEqual(workflow_diff_changes(before, draft([2, 1]))["nodes"]["changed"], ["call_api"])
 
+    def test_partial_shape_diff_preserves_last_named_item_and_redacts_extension_payloads(self):
+        old = {"entry": None, "nodes": [None, {"id": 7}, {"id": "n", "title": "ignored"},
+                                       {"id": "n", "private-key": [False]}, {"id": "gone"}],
+               "edges": "unsupported"}
+        new = {"policies": None, "input_schema": None,
+               "nodes": [{"id": "z"}, {"id": "n", "private-key": [0]}, {"id": "a"}],
+               "edges": [{"id": "e"}], "private-key": None}
+        self.assertEqual(workflow_diff_changes(old, new), {
+            "sections": ["input_schema", "policies", "nodes", "edges", "other"],
+            "workflow_changed": False, "entry_changed": False, "input_schema_changed": True,
+            "policies_changed": True, "other_changed": True,
+            "nodes": {"added": ["a", "z"], "removed": ["gone"], "changed": ["n"]},
+            "edges": {"added": ["e"], "removed": [], "changed": []},
+        })
+        new["nodes"][1]["private-key"] = [False]
+        self.assertEqual(workflow_diff_changes(old, new)["nodes"]["changed"], [])
+
     def test_each_verified_bundle_is_read_only_once_for_both_digest_and_changes(self):
         with TemporaryDirectory() as tmp:
             a, b = Path(tmp) / "a.s2w", Path(tmp) / "b.s2w"

@@ -1,176 +1,14 @@
 # Self-hosted Runtime Service
 
-Loop 87 adds protected remote Workflow promotion through
-[`remote-workflow-promotion.md`](api-reference.md#remote-workflow-promotion); it reuses the
-SQLite compare-and-swap alias transaction and returns only a fixed summary.
-Loop 88 adds the read-only remote Workflow diff documented in
-[`remote-workflow-diff.md`](api-reference.md#remote-workflow-diff).
-Loop 90 adds the protected remote Workflow deprecation action documented in
-[`remote-workflow-deprecation.md`](api-reference.md#remote-workflow-deprecation).
-Loop 91 adds the bounded remote Workflow inventory documented in
-[`remote-workflow-inventory.md`](api-reference.md#remote-workflow-inventory).
-Loop 178 adds the read-only Workflow explanation documented in
-[`workflow-explanation.md`](workflow-explanation.md).
-Loop 179 adds the side-effect-free trigger preflight documented in
-[`workflow-preflight.md`](workflow-preflight.md).
-Loop 180 adds the local-only Workflow DSL bundle format documented in
-[`workflow-bundles.md`](workflow-bundles.md); it does not add a service upload
-route or change the authenticated runtime boundary.
-Loop 92 adds the policy-bound remote retention preflight documented in
-[`remote-retention-readiness.md`](api-reference.md#remote-retention-readiness).
-The installed `service-retention-readiness` client wraps the exact policy
-envelope and fixed response contract.
-Loop 93 adds the aggregate [`remote-operational-readiness.md`](api-reference.md#remote-operational-readiness)
-report and its installed `service-operational-readiness` client.
-Loop 95 adds the unauthenticated, read-only [`service-probe.md`](service-probe.md)
-client for deployment cutovers; it composes the existing `/healthz` and
-`/readyz` endpoints without adding a route or exposing response bodies.
-Loop 96 makes all authenticated service request bodies exact-length reads, so
-early EOF cannot be parsed as a complete request.
-Loop 97 adds a fail-closed exception boundary around request dispatch: an
-unexpected handler failure returns only `503 {"error":"service unavailable"}`
-and never exposes the exception text.
-Loop 98 isolates lifecycle event logging from service control flow: a failing
-operational collector cannot abort startup, leave scheduler threads running,
-raise from a shutdown signal, or mask final cleanup.
-Loop 99 makes service teardown structural: scheduler-start failures close the
-listener and transition to `stopped`, while scheduler-stop failures cannot
-leave the bound listener open or prevent the final lifecycle state.
-Loop 101 makes remote operator retries cross-database safe: resume and
-cancellation can repair missing control-plane audit evidence after a durable
-run-state commit without replaying execution; recurring schedule actions keep
-their idempotent `changed: false` recovery path.
-Loop 103 makes the authenticated `/metrics` route a uniform zero-body read
-surface by applying shared request-body and transfer-encoding validation before
-telemetry rendering.
-Loop 104 preserves a shutdown request that arrives during scheduler startup;
-the service now drains directly instead of publishing `ready` or entering the
-HTTP request loop after termination has begun.
-Loop 105 makes the lifecycle transition itself atomic across the serving thread
-and shutdown callers, preserving both the state decision and ordered lifecycle
-events when shutdown races the `ready` publication.
-Loop 106 adds an atomic shutdown admission boundary: mutating routes receive a
-bounded `503` with `Retry-After` after `draining` is published, while health,
-readiness, metrics, and read-only operator diagnostics can still be served
-on accepted connections. There is no grace period for opening a new connection.
-Loop 107 closes the matching scheduler boundary: once `draining` is published,
-the recurring dispatcher admits no new scheduled trigger, while one dispatch
-already admitted may finish under the existing uncertain-outcome contract.
-Loop 108 exposes the live, label-free `skill2workflow_service_inflight_requests`
-gauge through `/metrics`, making the fixed request-admission pressure and
-graceful-drain progress visible without changing the support-bundle 0.1.0
-contract.
-Loop 109 adds the matching label-free
-`skill2workflow_scheduler_dispatch_inflight` gauge, so an already-admitted
-background recurring dispatch is visible while graceful drain waits for it.
-Loop 110 adds the installed `service-wait` client command, which polls the
-existing public probes with bounded timeout and interval values for safe
-startup/cutover automation; it adds no route or authentication bypass.
+The service hosts the ASGI API, authenticated workspace resources, background workers and the scheduler.
+A default installation uses one SQLite WAL database and a private administrator token. Configure an access
+policy for additional keys, OIDC identities and isolated tenant workspaces. The PostgreSQL extra supports
+multiple replicas sharing the same workspace. [Bootstrap and access policy](service-bootstrap.md) ·
+[PostgreSQL replicas](service-bootstrap.md#postgresql-replicas)
 
-Loop 151 adds the bounded [`service-soak-smoke.py`](../scripts/service_soak_smoke.py)
-cutover drill. It repeats real-process startup, authenticated triggers,
-idempotency replay/conflict checks, graceful shutdown, and SQLite/audit
-continuity without changing the service protocol or claiming hosted capacity.
-
-Loop 154 adds the authenticated, idempotent recurring-schedule create route and
-the installed `service-recurring-schedule-add` client documented in
-[`remote-schedule-create.md`](api-reference.md#remote-schedule-create). It accepts one exact
-schedule wrapper, protects identical retries and changed-definition conflicts,
-and returns only the fixed redacted response.
-Loop 155 adds the protected `PUT /api/v1/recurring-schedules/{schedule_id}`
-route and installed `service-recurring-schedule-update` client documented in
-[`remote-schedule-update.md`](api-reference.md#remote-schedule-update). It requires the
-operator's last observed `next_run_at` as a compare-and-swap precondition and
-preserves all durable dispatch progress while replacing author-controlled
-definition fields.
-Loop 156 adds the protected `DELETE /api/v1/recurring-schedules/{schedule_id}`
-route and installed `service-recurring-schedule-delete` client documented in
-[`remote-schedule-delete.md`](api-reference.md#remote-schedule-delete). It requires explicit
-confirmation, a disabled schedule, and no active claim while retaining
-historical dispatch evidence and making retries safe with a tombstone.
-Loop 157 hardens the existing enable/disable actions documented in
-[`remote-schedule-actions.md`](api-reference.md#remote-schedule-actions): the legacy empty
-body remains compatible, while an optional `expected_next_run_at` is compared
-inside the dispatcher transaction to reject stale operator intent.
-Loop 158 adds the protected `PATCH /api/v1/recurring-schedules/{schedule_id}`
-route and installed `service-recurring-schedule-patch` client documented in
-[`remote-schedule-patch.md`](api-reference.md#remote-schedule-patch). Its ordinary mode
-merges only safe schedule fields, and its prefix-repair mode replaces only
-an unusable prefix. Both preserve trigger input and durable progress and use
-the same `next_run_at` compare-and-swap boundary.
-Authenticated `GET /api/v1/recurring-schedules/{schedule_id}` and
-`service-recurring-schedule-get` return a redacted configuration revision and
-dispatch cursor together. Use both values to
-[guard schedule changes](api-reference.md#remote-schedule-update--read-the-revision-before-editing)
-that could otherwise overwrite newer configuration without advancing dispatch.
-Existing request and response contracts remain usable without the opt-in guard.
-Guarded updates, patches, prefix repairs and enable/disable actions also
-accept a fresh operation identifier for
-[read-only outcome lookup](api-reference.md#remote-schedule-update--recover-an-unconfirmed-update).
-Its bounded receipt commits with the scheduler update, not the separate
-control-plane audit append.
-Remote schedule changes and dispatch review writes also
-[recheck the scheduler lease after taking the SQLite writer lock](recurring-scheduling.md#remote-operator-writes-during-takeover).
-A request held across takeover cannot commit from the old service.
-The [human approval path](human-approval.md#failure-contract) checks the
-original recovery generation after obtaining the run writer lock and before
-admitting connector work. An unconfirmed decision still requires review.
-[Run cancellation](cancellation.md#service-concurrency-and-shutdown) uses
-the same recovered-lease check at the run writer, preventing an old instance
-from submitting a delayed cancellation after takeover.
-Loop 159 adds a separate cursor-paged recurring dispatch diagnostics route and
-the installed `service-recurring-dispatch-page` client documented in
-[`remote-schedule-dispatch-pages.md`](api-reference.md#remote-schedule-dispatch-pages);
-the original fixed recent-tail dispatch contract remains unchanged.
-Loop 160 adds the authenticated, read-only backup inventory route and the
-installed `service-backup-inventory` client documented in
-[`remote-backup-inventory.md`](api-reference.md#remote-backup-inventory). Bootstrap records
-optional owner-only `runtime.backup_parent_dir`; deployments may also set the
-exact-origin `runtime.http_allowed_origins` service boundary through repeated
-`service-init --http-allowed-origin` options; the route returns only
-bounded integrity, age, layout, and size metadata and remains available for
-diagnostics while the service is draining or on standby.
-Loop 161 adds the cursor-paged backup inventory route and installed
-`service-backup-inventory-page` client documented in
-[`remote-backup-inventory-pages.md`](api-reference.md#remote-backup-inventory-pages). The
-separate redacted page contract walks older backup evidence with an opaque
-continuation cursor while preserving the exact Loop 160 recent-window route.
-Loop 162 adds the authenticated, read-only backup retention plan route and
-installed `service-backup-retention-plan` client documented in
-[`remote-backup-retention-plan.md`](api-reference.md#remote-backup-retention-plan). It reuses
-the local policy and complete-inventory check while returning only aggregate
-counts and byte totals; truncated inventories are blocked and no backup is
-mutated. Loop 163 stops that preflight after the first over-budget directory,
-so a remote request cannot traverse an arbitrarily large backup parent before
-returning the already-determined block. The existing inventory and page routes
-retain their complete-count and paging semantics.
-Loop 164 applies the same source-boundary discipline to bounded local
-one-shot schedule discovery: `schedule-run-due --max-items` retains only the
-earliest normalized records, while the complete due-run and complete-list
-compatibility paths remain unchanged.
-
-Loop 165 adds a fixed 2 MiB UTF-8 envelope to every local one-shot schedule
-document read (including compact inventory and due discovery), with a second
-bounded-read check for files that grow after `stat`. Oversized documents fail
-closed before JSON normalization; recurring SQLite schedule documents and the
-1 MiB trigger-input contract remain unchanged.
-
-Loop 166 adds the shared local CLI JSON input boundary documented in
-[`cli-input-boundary.md`](cli-input-boundary.md). Generic JSON operands are
-limited to 8 MiB of UTF-8 bytes, growth-raced reads fail closed, and uncaught
-operator-input failures return a stable non-zero exit without a traceback.
-This does not change the service's HTTP body limits or its authenticated
-single-tenant boundary.
-
-Loop 167 hardens the startup configuration read described in
-[`service-config-boundary.md`](service-config-boundary.md). The runtime and
-Doctor accept at most 64 KiB, reject symlinks and non-regular files, bind the
-read to one device/inode, and fail closed on growth or replacement races. The
-generated workspace continues to publish its configuration as owner-only
-`0600`; hand-made configurations remain subject to the separate Doctor
-permission checks.
-
-The `service` command is the long-running, single-tenant runtime boundary delivered by Loop 41. It serves health, readiness, authenticated aggregate metrics, a bounded live Operator snapshot, a redacted recurring-schedule inventory, redacted run discovery and detail views, a redacted support bundle, published-workflow triggers, protected Workflow DSL publication, authenticated human-gate decisions, and durable cooperative run cancellation. SQLite service triggers enforce durable idempotency before execution; see [`triggers.md`](triggers.md). Workflow DSL remains the execution source of truth. Loop 49 adds execution ownership and fail-closed interrupted-run recovery; see [`interrupted-recovery.md`](interrupted-recovery.md). Loop 68 adds fixed concurrent business-request admission so slow or retried requests cannot consume an unbounded amount of active service work. Loop 69 adds explicit stable workflow version aliases; service triggers resolve them through the same control-plane boundary.
+An asynchronous trigger returns a durable job ID and run ID. Workers resume from stored checkpoints, and
+authenticated clients can follow individual runs over SSE. Existing synchronous webhook, receipt and
+approval paths remain available. [Durable execution](durable-execution.md) · [API reference](api-reference.md)
 
 The HTTP control plane and recurring dispatcher share the scheduler lease owner.
 Graceful drain withdraws both mutating HTTP admission and new recurring-dispatch
@@ -348,7 +186,7 @@ PYTHONPATH=src python3 -m skill2workflow.cli service \
 | `POST /api/v1/backup-retention-plan` | Requires Bearer authentication and exactly `{"policy": <backup retention policy>}`. Returns the fixed redacted aggregate plan within 16 KiB; incomplete inventories return `blocked` with null summary values, while ready plans report eligible/preserved counts and bytes. It never deletes or exposes backup names, paths, manifests, or workflow values. See [`remote-backup-retention-plan.md`](api-reference.md#remote-backup-retention-plan). |
 | `POST /api/v1/retention-readiness` | Requires Bearer authentication and exactly `{"policy": <retention policy>}`. Returns the fixed retention preflight within 16 KiB; an active lease blocks the plan and counts remain null, while a quiesced current-layout read returns aggregate eligibility only. It never applies retention or mutates state. See [`remote-retention-readiness.md`](api-reference.md#remote-retention-readiness). |
 | `GET /api/v1/operational-readiness` | Requires Bearer authentication and no body. Returns the fixed aggregate service/artifact/audit/backup readiness report within 16 KiB; it does not mutate lifecycle or state and does not claim an atomic cross-database snapshot. See [`remote-operational-readiness.md`](api-reference.md#remote-operational-readiness). |
-| `POST /api/v1/operational-readiness` | Authenticated same-host workspace check for `service-go-live-check --configured-instance`. Accepts `challenge` and `workspace_proof` within 256 bytes. A different directory receives 412. A match returns the [0.1.0 report](../schemas/workspace-readiness-0.1.0.schema.json). Explicit `include_recurring_dispatch: true` selects the [0.2.0 report](../schemas/workspace-readiness-0.2.0.schema.json), including only the loaded `held`/`enabled` mode. Other values are refused. No proof storage, audit write, or filesystem identity disclosure. |
+| `POST /api/v1/operational-readiness` | Authenticated same-host workspace check for `service-go-live-check --configured-instance`. Accepts `challenge` and `workspace_proof` within 256 bytes. A different directory receives 412. A match returns the [0.1.0 report](reference.md#standalone-json-schemas "workspace-readiness-0.1.0.schema.json"). Explicit `include_recurring_dispatch: true` selects the [0.2.0 report](reference.md#standalone-json-schemas "workspace-readiness-0.2.0.schema.json"), including only the loaded `held`/`enabled` mode. Other values are refused. No proof storage, audit write, or filesystem identity disclosure. |
 | `GET /api/v1/audit-integrity` | Requires Bearer authentication and returns the fixed payload-free SQLite audit-chain verification result within 16 KiB; it does not repair or rewrite audit state. |
 | `GET /api/v1/runtime-info` | Requires Bearer authentication and returns fixed package, compatibility-line, state-layout, lifecycle, readiness, and lease metadata within 16 KiB; it does not expose paths or configuration values. |
 | `GET /api/v1/workflows` | Requires Bearer authentication and no body. Returns at most 100 redacted published-version records, fixed lifecycle counts, aliases, and checksums within 64 KiB without acquiring the scheduler lease or mutating state; the installed `service-workflows` client wraps this route. See [`remote-workflow-inventory.md`](api-reference.md#remote-workflow-inventory). |
@@ -373,7 +211,7 @@ PYTHONPATH=src python3 -m skill2workflow.cli service \
 | `GET /api/v1/audit-events` | Requires Bearer authentication and no body. Returns the fixed `skill2workflow-audit-event-list-0.1.0` redacted SQLite audit projection with exact filters, an opaque sequence cursor, a 100-item/64 KiB bound, no raw payload or error disclosure, and no state mutation. The installed `service-audit-events` client wraps this route. See [`remote-audit-events.md`](api-reference.md#remote-audit-events). |
 | `GET /runs/{run_id}` | Requires Bearer authentication and returns one redacted, read-only run detail projection with at most 50 allowlisted events and a 64 KiB response cap. |
 | `GET /runs/{run_id}?event_page=1` | Authenticated [event history](run-detail.md#read-earlier-run-events-from-the-service), also readable before readiness. Select `event_page=2` to include a recorded runtime limit. Optional `limit` (1–50) and exclusive `before_sequence` (1–1,000,000,000) use canonical decimal integers. Invalid page queries or nonempty bodies are refused; 404 means no run, 409 an out-of-range cursor, and 503 an unavailable projection. No raw run or audit is returned. |
-| `GET /runs/{run_id}?approval_outcome={waiting_sequence}` | Authenticated read-only lookup of two exact indexed SQLite event positions. The sole query parameter is a canonical decimal waiting ordinal from 1 to 1,000,000,000. Returns the [approval outcome report](../schemas/approval-outcome-0.1.0.schema.json) without event payloads or node names. The service reports `recorded` for either saved decision; the CLI compares it with the original choice. Older services return ordinary run detail, which the client checks without a second request. |
+| `GET /runs/{run_id}?approval_outcome={waiting_sequence}` | Authenticated read-only lookup of two exact indexed SQLite event positions. The sole query parameter is a canonical decimal waiting ordinal from 1 to 1,000,000,000. Returns the [approval outcome report](reference.md#standalone-json-schemas "approval-outcome-0.1.0.schema.json") without event payloads or node names. The service reports `recorded` for either saved decision; the CLI compares it with the original choice. Older services return ordinary run detail, which the client checks without a second request. |
 | `GET /runs` | Requires Bearer authentication and returns at most 100 redacted run summaries for operator discovery, with fixed status counts and a 64 KiB response cap. |
 | `GET /api/v1/runs` | Requires Bearer authentication and no body. Returns filtered, cursor-paged redacted run summaries under `skill2workflow-run-list-0.2.0`, with status/workflow filters, a 100-item/64 KiB bound, no scheduler lease acquisition, and no state mutation. The installed `service-run-page` client wraps this route. See [`run-list.md`](run-list.md). |
 | `GET /api/v1/support-bundle` | Requires Bearer authentication and returns fixed lifecycle, aggregate observability, and nested redacted run-list data with a 128 KiB response cap. |
@@ -383,14 +221,11 @@ PYTHONPATH=src python3 -m skill2workflow.cli service \
 | `POST /runs/{run_id}/resume` | Requires Bearer authentication and `{"approved": true|false}`, with optional `expected_waiting_sequence` to bind the observed gate. For legacy requests, retrying the same decision repairs only missing evidence; guarded current-gate and committed-decision retries follow [human approval](human-approval.md#bind-a-decision-to-an-observed-gate). Stale or reconciled old decisions return the existing `409`. |
 | `POST /runs/{run_id}/cancel` | Requires Bearer authentication and an empty JSON object, then durably requests idempotent cooperative cancellation. If state commits before audit evidence, retrying the same action repairs only missing evidence. |
 
-All non-probe routes share a fixed `MAX_CONCURRENT_BUSINESS_REQUESTS` budget of
-16 active handlers. When the budget is exhausted, the service fails fast with
-HTTP `429`, the fixed body `{"error":"service concurrency limit reached"}`,
-and `Retry-After: 1`; it does not create a run, append business audit state, or
-wait for a slot. `/healthz` and `/readyz` remain available so an external
-proxy can observe liveness and remove a draining instance. The budget is
-process-local and protects one single-tenant service; it is not a distributed
-queue or a guarantee of exactly-once execution.
+The ASGI service reserves separate capacity for read requests and execution work. Configure
+`runtime.worker_concurrency` for the number of active jobs per workspace. Clients can submit to
+`POST /api/v1/triggers/{workflow_id}/{version}` and poll the returned job while other clients
+read or cancel runs. Health and readiness probes remain available during a drain.
+[Execution and HTTP semantics](durable-execution.md)
 
 Request bodies are read to the exact advertised `Content-Length` with a fixed
 five-second socket deadline (`REQUEST_SOCKET_TIMEOUT_SECONDS`). The authenticated
@@ -430,7 +265,7 @@ contract, performs no writes or provider calls, and is documented in
 
 ## Shutdown And Restart Continuity
 
-`SIGINT` and `SIGTERM` begin graceful shutdown. The service stops accepting new work, closes the listening socket, waits for already accepted HTTP handlers, then releases the scheduler lease. A shutdown request that arrives during scheduler startup is preserved; the service does not publish `ready`, invoke the ready callback, or enter the HTTP request loop after draining has begun. Lifecycle state transitions are serialized across signal and embedding callers, so the ready/draining decision cannot be overwritten and lifecycle events remain ordered. Once `draining` is published, mutating routes are rejected before authentication, body parsing, or control-plane side effects with the fixed `503` `service is draining` response and `Retry-After: 1`. Accepted handlers can still serve probes, metrics, and read-only operator diagnostics; clients cannot rely on opening a fresh connection during drain. Startup or scheduler-cleanup failures also close the listener and force the observable lifecycle state to `stopped` before the original exception is reported. Operators should use `/readyz` for traffic removal and `/healthz` only for process liveness. A handler that already acquired an admission slot releases it on every response or socket failure path.
+`SIGINT` and `SIGTERM` begin graceful shutdown. The service stops accepting new work, closes the listening socket, waits for already accepted HTTP handlers, then releases the scheduler lease. A shutdown request that arrives during scheduler startup is preserved; the service does not publish `ready`, invoke the ready callback, or enter the HTTP request loop after draining has begun. Lifecycle state transitions are serialized across signal and embedding callers, so the ready/draining decision cannot be overwritten and lifecycle events remain ordered. Once `draining` is published, mutating routes are rejected before authentication, body parsing, or control-plane side effects with the fixed `503` `service is draining` response and `Retry-After: 1`. Accepted handlers can still serve probes, metrics, and read-only operator diagnostics; clients cannot rely on opening a fresh connection during drain. Startup or scheduler-cleanup failures also close the listener and force the observable lifecycle state to `stopped` before the original exception is reported. Operators should use `/readyz` for traffic removal and `/healthz` only for process liveness. The in-flight request gauge returns to its previous value when a request completes or a client disconnects.
 
 Concurrent request handling allows a cancellation request to be persisted while another handler is blocked in a connector. Cancellation remains cooperative and does not interrupt an external request already in flight; see [`cancellation.md`](cancellation.md) before operating side-effecting connectors.
 
@@ -455,11 +290,14 @@ For scrape configuration, the fixed metric vocabulary, operational log schema, a
 For repeated local cutovers and durable trigger replay evidence, follow
 [`service-soak.md`](service-soak.md).
 
-For offline sensitive run-data minimization, stop every writer and follow [`data-retention.md`](data-retention.md). Retention publishes a new verified state directory; validate its service readiness before cutover, and explicitly manage destruction of the old source and backups.
+Use `backup --online` to take a consistent SQLite snapshot while the scheduler runs. Online
+retention applies a reviewed policy in bounded transactions. The offline paths produce a
+separate, verified destination for cutover. Keep operator credentials and configuration in a
+separate backup. [Backup and restore](backup-restore.md) · [Retention](data-retention.md)
 
-For offline state protection and a tested restored-service startup path, follow [`backup-restore.md`](backup-restore.md). Stop the service before backup; authentication and connector credential files are intentionally outside that backup contract.
-
-The service accepts only the current explicit SQLite state layout. Startup validates all three database layouts and integrity, workflow artifact references, and the marker before recording `service_initialized`; an already initialized state with a missing database fails closed. Before pointing a newer binary at existing state, follow [`upgrade-migration.md`](upgrade-migration.md): stop the old service, run read-only preflight, create the required verified backup and copy-on-write upgraded directory, then cut over only after the new service is ready. Legacy and future layouts fail closed.
+To move an older three-file SQLite workspace to the unified layout, stop the old service
+and use the copy-on-write `state-upgrade` command. Verify the destination before cutover.
+[Upgrade and migration](upgrade-migration.md)
 
 ## Current Security Boundary
 
@@ -468,4 +306,4 @@ The service accepts only the current explicit SQLite state layout. Startup valid
 - Connector handles resolve from a mounted directory at execution time.
 - TLS terminates at an external reverse proxy that forwards only to loopback.
 - Put no live credential or business payload in the service configuration or smoke evidence.
-- Run one active service process for one team and one state directory. A local standby may share that state and remains unready until it acquires the scheduler lease; distributed workers and multi-tenancy remain out of scope.
+- For a SQLite workspace one active service owns its scheduler lease. PostgreSQL replicas can accept work concurrently while a single lease holder dispatches schedules. Tenant identities select their configured storage and credential directories.

@@ -18,7 +18,7 @@ From a source checkout, prefix the command with
 
 `--limit` accepts `1` through `100`. The result uses the existing
 `skill2workflow-workflow-inventory-0.1.0` contract from
-[`schemas/workflow-inventory-0.1.0.schema.json`](../schemas/workflow-inventory-0.1.0.schema.json).
+[`schemas/workflow-inventory-0.1.0.schema.json`](reference.md#standalone-json-schemas "workflow-inventory-0.1.0.schema.json").
 It contains only workflow id, version, lifecycle status, aliases, and checksum,
 plus aggregate counts and a truncation window. Workflow titles, descriptions,
 nodes, edges, connector requests, trigger inputs, credentials, and artifact

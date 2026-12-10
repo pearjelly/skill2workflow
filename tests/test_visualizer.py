@@ -1,11 +1,35 @@
 import copy
 from unittest import TestCase
 
+from scripts.skill2workflow_testing.service import approval_workflow
+from tests.support.authoring import dsl_node, graph_node
+from tests.support.workflows import approval_then_http
+
 from skill2workflow.compiler import validate_workflow
 from skill2workflow.visualizer import apply_litegraph_edits_to_workflow, run_overlay_for_nodes, workflow_to_litegraph
 
 
 class VisualizerTests(TestCase):
+    def test_fanout_ports_are_projected_once_with_or_without_explicit_edges(self):
+        from unittest.mock import patch
+        from skill2workflow.visualizer import _output_ports
+
+        workflow = _approval_workflow()
+        workflow["schema_version"] = "0.3.0"
+        root = workflow["nodes"][0]
+        root.update(type="parallel", branches=[f"child_{index}" for index in range(64)])
+        workflow["nodes"].extend({"id": child, "type": "step", "on_success": "end"} for child in root["branches"])
+        explicit = [{"from": root["id"], "to": child, "label": f"parallel_{index}"}
+                    for index, child in enumerate(root["branches"])]
+        for edges in (explicit, []):
+            with self.subTest(derived=not edges), patch("skill2workflow.visualizer._output_ports", wraps=_output_ports) as ports:
+                workflow["edges"] = edges
+                graph = workflow_to_litegraph(workflow)
+                self.assertEqual([output["name"] for output in graph["nodes"][0]["outputs"]],
+                                 ["success"] + [f"parallel_{index}" for index in range(64)])
+                self.assertTrue(all(output["links"] for output in graph["nodes"][0]["outputs"][1:]))
+                self.assertEqual(ports.call_count, len(workflow["nodes"]))
+
     def test_http_repair_preserves_literal_title_and_unedited_action_fields(self):
         workflow = _authoring_workflow()
         node = workflow["nodes"][2]
@@ -190,6 +214,40 @@ class VisualizerTests(TestCase):
         )
         self.assertNotIn("output", nodes["call_api"]["properties"]["run_overlay"])
         self.assertNotIn("customer_123", str(nodes["call_api"]["properties"]["run_overlay"]))
+        node_view = nodes["call_api"]["properties"]["run_overlay"]
+        summary_view = overlay["nodes"]["call_api"]
+        self.assertEqual(node_view, summary_view)
+        node_view["status"] = "node edit"
+        summary_view["error"] = "summary edit"
+        self.assertEqual(summary_view["status"], "completed")
+        self.assertEqual(node_view["error"], "HTTP 503")
+        self.assertEqual(run_state["node_results"]["call_api"]["last_error"], "HTTP 503")
+
+    def test_compact_and_full_overlays_keep_identical_lifecycle_and_provider_evidence(self):
+        ids = ["current", "retry", "recovered", "unvisited", "7"]
+        state = {"current_node": "current", "status": "waiting", "node_results": {
+            "current": {"status": ["historical"], "execution": "descriptive"},
+            "retry": {"last_error": "recoverable", "attempts": "invalid"},
+            "7": {"status": "completed"},
+        }, "events": [
+            {"type": "node_retrying", "node_id": "retry", "attempt": 4, "backoff_ms": 50},
+            {"type": "node_retrying", "node_id": "retry", "backoff_ms": "invalid"},
+            {"type": "node_recovered", "node_id": "recovered", "execution": "enforced"},
+            {"type": "node_completed", "node_id": 7, "execution": "z" * 300},
+        ]}
+        audit = [{"node_id": "retry"}, {"node_id": "retry"}]
+        full = run_overlay_for_nodes(ids, state, audit)
+        compact = run_overlay_for_nodes(ids, state, audit, compact=True)
+        self.assertEqual(compact, {node: {key: value for key, value in values.items() if key != "node_id"
+                                  and (value != "not_started" if key == "status" else bool(value))}
+                                  for node, values in full.items()})
+        self.assertEqual(compact["current"], {"current": True, "status": "", "result_status": "['historical']",
+                                               "execution": "descriptive"})
+        self.assertEqual(compact["retry"], {"event_count": 2, "latest_event_type": "node_retrying",
+                                            "retry_count": 2, "audit_event_count": 2, "error": "recoverable"})
+        self.assertEqual(compact["7"]["execution"], "z" * 256)
+        self.assertEqual(compact["recovered"]["recovered"], True)
+        self.assertEqual(compact["unvisited"], {})
 
     def test_run_overlay_for_nodes_marks_waiting_current_node(self):
         run_state = {
@@ -256,37 +314,29 @@ class VisualizerTests(TestCase):
             ],
         )
 
-    def test_workflow_to_litegraph_preserves_fallback_transition_slot(self):
+    def assert_fallback_slots(self, ports, link):
         workflow = _authoring_workflow()
-        workflow["nodes"][2]["on_fallback"] = "end"
-        workflow["edges"].append(
-            {"id": "edge_api_fallback", "from": "call_api", "to": "end", "label": "fallback"}
-        )
-
+        api = dsl_node(workflow, "call_api")
+        if "failure" not in ports:
+            api.pop("on_failure")
+            workflow["edges"] = [edge for edge in workflow["edges"] if edge["id"] != "edge_api_failure"]
+        api["on_fallback"] = "end"
+        workflow["edges"].append({"id": "edge_api_fallback", "from": "call_api", "to": "end", "label": "fallback"})
         graph = workflow_to_litegraph(workflow)
-        api = next(node for node in graph["nodes"] if node["properties"]["workflow_node_id"] == "call_api")
+        self.assertEqual([port["name"] for port in graph_node(graph, "call_api")["outputs"]], ports)
+        self.assertEqual(graph["links"][link[0] - 1], link)
+        self.assertEqual(graph["links"][-1], link)
 
-        self.assertEqual([output["name"] for output in api["outputs"]], ["success", "failure", "fallback"])
-        self.assertEqual(graph["links"][5], [6, 3, 2, 5, 1, "flow"])
+    def test_workflow_to_litegraph_preserves_fallback_transition_slot(self):
+        self.assert_fallback_slots(["success", "failure", "fallback"], [6, 3, 2, 5, 1, "flow"])
 
     def test_workflow_to_litegraph_compacts_fallback_slot_without_failure_transition(self):
-        workflow = _authoring_workflow()
-        workflow["nodes"][2].pop("on_failure")
-        workflow["nodes"][2]["on_fallback"] = "end"
-        workflow["edges"] = [
-            edge
-            for edge in workflow["edges"]
-            if edge.get("id") != "edge_api_failure"
-        ]
-        workflow["edges"].append(
-            {"id": "edge_api_fallback", "from": "call_api", "to": "end", "label": "fallback"}
-        )
+        self.assert_fallback_slots(["success", "fallback"], [5, 3, 1, 5, 1, "flow"])
 
-        graph = workflow_to_litegraph(workflow)
-        api = next(node for node in graph["nodes"] if node["properties"]["workflow_node_id"] == "call_api")
-
-        self.assertEqual([output["name"] for output in api["outputs"]], ["success", "fallback"])
-        self.assertEqual(graph["links"][-1], [5, 3, 1, 5, 1, "flow"])
+    def assert_rewired_slot_refused(self, workflow, graph):
+        graph["links"][-1][2] = 0
+        with self.assertRaisesRegex(ValueError, "graph topology does not match"):
+            apply_litegraph_edits_to_workflow(workflow, graph)
 
     def test_unlabeled_failure_and_fallback_edges_round_trip_without_changing_dsl(self):
         for branch in ("failure", "fallback"):
@@ -307,9 +357,7 @@ class VisualizerTests(TestCase):
                     graph = workflow_to_litegraph(workflow)
                     self.assertEqual(apply_litegraph_edits_to_workflow(workflow, graph), original)
                     self.assertEqual(workflow, original)
-                    graph["links"][-1][2] = 0
-                    with self.assertRaisesRegex(ValueError, "graph topology does not match"):
-                        apply_litegraph_edits_to_workflow(workflow, graph)
+                    self.assert_rewired_slot_refused(workflow, graph)
 
     def test_shared_transition_target_prefers_fallback_unless_branch_label_is_explicit(self):
         for label, expected in ((None, "fallback"), ("next", "fallback"), ("failure", "failure")):
@@ -322,34 +370,42 @@ class VisualizerTests(TestCase):
                     edge["label"] = label
                 self.assertEqual(validate_workflow(workflow), [])
                 graph = workflow_to_litegraph(workflow)
-                api = next(node for node in graph["nodes"] if node["properties"]["workflow_node_id"] == "call_api")
+                api = graph_node(graph, "call_api")
                 self.assertEqual(api["outputs"][graph["links"][-1][2]]["name"], expected)
                 self.assertEqual(apply_litegraph_edits_to_workflow(workflow, graph), workflow)
-                graph["links"][-1][2] = 0
-                with self.assertRaisesRegex(ValueError, "graph topology does not match"):
-                    apply_litegraph_edits_to_workflow(workflow, graph)
+                self.assert_rewired_slot_refused(workflow, graph)
+
+    def test_expression_dsl_next_label_disambiguates_shared_targets(self):
+        workflow = _authoring_workflow()
+        workflow["schema_version"] = "0.3.0"
+        step = workflow["nodes"][2]
+        step["on_failure"] = step["on_success"]
+        edge = next(edge for edge in workflow["edges"] if edge["from"] == step["id"])
+        edge.update(to=step["on_success"], label="next")
+        graph = workflow_to_litegraph(workflow)
+        canvas = graph_node(graph, step["id"])
+        link = next(link for link in graph["links"] if link[1] == canvas["id"])
+        self.assertEqual(canvas["outputs"][link[2]]["name"], "success")
+        self.assertEqual(apply_litegraph_edits_to_workflow(workflow, graph), workflow)
 
     def test_write_back_rejects_conflicting_node_types_but_accepts_omitted_legacy_metadata(self):
         workflow = _authoring_workflow()
-        for change in ("graph_type", "property_type", "both"):
-            with self.subTest(change=change):
-                graph = workflow_to_litegraph(workflow)
-                node = graph["nodes"][2]
-                if change in ("graph_type", "both"):
-                    node["type"] = "skill2workflow/step"
-                if change in ("property_type", "both"):
-                    node["properties"]["node_type"] = "step"
-                with self.assertRaisesRegex(ValueError, "node type.*workflow DSL"):
-                    apply_litegraph_edits_to_workflow(workflow, graph)
-        for omission in ("graph_type", "property_type", "both"):
-            with self.subTest(omission=omission):
-                graph = workflow_to_litegraph(workflow)
-                node = graph["nodes"][2]
-                if omission in ("graph_type", "both"):
-                    node.pop("type")
-                if omission in ("property_type", "both"):
-                    node["properties"].pop("node_type")
-                self.assertEqual(apply_litegraph_edits_to_workflow(workflow, graph), workflow)
+        for fields in (("type",), ("node_type",), ("type", "node_type")):
+            for omitted in (False, True):
+                with self.subTest(fields=fields, omitted=omitted):
+                    graph = workflow_to_litegraph(workflow)
+                    node = graph["nodes"][2]
+                    for key in fields:
+                        holder = node if key == "type" else node["properties"]
+                        if omitted:
+                            holder.pop(key)
+                        else:
+                            holder[key] = "skill2workflow/step" if key == "type" else "step"
+                    if omitted:
+                        self.assertEqual(apply_litegraph_edits_to_workflow(workflow, graph), workflow)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "node type.*workflow DSL"):
+                            apply_litegraph_edits_to_workflow(workflow, graph)
 
     def test_write_back_keeps_source_connector_when_legacy_graph_omits_it(self):
         workflow = _authoring_workflow()
@@ -380,13 +436,13 @@ class VisualizerTests(TestCase):
     def test_apply_litegraph_edits_to_workflow_updates_parameters_only(self):
         workflow = _approval_workflow()
         graph = workflow_to_litegraph(workflow)
-        review = next(node for node in graph["nodes"] if node["properties"]["workflow_node_id"] == "review")
+        review = graph_node(graph, "review")
         review["title"] = "Executive Review"
         review["properties"]["description"] = "Executive approval gate."
 
         updated = apply_litegraph_edits_to_workflow(workflow, graph)
-        updated_review = next(node for node in updated["nodes"] if node["id"] == "review")
-        original_review = next(node for node in workflow["nodes"] if node["id"] == "review")
+        updated_review = dsl_node(updated, "review")
+        original_review = dsl_node(workflow, "review")
 
         self.assertEqual(updated_review["title"], "Executive Review")
         self.assertEqual(updated_review["description"], "Executive approval gate.")
@@ -398,55 +454,32 @@ class VisualizerTests(TestCase):
     def test_apply_litegraph_edits_to_workflow_updates_safe_authoring_fields(self):
         workflow = _authoring_workflow()
         graph = workflow_to_litegraph(workflow)
-        review = next(node for node in graph["nodes"] if node["properties"]["workflow_node_id"] == "review")
-        api = next(node for node in graph["nodes"] if node["properties"]["workflow_node_id"] == "call_api")
-
-        review["properties"]["action"]["prompt"] = "Escalate to finance reviewer."
-        review["properties"]["retry"]["max_attempts"] = 2
-        review["properties"]["retry"]["backoff_ms"] = 250
-        api["properties"]["action"]["instruction"] = "Send the normalized approval payload."
-        api["properties"]["connector"]["request"]["method"] = "PUT"
-        api["properties"]["connector"]["request"]["url"] = "https://example.test/approval"
-        api["properties"]["connector"]["request"]["headers"] = {"X-Workflow": "approval"}
-        api["properties"]["connector"]["request"]["body"] = {"approved": True}
-        api["properties"]["connector"]["request"]["timeout_ms"] = 1000
-        api["properties"]["connector"]["request"]["response_mode"] = "metadata"
-        api["properties"]["connector"]["request"]["allowed_origins"] = [
-            "https://example.test/"
-        ]
-        api["properties"]["timeout_ms"] = 1500
+        review = graph_node(graph, "review")["properties"]
+        api = graph_node(graph, "call_api")["properties"]
+        request = {
+            "method": "PUT", "url": "https://example.test/approval", "headers": {"X-Workflow": "approval"},
+            "body": {"approved": True}, "timeout_ms": 1000, "response_mode": "metadata",
+            "allowed_origins": ["https://example.test/"],
+        }
+        review["action"]["prompt"] = "Escalate to finance reviewer."
+        review["retry"].update(max_attempts=2, backoff_ms=250)
+        api["action"]["instruction"] = "Send the normalized approval payload."
+        api["connector"]["request"].update(copy.deepcopy(request))
+        api["timeout_ms"] = 1500
 
         updated = apply_litegraph_edits_to_workflow(workflow, graph)
-        updated_review = next(node for node in updated["nodes"] if node["id"] == "review")
-        updated_api = next(node for node in updated["nodes"] if node["id"] == "call_api")
-
+        updated_review, updated_api = dsl_node(updated, "review"), dsl_node(updated, "call_api")
         self.assertEqual(updated_review["action"]["prompt"], "Escalate to finance reviewer.")
-        self.assertEqual(updated_review["retry"]["max_attempts"], 2)
-        self.assertEqual(updated_review["retry"]["backoff_ms"], 250)
+        self.assertEqual(updated_review["retry"], {"max_attempts": 2, "backoff_ms": 250})
         self.assertEqual(updated_api["action"]["instruction"], "Send the normalized approval payload.")
         self.assertEqual(updated_api["timeout_ms"], 1500)
-        self.assertEqual(
-            updated_api["connector"],
-            {
-                "id": "http",
-                "kind": "http",
-                "request": {
-                    "method": "PUT",
-                    "url": "https://example.test/approval",
-                    "headers": {"X-Workflow": "approval"},
-                    "body": {"approved": True},
-                    "timeout_ms": 1000,
-                    "response_mode": "metadata",
-                    "allowed_origins": ["https://example.test/"],
-                },
-            },
-        )
+        self.assertEqual(updated_api["connector"], {"id": "http", "kind": "http", "request": request})
         self.assertEqual(workflow["nodes"][1]["action"]["prompt"], "Review request.")
 
     def test_apply_litegraph_edits_to_workflow_rejects_connector_identity_changes(self):
         workflow = _authoring_workflow()
         graph = workflow_to_litegraph(workflow)
-        api = next(node for node in graph["nodes"] if node["properties"]["workflow_node_id"] == "call_api")
+        api = graph_node(graph, "call_api")
         api["properties"]["connector"]["id"] = "lark"
 
         with self.assertRaisesRegex(ValueError, "connector identity cannot be changed"):
@@ -456,12 +489,12 @@ class VisualizerTests(TestCase):
         workflow = _authoring_workflow()
         workflow["nodes"][2]["timeout_ms"] = 1500
         graph = workflow_to_litegraph(workflow)
-        api = next(node for node in graph["nodes"] if node["properties"]["workflow_node_id"] == "call_api")
+        api = graph_node(graph, "call_api")
         api["properties"]["timeout_ms"] = None
 
         updated = apply_litegraph_edits_to_workflow(workflow, graph)
 
-        updated_api = next(node for node in updated["nodes"] if node["id"] == "call_api")
+        updated_api = dsl_node(updated, "call_api")
         self.assertNotIn("timeout_ms", updated_api)
 
     def test_apply_litegraph_edits_to_workflow_accepts_object_links(self):
@@ -483,6 +516,23 @@ class VisualizerTests(TestCase):
 
         self.assertEqual(updated["nodes"], workflow["nodes"])
 
+    def test_reviewed_export_preserves_decision_loop_and_fanout_ports(self):
+        import json
+        from pathlib import Path
+        from skill2workflow.editor_exports import verify_editor_exports
+        from tests.test_dag_runner import dag
+
+        decision = json.loads((Path(__file__).resolve().parents[1] / "examples/workflows/risk-routing.workflow.json").read_bytes())
+        for workflow, node_id, ports in [(decision, "node_002_route_risk", ["branch_0", "branch_1", "default"]),
+                                         (dag(), "collect", ["success", "parallel_0", "parallel_1"]),
+                                         (dag("for_each"), "collect", ["success", "body"])]:
+            with self.subTest(node_id=node_id, ports=ports):
+                graph = workflow_to_litegraph(workflow)
+                visual = graph_node(graph, node_id)
+                self.assertEqual([p["name"] for p in visual["outputs"]], ports)
+                self.assertTrue(all(p["links"] for p in visual["outputs"]))
+                verify_editor_exports(workflow, graph, workflow)
+
     def test_apply_litegraph_edits_to_workflow_rejects_topology_changes(self):
         workflow = _approval_workflow()
         graph = workflow_to_litegraph(workflow)
@@ -500,109 +550,40 @@ class VisualizerTests(TestCase):
             apply_litegraph_edits_to_workflow(workflow, graph)
 
 
+def _add_authoring_descriptions(workflow):
+    workflow["nodes"][0]["description"] = "Workflow entry point."
+    workflow["nodes"][1].update(description="Human review gate.", metadata={"source": {"file": "SKILL.md", "line": 12}})
+
+
 def _approval_workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_approval",
-            "name": "approval",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {
-                "id": "start",
-                "type": "start",
-                "title": "Start",
-                "description": "Workflow entry point.",
-                "on_success": "review",
-            },
-            {
-                "id": "review",
-                "type": "human_gate",
-                "title": "Review",
-                "description": "Human review gate.",
-                "on_success": "end",
-                "on_failure": "failure",
-                "metadata": {"source": {"file": "SKILL.md", "line": 12}},
-            },
-            {"id": "failure", "type": "failure", "title": "Failure"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "edge_start_review", "from": "start", "to": "review", "label": "next"},
-            {"id": "edge_review_end", "from": "review", "to": "end", "label": "next"},
-            {"id": "edge_review_failure", "from": "review", "to": "failure", "label": "failure"},
-        ],
-    }
+    workflow = approval_workflow("workflow_approval", "approval")
+    _add_authoring_descriptions(workflow)
+    return workflow
 
 
 def _authoring_workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_authoring",
-            "name": "authoring",
-            "version": "0.1.0",
-            "status": "draft",
+    workflow = approval_then_http("workflow_authoring", "authoring", "Call API", {
+        "id": "http", "kind": "http", "request": {
+            "method": "POST", "url": "https://example.test/old", "headers": {"Content-Type": "application/json"},
+            "body": {"approved": False}, "timeout_ms": 2000,
         },
-        "entry": "start",
-        "nodes": [
-            {
-                "id": "start",
-                "type": "start",
-                "title": "Start",
-                "description": "Workflow entry point.",
-                "on_success": "review",
-            },
-            {
-                "id": "review",
-                "type": "human_gate",
-                "title": "Review",
-                "description": "Human review gate.",
-                "action": {"kind": "human_approval", "prompt": "Review request."},
-                "retry": {"max_attempts": 0},
-                "connector": {"id": "manual", "kind": "manual"},
-                "on_success": "call_api",
-                "on_failure": "failure",
-                "metadata": {"source": {"file": "SKILL.md", "line": 12}},
-            },
-            {
-                "id": "call_api",
-                "type": "tool_call",
-                "title": "Call API",
-                "description": "Notify API.",
-                "action": {"kind": "tool_call", "instruction": "Send approval payload."},
-                "retry": {"max_attempts": 0},
-                "connector": {
-                    "id": "http",
-                    "kind": "http",
-                    "request": {
-                        "method": "POST",
-                        "url": "https://example.test/old",
-                        "headers": {"Content-Type": "application/json"},
-                        "body": {"approved": False},
-                        "timeout_ms": 2000,
-                    },
-                },
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "failure", "type": "failure", "title": "Failure"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [
-            {"id": "edge_start_review", "from": "start", "to": "review", "label": "next"},
-            {"id": "edge_review_api", "from": "review", "to": "call_api", "label": "next"},
-            {"id": "edge_review_failure", "from": "review", "to": "failure", "label": "failure"},
-            {"id": "edge_api_end", "from": "call_api", "to": "end", "label": "next"},
-            {"id": "edge_api_failure", "from": "call_api", "to": "failure", "label": "failure"},
-        ],
-    }
+    }, edge_ids=("edge_start_review", "edge_review_api", "edge_review_failure", "edge_api_end", "edge_api_failure"))
+    _add_authoring_descriptions(workflow)
+    workflow["nodes"][1].update(action={"kind": "human_approval", "prompt": "Review request."},
+                                retry={"max_attempts": 0}, connector={"id": "manual", "kind": "manual"})
+    workflow["nodes"][2].update(description="Notify API.", retry={"max_attempts": 0},
+                                action={"kind": "tool_call", "instruction": "Send approval payload."})
+    return workflow
 
 
 def _run_state_with_overlay_evidence():
+    def event(kind, second, **fields):
+        return {"type": kind, "node_id": "call_api", **fields, "timestamp": f"2026-07-06T00:00:{second:02d}Z"}
+
+    def connector_event(kind, second, status, attempt, **fields):
+        return event(kind, second, connector_id="http", connector_kind="http", connector_status=status,
+                     attempt=attempt, max_attempts=1, **fields)
+
     return {
         "run_id": "run_overlay",
         "status": "completed",
@@ -632,65 +613,13 @@ def _run_state_with_overlay_evidence():
             "end": {"status": "completed", "title": "End", "timestamp": "2026-07-06T00:00:04Z"},
         },
         "events": [
-            {"type": "node_started", "node_id": "call_api", "timestamp": "2026-07-06T00:00:01Z"},
-            {
-                "type": "connector_started",
-                "node_id": "call_api",
-                "connector_id": "http",
-                "connector_kind": "http",
-                "connector_status": "running",
-                "attempt": 1,
-                "max_attempts": 1,
-                "timestamp": "2026-07-06T00:00:01Z",
-            },
-            {
-                "type": "connector_failed",
-                "node_id": "call_api",
-                "connector_id": "http",
-                "connector_kind": "http",
-                "connector_status": "failed",
-                "attempt": 1,
-                "max_attempts": 1,
-                "error": "HTTP 503",
-                "timestamp": "2026-07-06T00:00:02Z",
-            },
-            {
-                "type": "node_retrying",
-                "node_id": "call_api",
-                "attempt": 1,
-                "next_attempt": 2,
-                "max_attempts": 1,
-                "error": "HTTP 503",
-                "timestamp": "2026-07-06T00:00:02Z",
-            },
-            {
-                "type": "connector_started",
-                "node_id": "call_api",
-                "connector_id": "http",
-                "connector_kind": "http",
-                "connector_status": "running",
-                "attempt": 2,
-                "max_attempts": 1,
-                "timestamp": "2026-07-06T00:00:03Z",
-            },
-            {
-                "type": "connector_completed",
-                "node_id": "call_api",
-                "connector_id": "http",
-                "connector_kind": "http",
-                "connector_status": "completed",
-                "attempt": 2,
-                "max_attempts": 1,
-                "timestamp": "2026-07-06T00:00:03Z",
-            },
-            {
-                "type": "node_recovered",
-                "node_id": "call_api",
-                "attempt": 2,
-                "max_attempts": 1,
-                "error": "HTTP 503",
-                "timestamp": "2026-07-06T00:00:03Z",
-            },
-            {"type": "node_completed", "node_id": "call_api", "timestamp": "2026-07-06T00:00:04Z"},
+            event("node_started", 1),
+            connector_event("connector_started", 1, "running", 1),
+            connector_event("connector_failed", 2, "failed", 1, error="HTTP 503"),
+            event("node_retrying", 2, attempt=1, next_attempt=2, max_attempts=1, error="HTTP 503"),
+            connector_event("connector_started", 3, "running", 2),
+            connector_event("connector_completed", 3, "completed", 2),
+            event("node_recovered", 3, attempt=2, max_attempts=1, error="HTTP 503"),
+            event("node_completed", 4),
         ],
     }

@@ -12,40 +12,18 @@ from skill2workflow.preflight import build_workflow_preflight, build_workflow_re
 from skill2workflow.service_client import (
     ServiceActionError, post_workflow_release, post_workflow_release_preflight, post_workflow_release_target_review,
 )
-from skill2workflow.cli import main
-from contextlib import contextmanager, redirect_stdout, redirect_stderr
-from io import StringIO
-import threading
-from skill2workflow import service
 from tests.test_http_request_preflight import _call, _example
+from tests.support.runtime import serving_address as _runtime
 from tests.test_service import AUTH_TOKEN, _post_json, _service_config
+from tests.support.cli import invoke_cli
 
 
 def _invoke(arguments):
-    output, errors = StringIO(), StringIO()
-    with redirect_stdout(output), redirect_stderr(errors):
-        status = main(arguments)
-    return status, output.getvalue(), errors.getvalue()
+    status, output, errors = invoke_cli(*arguments)
+    return status, output, errors
 
 
-@contextmanager
-def _runtime(config):
-    ready, holder = threading.Event(), {}
-    thread = threading.Thread(target=service.serve_runtime_service, kwargs={
-        'config': config,
-        'ready_callback': lambda instance: (holder.update(service=instance), ready.set()),
-    }, daemon=True)
-    thread.start()
-    try:
-        if not ready.wait(3):
-            raise AssertionError('synthetic runtime did not become ready')
-        yield holder['service'].server_address
-    finally:
-        if 'service' in holder:
-            holder['service'].begin_shutdown()
-        thread.join(3)
-        if thread.is_alive():
-            raise AssertionError('synthetic runtime did not stop')
+
 
 
 REPORT_VERSION = 'skill2workflow-workflow-release-preflight-0.2.0'
@@ -58,6 +36,74 @@ def _candidate_checksum(workflow):
 
 
 class DraftReleasePreflightTests(TestCase):
+    def test_request_preflight_bounds_the_complete_response_once(self):
+        workflow = _example()
+        for status in ("draft", "published", "deprecated"):
+            workflow["workflow"]["status"] = status
+            with self.subTest(status=status), patch("skill2workflow.review_ir.json.dumps", wraps=json.dumps) as encode:
+                response = build_workflow_release_request_preflight(workflow)
+                self.assertEqual(response["preflight"]["workflow"]["status"], "draft")
+                self.assertEqual(response["candidate_checksum"], _candidate_checksum(workflow))
+                measured = [call for call in encode.call_args_list if call.kwargs.get("indent") == 2]
+                self.assertEqual(len(measured), 1)
+
+    def test_request_preflight_preserves_byte_limits_and_checksum_error_priority(self):
+        workflow = _example()
+        workflow["workflow"]["id"] = "café"
+        limit = "skill2workflow.preflight.MAX_WORKFLOW_PREFLIGHT_BYTES"
+        for status in ("draft", "published", "deprecated"):
+            workflow["workflow"]["status"] = status
+            response = build_workflow_release_request_preflight(workflow)
+            size = len(json.dumps(response, ensure_ascii=False, indent=2).encode("utf-8"))
+            with self.subTest(status=status), patch(limit, size):
+                self.assertEqual(build_workflow_release_request_preflight(workflow), response)
+            with (self.subTest(status=status), patch(limit, size - 1),
+                  self.assertRaisesRegex(ValueError, f"workflow preflight exceeds {size - 1} bytes")):
+                build_workflow_release_request_preflight(workflow)
+        _call(workflow)["connector"]["request"]["url"] = {"unsupported": float("nan")}
+        report = build_workflow_preflight(workflow, http_request_checks=True)
+        inner_size = len(json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8"))
+        with patch(limit, inner_size), self.assertRaisesRegex(ValueError, "workflow document must be JSON serializable"):
+            build_workflow_release_request_preflight(workflow)
+        with (patch(limit, inner_size - 1),
+              self.assertRaisesRegex(ValueError, f"workflow preflight exceeds {inner_size - 1} bytes")):
+            build_workflow_release_request_preflight(workflow)
+
+    def test_each_party_admits_the_supplied_input_once_for_published_and_draft_preflights(self):
+        from threading import get_ident
+        from skill2workflow.client import WorkflowClient
+        from skill2workflow.preflight import normalize_trigger_input_with_size
+
+        caller = get_ident()
+        admissions = []
+
+        def observe(value):
+            admissions.append("client" if get_ident() == caller else "server")
+            return normalize_trigger_input_with_size(value)
+
+        workflow = _example()
+        value = {"term": "private-value"}
+        with TemporaryDirectory() as root:
+            config = _service_config(Path(root))
+            LocalControlPlane(config.state_dir, storage="sqlite").publish_workflow(workflow)
+            with _runtime(config) as (host, port):
+                origin = f"http://{host}:{port}"
+                client = WorkflowClient(origin, config.auth_token_file)
+                for draft in (False, True):
+                    admissions.clear()
+                    with self.subTest(draft=draft), patch(
+                        "skill2workflow.preflight.normalize_trigger_input_with_size", side_effect=observe
+                    ):
+                        if draft:
+                            report = post_workflow_release_preflight(origin, config.auth_token_file, workflow,
+                                http_request_checks=True, input_value=value, input_present=True)["preflight"]
+                        else:
+                            report = client.preflight(workflow["workflow"]["id"], workflow["workflow"]["version"],
+                                input=value, report_version="0.3.0").model_dump()
+                        self.assertTrue(report["input"]["provided"])
+                        self.assertNotIn("private-value", json.dumps(report))
+                        self.assertEqual(admissions, ["client", "server"])
+
     def test_candidate_text_names_input_fields_from_the_submitted_candidate_without_publishing(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -183,6 +229,25 @@ class DraftReleasePreflightTests(TestCase):
                 self.assertEqual(control.list_audit_events(), [])
                 transport.assert_not_called()
                 credentials.assert_not_called()
+
+    def test_target_review_validates_once_and_reads_only_the_exact_revision(self):
+        from skill2workflow.storage import SqliteControlStore
+        from tests.support.runtime import service_sdk
+
+        with TemporaryDirectory() as tmp:
+            config = _service_config(Path(tmp))
+            control = LocalControlPlane(config.state_dir, storage="sqlite")
+            workflow = _example()
+            with service_sdk(config) as (_, call), patch(
+                "skill2workflow.preflight.build_workflow_preflight", wraps=build_workflow_preflight
+            ) as validate, patch.object(
+                SqliteControlStore, "iter_workflow_records", autospec=True, side_effect=SqliteControlStore.iter_workflow_records
+            ) as scan:
+                new = call(post_workflow_release_target_review, workflow)
+                control.publish_workflow(workflow)
+                same = call(post_workflow_release_target_review, workflow)
+            self.assertEqual((new["target"]["state"], same["target"]["state"]), ("new", "idempotent"))
+            self.assertEqual((validate.call_count, scan.call_count), (2, 0))
 
     def test_real_service_reviews_the_unpublished_candidate_against_its_active_policy(self):
         with TemporaryDirectory() as tmp:

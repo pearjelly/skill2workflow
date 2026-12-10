@@ -6,9 +6,11 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from tests.support.approvals import waiting_sequence as _waiting_sequence
 from skill2workflow.cli import main
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.quickstart import initialize_quickstart_workspace
+from tests.support.cli import invoke_cli
 
 
 TWO_GATES = '''---
@@ -20,11 +22,6 @@ name: quickstart-observed-gates
 3. Second review <!-- skill2workflow: human_gate -->
 4. Record completion
 '''
-
-
-def _waiting_sequence(state):
-    return next(index + 1 for index in range(len(state['events']) - 1, -1, -1)
-                if state['events'][index]['type'] == 'human_gate_waiting')
 
 
 class QuickstartApprovalPreconditionTests(TestCase):
@@ -44,11 +41,10 @@ class QuickstartApprovalPreconditionTests(TestCase):
             self.assertEqual(second['status'], 'waiting')
             self.assertNotEqual(first['current_node'], second['current_node'])
             for decision in ([], ['--reject']):
-                output, errors = StringIO(), StringIO()
-                with redirect_stdout(output), redirect_stderr(errors):
-                    self.assertEqual(main(arguments + decision), 1)
-                self.assertEqual(output.getvalue(), '')
-                self.assertEqual(errors.getvalue(), 'execution ownership was fenced\n')
+                code, output, errors = invoke_cli(*arguments, *decision)
+                self.assertEqual(code, 1)
+                self.assertEqual(output, '')
+                self.assertEqual(errors, 'execution ownership was fenced\n')
                 self.assertEqual(control.get_run(result['run_id']), second)
             self.assertIn('--expected-waiting-sequence', arguments)
             index = arguments.index('--expected-waiting-sequence') + 1

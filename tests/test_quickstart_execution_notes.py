@@ -4,8 +4,9 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from skill2workflow import quickstart
+from skill2workflow import compiler, quickstart
 from skill2workflow.preflight import render_workflow_preflight_text
+from tests.support.review import HTTP_CREDENTIALS, HTTP_SEND, PROVISION_WORKSPACE, no_calls
 from tests.test_quickstart_handoff import _cli
 
 
@@ -43,28 +44,24 @@ class QuickstartExecutionNotesTests(TestCase):
             )
             source.write_text(skill, encoding='utf-8')
             args = ['quickstart', '--root', str(root), '--skill', str(source), '--dry-run', '--format', 'text']
-            status, plain, errors = _cli(*args)
-            self.assertEqual((status, errors), (0, ''))
-            with patch('skill2workflow.quickstart._provision_service_workspace') as provision, \
-                    patch('skill2workflow.connectors._open_http_request') as request:
+            plain = _cli(*args).checked_stdout(self)
+            with no_calls(PROVISION_WORKSPACE, HTTP_SEND):
                 status, text, errors = _cli(*args, '--execution-notes')
             self.assertEqual((status, errors), (0, ''))
             self.assertTrue(text.startswith(plain + '\nExecution notes'))
             self.assertIn('node_101_record_stage_99: records progress only', text)
             self.assertLess(len(text.encode('utf-8')), 65536)
             self.assertEqual(source.read_text(encoding='utf-8'), skill)
-            provision.assert_not_called()
-            request.assert_not_called()
             self.assertFalse(root.exists())
 
     def test_bundled_preview_explains_recording_and_decisions_without_initialization(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary) / "workspace"
-            with patch("skill2workflow.quickstart._provision_service_workspace") as provision, \
-                    patch("skill2workflow.connectors._open_http_request") as request, \
-                    patch("skill2workflow.connectors._apply_http_credentials") as credentials:
+            with (no_calls(PROVISION_WORKSPACE, HTTP_SEND, HTTP_CREDENTIALS),
+                  patch.object(compiler, "_validate_workflow_document", wraps=compiler._validate_workflow_document) as validate):
                 status, text, errors = _cli("quickstart", "--root", str(root), "--dry-run",
                                             "--format", "text", "--execution-notes")
+            validate.assert_called_once()
             self.assertEqual((status, errors), (0, ""))
             self.assertTrue(text.startswith("READY\n"))
             self.assertIn("Execution notes (static; built-in runtime):", text)
@@ -74,9 +71,6 @@ class QuickstartExecutionNotesTests(TestCase):
             self.assertIn("Completion does not prove the described business work was done.", text)
             self.assertNotIn("resume-published", text)
             self.assertFalse(root.exists())
-            provision.assert_not_called()
-            request.assert_not_called()
-            credentials.assert_not_called()
 
     def test_source_preview_reuses_one_compilation_for_corrections_and_execution_notes(self):
         with TemporaryDirectory(prefix="private-preview-canary-") as temporary:
@@ -85,7 +79,7 @@ class QuickstartExecutionNotesTests(TestCase):
             original = source.read_text(encoding="utf-8")
             root, data = parent / "workspace", parent / "private-input-canary.json"
             read = quickstart.read_skill_text
-            compile_skill = quickstart.compile_ir_to_workflow
+            compile_skill = quickstart.compile_checked_ir
 
             def accepted_read(path):
                 accepted = read(path)
@@ -102,10 +96,8 @@ class QuickstartExecutionNotesTests(TestCase):
             for supplied, expected, correction in cases:
                 with self.subTest(ready=not expected), \
                         patch("skill2workflow.quickstart.read_skill_text", side_effect=accepted_read) as reading, \
-                        patch("skill2workflow.quickstart.compile_ir_to_workflow", wraps=compile_skill) as compiling, \
-                        patch("skill2workflow.quickstart._provision_service_workspace") as provision, \
-                        patch("skill2workflow.connectors._open_http_request") as request, \
-                        patch("skill2workflow.connectors._apply_http_credentials") as credentials:
+                        patch("skill2workflow.quickstart.compile_checked_ir", wraps=compile_skill) as compiling, \
+                        no_calls(PROVISION_WORKSPACE, HTTP_SEND, HTTP_CREDENTIALS):
                     source.write_text(original, encoding="utf-8")
                     data.write_text(json.dumps(supplied), encoding="utf-8")
                     status, text, errors = _cli("quickstart", "--root", str(root), "--skill", str(source),
@@ -123,9 +115,6 @@ class QuickstartExecutionNotesTests(TestCase):
                         self.assertNotIn(private, text)
                     reading.assert_called_once()
                     compiling.assert_called_once()
-                    provision.assert_not_called()
-                    request.assert_not_called()
-                    credentials.assert_not_called()
                     self.assertFalse(root.exists())
 
     def test_notes_require_explicit_text_preview_before_loading_dependencies_or_files(self):
@@ -134,15 +123,10 @@ class QuickstartExecutionNotesTests(TestCase):
             base = ["quickstart", "--root", str(root), "--skill", str(Path(temporary) / "missing.SKILL.md")]
             for options in ([], ["--format", "text"], ["--dry-run"], ["--dry-run", "--format", "json"]):
                 with self.subTest(options=options), \
-                        patch("skill2workflow.cli._load_command_dependencies") as load, \
-                        patch("skill2workflow.quickstart.read_skill_text") as reading, \
-                        patch("skill2workflow.quickstart._provision_service_workspace") as provision:
+                        no_calls('skill2workflow._cli_runtime.import_module', 'skill2workflow.quickstart.read_skill_text', PROVISION_WORKSPACE):
                     status, text, errors = _cli(*base, *options, "--execution-notes")
                     self.assertEqual((status, text), (2, ""))
                     self.assertIn("--execution-notes requires --dry-run --format text", errors)
-                    load.assert_not_called()
-                    reading.assert_not_called()
-                    provision.assert_not_called()
                     self.assertFalse(root.exists())
 
     def test_default_json_plain_text_and_existing_schema_context_remain_unchanged(self):
@@ -153,11 +137,9 @@ class QuickstartExecutionNotesTests(TestCase):
             before = quickstart.initialize_quickstart_workspace(root, skill_path=source, dry_run=True)
             self.assertEqual(quickstart.preview_quickstart_workspace(root, skill_path=source), (before, schema))
             base = ["quickstart", "--root", str(root), "--skill", str(source), "--dry-run"]
-            status, raw, errors = _cli(*base)
-            self.assertEqual((status, errors), (1, ""))
+            raw = _cli(*base).checked_stdout(self, status=1)
             self.assertEqual(json.loads(raw), before)
-            status, text, errors = _cli(*base, "--format", "text")
-            self.assertEqual((status, errors), (1, ""))
+            text = _cli(*base, "--format", "text").checked_stdout(self, status=1)
             self.assertEqual(text, render_workflow_preflight_text(before, input_schema=schema, local_input={}))
             self.assertNotIn("Execution notes", text)
             self.assertFalse(root.exists())
@@ -166,13 +148,12 @@ class QuickstartExecutionNotesTests(TestCase):
         with TemporaryDirectory() as temporary:
             root = Path(temporary) / "workspace"
             args = ["quickstart", "--root", str(root), "--dry-run", "--format", "text"]
-            status, plain, errors = _cli(*args)
-            self.assertEqual((status, errors), (0, ""))
+            plain = _cli(*args).checked_stdout(self)
             exact = "n" * (65536 - len(plain.encode("utf-8")) - 1)
             for notes, accepted in (("n" * 65536, False), ("界" * 24000, False), (exact, True)):
                 with self.subTest(bytes=len(notes.encode("utf-8"))), \
-                        patch("skill2workflow.quickstart.render_workflow_execution_notes", return_value=notes), \
-                        patch("skill2workflow.quickstart._provision_service_workspace") as provision:
+                        patch("skill2workflow.quickstart._execution_notes", return_value=notes), \
+                        no_calls(PROVISION_WORKSPACE):
                     status, text, errors = _cli(*args, "--execution-notes")
                     if accepted:
                         self.assertEqual((status, errors), (0, ""))
@@ -180,5 +161,4 @@ class QuickstartExecutionNotesTests(TestCase):
                     else:
                         self.assertEqual((status, text), (1, ""))
                         self.assertEqual(errors, "quickstart preview with execution notes exceeds 65536 bytes\n")
-                    provision.assert_not_called()
                     self.assertFalse(root.exists())

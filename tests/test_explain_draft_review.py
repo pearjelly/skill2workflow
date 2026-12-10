@@ -1,19 +1,15 @@
 import json
-from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from skill2workflow.cli import main
 from tests.test_explain import _workflow
+from tests.support.cli import invoke_cli
 
 
 def invoke(*args):
-    stdout, stderr = StringIO(), StringIO()
-    with redirect_stdout(stdout), redirect_stderr(stderr):
-        code = main([str(arg) for arg in args])
-    return code, stdout.getvalue(), stderr.getvalue()
+    code, stdout, stderr = invoke_cli(*args)
+    return code, stdout, stderr
 
 
 class DraftExplanationTests(TestCase):

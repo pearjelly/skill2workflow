@@ -259,3 +259,26 @@ def run_smoke_workspace_cli(repo_root: Path, work_dir: Path, *, kind: str, exerc
     print(json.dumps(evidence, ensure_ascii=False, indent=2))
     passed = evidence['status'] == 'passed' if 'status' in evidence else evidence.get('ok') is True
     return 0 if passed else 1
+
+
+def run_evidence_drill(argv, repo_root, description, *, kind, exercise, ascii_artifact=False) -> int:
+    """Write the drill's checked evidence under the workspace lease, then report its status."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--work-dir", type=Path, required=True)
+    args = parser.parse_args(argv)
+
+    def write_evidence(workspace):
+        fields = exercise(workspace)
+        evidence = {
+            "schema_version": f"skill2workflow-{kind}-evidence-0.1.0",
+            "status": "passed" if all(fields["checks"].values()) else "failed",
+            **fields,
+        }
+        (workspace / f"{kind}-smoke.json").write_text(
+            json.dumps(evidence, ensure_ascii=ascii_artifact, indent=2), encoding="utf-8",
+        )
+        return evidence
+
+    return run_smoke_workspace_cli(repo_root, args.work_dir, kind=kind, exercise=write_evidence)

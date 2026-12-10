@@ -2,87 +2,40 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
-import shutil
 import sqlite3
-import tempfile
-from contextlib import closing
-from datetime import datetime, timezone
+import time
+from contextlib import ExitStack, closing
 from pathlib import Path
 from typing import Dict
 
-from ._directory_publish import publish_directory
-from ._sqlite_access import sqlite_connection, sqlite_mode_guard
-from .backup import (
-    create_state_backup,
-    inspect_state_backup_readiness,
-    restore_state_backup,
-    verify_state_backup,
+from .domain.retention import (
+    CANCELLATION_RETENTION_POLICY_SCHEMA_VERSION as CANCELLATION_RETENTION_POLICY_SCHEMA_VERSION,
+    LEGACY_RETENTION_POLICY_SCHEMA_VERSION as LEGACY_RETENTION_POLICY_SCHEMA_VERSION,
+    RETENTION_POLICY_SCHEMA_VERSION as RETENTION_POLICY_SCHEMA_VERSION,
+    CANCELLATION_TERMINAL_RUN_STATUSES as CANCELLATION_TERMINAL_RUN_STATUSES,
+    LEGACY_TERMINAL_RUN_STATUSES as LEGACY_TERMINAL_RUN_STATUSES,
+    TERMINAL_RUN_STATUSES as TERMINAL_RUN_STATUSES, TERMINAL_DISPATCH_STATUSES as TERMINAL_DISPATCH_STATUSES,
+    RUN_POLICY, normalize,
 )
-from .state_layout import CURRENT_STATE_LAYOUT_VERSION, inspect_state_layout
-from .storage import rebuild_audit_integrity
+from .security.safe_io import existing_directory, new_output_path
+from . import _retention_links
+from .persistence import schema
+from ._json_values import canonical_json_checksum
+from ._directory_publish import publish_directory, staged_directory
+from ._sqlite_access import SQLiteRuntimeConnections, sqlite_connection, sqlite_mode_guard
+from .backup import _create_state_backup, _manifest_entry, inspect_state_backup_readiness, _verify_retained_snapshot
+from .state_layout import CURRENT_STATE_LAYOUT_VERSION, UNIFIED_DATABASE, VERSIONED_LAYOUTS, inspect_state_layout, component_databases
+from .storage import _append_audit_connection, _audit_digest, _decode_audit_event, _ensure_audit_integrity_schema, verify_audit_integrity
 
 
-LEGACY_RETENTION_POLICY_SCHEMA_VERSION = "skill2workflow-retention-policy-0.1.0"
-CANCELLATION_RETENTION_POLICY_SCHEMA_VERSION = "skill2workflow-retention-policy-0.2.0"
-RETENTION_POLICY_SCHEMA_VERSION = "skill2workflow-retention-policy-0.3.0"
 RETENTION_EVIDENCE_SCHEMA_VERSION = "skill2workflow-state-retention-0.3.0"
 RETENTION_READINESS_SCHEMA_VERSION = "skill2workflow-retention-readiness-0.1.0"
-LEGACY_TERMINAL_RUN_STATUSES = ("completed", "failed")
-CANCELLATION_TERMINAL_RUN_STATUSES = ("completed", "failed", "cancelled")
-TERMINAL_RUN_STATUSES = ("completed", "failed", "cancelled", "interrupted")
-TERMINAL_DISPATCH_STATUSES = ("completed", "failed", "skipped", "uncertain")
-_POLICY_KEYS = {"schema_version", "retention"}
-_RETENTION_KEYS = {
-    "delete_before",
-    "terminal_run_statuses",
-    "terminal_dispatch_statuses",
-}
 
 
 def normalize_retention_policy(policy: object) -> Dict[str, object]:
     """Validate and canonicalize the deliberately narrow retention policy."""
 
-    if not isinstance(policy, dict) or set(policy) != _POLICY_KEYS:
-        raise ValueError("retention policy must contain only schema_version and retention")
-    schema_version = policy.get("schema_version")
-    if schema_version not in {
-        LEGACY_RETENTION_POLICY_SCHEMA_VERSION,
-        CANCELLATION_RETENTION_POLICY_SCHEMA_VERSION,
-        RETENTION_POLICY_SCHEMA_VERSION,
-    }:
-        raise ValueError(
-            "retention policy schema_version must be a supported version"
-        )
-    retention = policy.get("retention")
-    if not isinstance(retention, dict) or set(retention) != _RETENTION_KEYS:
-        raise ValueError("retention policy retention section has an invalid shape")
-    cutoff = _normalize_cutoff(retention.get("delete_before"))
-    if schema_version == LEGACY_RETENTION_POLICY_SCHEMA_VERSION:
-        run_statuses = LEGACY_TERMINAL_RUN_STATUSES
-    elif schema_version == CANCELLATION_RETENTION_POLICY_SCHEMA_VERSION:
-        run_statuses = CANCELLATION_TERMINAL_RUN_STATUSES
-    else:
-        run_statuses = TERMINAL_RUN_STATUSES
-    if retention.get("terminal_run_statuses") != list(run_statuses):
-        raise ValueError(
-            "retention terminal_run_statuses do not match the policy version"
-        )
-    if retention.get("terminal_dispatch_statuses") != list(
-        TERMINAL_DISPATCH_STATUSES
-    ):
-        raise ValueError(
-            "retention terminal_dispatch_statuses must be completed, failed, skipped, and uncertain"
-        )
-    return {
-        "schema_version": schema_version,
-        "retention": {
-            "delete_before": cutoff,
-            "terminal_run_statuses": list(run_statuses),
-            "terminal_dispatch_statuses": list(TERMINAL_DISPATCH_STATUSES),
-        },
-    }
+    return normalize(policy, RUN_POLICY)
 
 
 def inspect_state_retention(
@@ -92,107 +45,128 @@ def inspect_state_retention(
 ) -> Dict[str, object]:
     """Return a read-only aggregate deletion plan for stopped current state."""
 
-    source = _existing_directory(state_dir, "state directory")
+    source = existing_directory(state_dir, "state directory", expand_user=True)
     normalized = normalize_retention_policy(policy)
-    if inspect_state_layout(source) != CURRENT_STATE_LAYOUT_VERSION:
-        raise ValueError("state retention requires the current SQLite state layout")
+    _require_retention_layout(inspect_state_layout(source))
     inspect_state_backup_readiness(source, now_epoch=now_epoch, require_stopped=True)
-    cutoff = str(normalized["retention"]["delete_before"])
-    run_statuses = tuple(normalized["retention"]["terminal_run_statuses"])
-    dispatch_statuses = tuple(normalized["retention"]["terminal_dispatch_statuses"])
-    run_database = source / "runs.sqlite3"
-    return {
-        "schema_version": RETENTION_EVIDENCE_SCHEMA_VERSION,
-        "status": "ready",
-        "strategy": "copy_on_write",
-        "source_preserved": True,
-        "policy_sha256": _policy_checksum(normalized),
-        "delete_before": cutoff,
-        "eligible_terminal_runs": _eligible_run_count(run_database, cutoff, run_statuses),
-        "eligible_run_events": _eligible_run_event_count(run_database, cutoff, run_statuses),
-        "eligible_run_cancellations": _eligible_run_cancellation_count(
-            run_database, cutoff, run_statuses
-        ),
-        "eligible_run_executions": _eligible_run_execution_count(
-            run_database, cutoff, run_statuses
-        ),
-        "eligible_run_audit_events": _eligible_run_audit_count(
-            source / "control.sqlite3", run_database, cutoff, run_statuses
-        ),
-        "eligible_terminal_dispatches": _eligible_dispatch_count(
-            source / "scheduler.sqlite3", cutoff, dispatch_statuses
-        ),
-        "preserved_nonterminal_runs": _nonterminal_run_count(
-            source / "runs.sqlite3", run_statuses
-        ),
-        "preserved_claimed_dispatches": _claimed_dispatch_count(
-            source / "scheduler.sqlite3"
-        ),
-    }
+    settings = normalized["retention"]
+    eligible, preserved = _stopped_copy_counts(source, settings, now_epoch)
+    return _copy_report("ready", settings, canonical_json_checksum(normalized),
+                        {"eligible_" + key: n for key, n in eligible.items()}, preserved)
 
 
-def build_state_retention_readiness_report(
-    state_dir: Path,
-    policy: object,
-    now_epoch: float = None,
-) -> Dict[str, object]:
-    """Return a fixed, read-only remote preflight for a retention plan.
-
-    A live scheduler lease makes the aggregate plan unsafe to claim: the
-    service may be writing different databases between read-only queries.  In
-    that case the report deliberately returns null counts and tells the
-    operator to quiesce the service before using the local retention plan.
-    """
-
-    source = _existing_directory(state_dir, "state directory")
-    normalized = normalize_retention_policy(policy)
-    readiness = inspect_state_backup_readiness(
-        source,
-        now_epoch=now_epoch,
-        require_stopped=False,
-    )
-    if readiness["state_layout_version"] != CURRENT_STATE_LAYOUT_VERSION:
+def _require_retention_layout(layout):
+    if layout not in VERSIONED_LAYOUTS:
         raise ValueError("state retention requires the current SQLite state layout")
-    active_lease = bool(readiness["active_scheduler_lease"])
-    base = {
-        "schema_version": RETENTION_READINESS_SCHEMA_VERSION,
-        "status": "blocked" if active_lease else "ready",
-        "storage": "sqlite",
-        "state_layout_version": readiness["state_layout_version"],
-        "active_scheduler_lease": active_lease,
-        "plan_available": not active_lease,
-        "policy_sha256": _policy_checksum(normalized),
-        "delete_before": normalized["retention"]["delete_before"],
-        "eligible": {
-            "terminal_runs": None,
-            "run_events": None,
-            "run_cancellations": None,
-            "run_executions": None,
-            "run_audit_events": None,
-            "terminal_dispatches": None,
-        },
-        "preserved": {
-            "nonterminal_runs": None,
-            "claimed_dispatches": None,
-        },
-        "blocking_reasons": ["active_scheduler_lease"] if active_lease else [],
+
+
+def _stopped_copy_counts(source, settings, now_epoch):
+    active, eligible, preserved = _copy_retention_counts(source, settings, now_epoch)
+    if active:
+        raise ValueError("state backup requires the service to be stopped; active scheduler lease found")
+    return eligible, preserved
+
+
+def _copy_report(status, settings, digest, counts, preserved):
+    return {
+        "schema_version": RETENTION_EVIDENCE_SCHEMA_VERSION, "status": status,
+        "strategy": "copy_on_write", "source_preserved": True, "policy_sha256": digest,
+        "delete_before": settings["delete_before"], **counts,
+        **{"preserved_" + key: value for key, value in preserved.items()},
     }
-    if active_lease:
-        return base
-    plan = inspect_state_retention(source, normalized, now_epoch=now_epoch)
-    base["eligible"] = {
-        "terminal_runs": plan["eligible_terminal_runs"],
-        "run_events": plan["eligible_run_events"],
-        "run_cancellations": plan["eligible_run_cancellations"],
-        "run_executions": plan["eligible_run_executions"],
-        "run_audit_events": plan["eligible_run_audit_events"],
-        "terminal_dispatches": plan["eligible_terminal_dispatches"],
+
+
+_ELIGIBLE = {
+    "terminal_runs": "runs", "run_events": "run_events", "run_cancellations": "run_cancellations",
+    "run_executions": "run_executions", "run_audit_events": "audit_events", "terminal_dispatches": "schedule_dispatches",
+}
+_PRESERVED = ("nonterminal_runs", "claimed_dispatches")
+
+
+def build_state_retention_readiness_report(state_dir: Path, policy: object, now_epoch: float = None) -> Dict[str, object]:
+    """Return aggregate counts when the backend can establish the required snapshot."""
+    normalized = normalize_retention_policy(policy)
+    settings = normalized["retention"]
+    postgres = getattr(state_dir, "name", None) == "postgres" and hasattr(state_dir, "connection")
+    if postgres:
+        layout = state_dir.layout_version
+        with state_dir.connection() as db:
+            db.execute("begin")
+            active = bool(db.execute("select 1 from scheduler_leases where expires_at>extract(epoch from now()) limit 1").fetchone())
+            eligible, preserved = _retention_counts(db, settings, live=True, timestamp="retention_timestamp")
+    else:
+        source = existing_directory(state_dir, "state directory", expand_user=True)
+        readiness = inspect_state_backup_readiness(source, now_epoch=now_epoch, require_stopped=False)
+        layout = readiness["state_layout_version"]
+        _require_retention_layout(layout)
+        active = readiness["active_scheduler_lease"]
+        if active:
+            eligible, preserved = dict.fromkeys(_ELIGIBLE), dict.fromkeys(_PRESERVED)
+        else:
+            active, eligible, preserved = _copy_retention_counts(source, settings, now_epoch)
+    blocked = active and not postgres
+    return {
+        "schema_version": RETENTION_READINESS_SCHEMA_VERSION, "status": "blocked" if blocked else "ready",
+        "storage": "postgres" if postgres else "sqlite", "state_layout_version": layout,
+        "active_scheduler_lease": active, "plan_available": not blocked,
+        "policy_sha256": canonical_json_checksum(normalized), "delete_before": settings["delete_before"],
+        "eligible": eligible, "preserved": preserved, "blocking_reasons": ["active_scheduler_lease"] if blocked else [],
     }
-    base["preserved"] = {
-        "nonterminal_runs": plan["preserved_nonterminal_runs"],
-        "claimed_dispatches": plan["preserved_claimed_dispatches"],
-    }
-    return base
+
+
+def _eligible_runs_predicate(status_marks, timestamp):
+    return f"""r.status in ({status_marks}) and {timestamp}(r.updated_at)<{timestamp}(?)
+       and not exists(select 1 from run_executions e where e.run_id=r.run_id and e.status='active')
+       and not exists(select 1 from trigger_run_bindings b join trigger_idempotency t
+           on t.request_fingerprint=b.request_fingerprint and t.workflow_id=b.workflow_id
+          and t.workflow_version=b.workflow_version where b.run_id=r.run_id and t.status!='completed')"""
+
+
+def _retention_counts(db, settings, *, live, timestamp, audit="", schedule="", missing=()):
+    runs, dispatches = settings["terminal_run_statuses"], settings["terminal_dispatch_statuses"]
+    cutoff = settings["delete_before"]
+    run_marks = ",".join("?" for _ in runs)
+    dispatch_marks = ",".join("?" for _ in dispatches)
+    predicate = (_eligible_runs_predicate(run_marks, timestamp) if live
+                 else f"r.status in ({run_marks}) and {timestamp}(r.updated_at)<{timestamp}(?)")
+    ledgers = ("run_events", "run_cancellations", "run_executions", audit + "audit_events")
+    ledger_counts = ["0" if table in missing else f"(select count(*) from {table} join eligible using(run_id))"
+                     for table in ledgers]
+    row = db.execute(f"""
+        with eligible as (select r.run_id from runs r where {predicate})
+        select (select count(*) from eligible), {", ".join(ledger_counts)},
+               (select count(*) from {schedule}schedule_dispatches where status in ({dispatch_marks})
+                  and {timestamp}(scheduled_for)<{timestamp}(?)),
+               (select count(*) from runs where status not in ({run_marks})),
+               (select count(*) from {schedule}schedule_dispatches where status='claimed')
+    """, (*runs, cutoff, *dispatches, cutoff, *runs)).fetchone()
+    return dict(zip(_ELIGIBLE, row[:6], strict=True)), dict(zip(_PRESERVED, row[6:], strict=True))
+
+
+def _copy_retention_counts(source, settings, now_epoch):
+    """Use one read-only snapshot, attaching split-layout ledgers in runtime lock order."""
+    runs, control, scheduler = component_databases(source, inspect_state_layout(source))
+    with ExitStack() as stack:
+        for path in dict.fromkeys((runs, control, scheduler)):
+            stack.enter_context(sqlite_mode_guard(path, read_only=True))
+        db = stack.enter_context(sqlite_connection(runs, mode="ro"))
+        prefixes = []
+        for path, catalog in ((control, "control_state"), (scheduler, "schedule_state")):
+            if path != runs:
+                db.execute(f"attach database ? as {catalog}", (path.resolve().as_uri() + "?mode=ro",))
+            prefixes.append(catalog + "." if path != runs else "")
+        audit, schedule = prefixes
+        db.execute("begin")
+        now = time.time() if now_epoch is None else float(now_epoch)
+        if db.execute(f"select 1 from {schedule}scheduler_leases where expires_at>? limit 1", (now,)).fetchone():
+            return True, dict.fromkeys(_ELIGIBLE), dict.fromkeys(_PRESERVED)
+        tables = set(schema.table_names(db))
+        # Copies with existing hash-only receipts use the protected live deletion predicate.
+        linked = runs == control and "audit_retention_links" in tables
+        missing = {"run_cancellations", "run_executions"} - tables
+        eligible, preserved = _retention_counts(db, settings, live=linked, timestamp="julianday",
+                                               audit=audit, schedule=schedule, missing=missing)
+        return False, eligible, preserved
 
 
 def apply_state_retention(
@@ -203,411 +177,182 @@ def apply_state_retention(
 ) -> Dict[str, object]:
     """Atomically publish a verified retained copy while preserving the source."""
 
-    source = _existing_directory(state_dir, "state directory")
+    source = existing_directory(state_dir, "state directory", expand_user=True)
     normalized = normalize_retention_policy(policy)
-    inspect_state_retention(source, normalized, now_epoch=now_epoch)
-    output = _new_path(output_dir, "retention output directory")
-    if _is_within(output, source):
+    _require_retention_layout(inspect_state_layout(source))
+    output = new_output_path(output_dir, "retention output directory")
+    if output.is_relative_to(source):
         raise ValueError("retention output directory must be outside the source state")
 
-    output.parent.mkdir(parents=True, exist_ok=True)
-    staging_root = Path(
-        tempfile.mkdtemp(prefix=f".{output.name}.retention-", dir=str(output.parent))
-    )
-    staging_root.chmod(0o700)
-    source_backup = staging_root / "source-backup"
-    retained = staging_root / "retained-state"
-    verification_backup = staging_root / "verification-backup"
-    published = False
-    counts = None
-    snapshot_plan = None
-    try:
-        create_state_backup(source, source_backup, now_epoch=now_epoch)
-        verify_state_backup(source_backup)
-        restore_state_backup(source_backup, retained)
-        snapshot_plan = inspect_state_retention(
-            retained,
-            normalized,
-            now_epoch=now_epoch,
-        )
-        counts = _purge_retained_copy(
-            retained,
-            str(normalized["retention"]["delete_before"]),
-            tuple(normalized["retention"]["terminal_run_statuses"]),
-            tuple(normalized["retention"]["terminal_dispatch_statuses"]),
-        )
-        expected = {
-            "deleted_terminal_runs": snapshot_plan["eligible_terminal_runs"],
-            "deleted_run_events": snapshot_plan["eligible_run_events"],
-            "deleted_run_cancellations": snapshot_plan[
-                "eligible_run_cancellations"
-            ],
-            "deleted_run_executions": snapshot_plan[
-                "eligible_run_executions"
-            ],
-            "deleted_run_audit_events": snapshot_plan["eligible_run_audit_events"],
-            "deleted_terminal_dispatches": snapshot_plan[
-                "eligible_terminal_dispatches"
-            ],
-        }
-        if counts != expected:
+    with staged_directory(output, "retention-") as staging_root:
+        retained = staging_root / "retained-state"
+        # The verified snapshot is already private, self-contained, and writable.
+        snapshot = _create_state_backup(source, retained, now_epoch=now_epoch, include_workspace_files=True)
+        _require_retention_layout(snapshot["state_layout_version"])
+        settings = normalized["retention"]
+        digest = canonical_json_checksum(normalized)
+        eligible, preserved = _stopped_copy_counts(retained, settings, now_epoch)
+        databases = {entry["path"]: entry for entry in snapshot["files"] if entry["kind"] == "sqlite"}
+        counts = _purge_retained_copy(retained, settings, digest, databases)
+        if counts != {"deleted_" + key: n for key, n in eligible.items()}:
             raise ValueError("retention result did not match the verified deletion plan")
-        inspect_state_backup_readiness(retained, require_stopped=True)
-        create_state_backup(retained, verification_backup)
-        verify_state_backup(verification_backup)
-        shutil.rmtree(source_backup)
-        shutil.rmtree(verification_backup)
+        _verify_retained_snapshot(retained, snapshot)
+        (retained / "manifest.json").unlink()
         publish_directory(retained, output, "retention output directory")
-        published = True
-    finally:
-        if staging_root.exists():
-            try:
-                shutil.rmtree(staging_root)
-            except OSError:
-                # The requested output rename is the commit point. Cleanup failure
-                # must not turn a published copy into an ambiguous result, and an
-                # earlier operation error remains the authoritative failure.
-                pass
-
-    if not published or counts is None or snapshot_plan is None:
-        raise ValueError("state retention did not publish an output directory")
-    return {
-        "schema_version": RETENTION_EVIDENCE_SCHEMA_VERSION,
-        "status": "retained_copy_created",
-        "strategy": "copy_on_write",
-        "source_preserved": True,
-        "policy_sha256": snapshot_plan["policy_sha256"],
-        "delete_before": snapshot_plan["delete_before"],
-        **counts,
-        "preserved_nonterminal_runs": snapshot_plan["preserved_nonterminal_runs"],
-        "preserved_claimed_dispatches": snapshot_plan[
-            "preserved_claimed_dispatches"
-        ],
-    }
+    return _copy_report("retained_copy_created", settings, digest, counts, preserved)
 
 
-def _purge_retained_copy(
-    state_dir: Path,
-    cutoff: str,
-    run_statuses,
-    dispatch_statuses,
-) -> Dict[str, int]:
-    run_database = state_dir / "runs.sqlite3"
-    control_database = state_dir / "control.sqlite3"
-    scheduler_database = state_dir / "scheduler.sqlite3"
-    # ATTACH inherits URI handling from the parent connection. Request it
-    # explicitly rather than relying on SQLite's build-time USE_URI default.
-    with closing(sqlite3.connect(control_database, uri=True)) as connection:
-        connection.execute("pragma secure_delete = on")
-        connection.execute(
-            "attach database ? as run_state",
-            (run_database.resolve().as_uri() + "?mode=ro",),
-        )
-        placeholders = ",".join("?" for _ in run_statuses)
-        cursor = connection.execute(
-            f"""
-            delete from audit_events
-            where exists (
-                select 1 from run_state.runs
-                where run_state.runs.run_id = audit_events.run_id
-                  and run_state.runs.status in ({placeholders})
-                  and julianday(run_state.runs.updated_at) < julianday(?)
-            )
-            """,
-            (*run_statuses, cutoff),
-        )
-        deleted_audit = int(cursor.rowcount)
-        connection.commit()
-        connection.execute("detach database run_state")
-    rebuild_audit_integrity(control_database)
-    with closing(sqlite3.connect(control_database)) as connection:
-        connection.execute("pragma secure_delete = on")
-        connection.execute("vacuum")
-    with closing(sqlite3.connect(run_database)) as connection:
-        connection.execute("pragma secure_delete = on")
-        placeholders = ",".join("?" for _ in run_statuses)
-        deleted_cancellations = 0
-        if _table_exists(connection, "run_cancellations"):
-            cursor = connection.execute(
-                f"""
-                delete from run_cancellations
-                where run_id in (
-                    select run_id from runs
-                    where status in ({placeholders})
-                      and julianday(updated_at) < julianday(?)
-                )
-                """,
-                (*run_statuses, cutoff),
-            )
-            deleted_cancellations = int(cursor.rowcount)
-        deleted_executions = 0
-        if _table_exists(connection, "run_executions"):
-            cursor = connection.execute(
-                f"""
-                delete from run_executions
-                where run_id in (
-                    select run_id from runs
-                    where status in ({placeholders})
-                      and julianday(updated_at) < julianday(?)
-                )
-                """,
-                (*run_statuses, cutoff),
-            )
-            deleted_executions = int(cursor.rowcount)
-        for table in ("run_summaries", "run_deadline_index", "trigger_run_bindings"):
-            if not _table_exists(connection, table):
-                continue
-            connection.execute(
-                f"""
-                delete from {table}
-                where run_id in (
-                    select run_id from runs
-                    where status in ({placeholders})
-                      and julianday(updated_at) < julianday(?)
-                )
-                """,
-                (*run_statuses, cutoff),
-            )
-        cursor = connection.execute(
-            f"""
-            delete from run_events
-            where run_id in (
-                select run_id from runs
-                where status in ({placeholders})
-                  and julianday(updated_at) < julianday(?)
-            )
-            """,
-            (*run_statuses, cutoff),
-        )
-        deleted_events = int(cursor.rowcount)
-        cursor = connection.execute(
-            f"""
-            delete from runs
-            where status in ({placeholders})
-              and julianday(updated_at) < julianday(?)
-            """,
-            (*run_statuses, cutoff),
-        )
-        deleted_runs = int(cursor.rowcount)
-        connection.commit()
-        connection.execute("vacuum")
-    with closing(sqlite3.connect(scheduler_database)) as connection:
-        connection.execute("pragma secure_delete = on")
-        placeholders = ",".join("?" for _ in dispatch_statuses)
-        if _table_exists(connection, "dispatch_trigger_bindings"):
-            connection.execute(
-                f"""
-                delete from dispatch_trigger_bindings where dispatch_id in (
-                    select dispatch_id from schedule_dispatches
-                    where status in ({placeholders}) and julianday(scheduled_for) < julianday(?)
-                )
-                """,
-                (*dispatch_statuses, cutoff),
-            )
-        cursor = connection.execute(
-            f"""
-            delete from schedule_dispatches
-            where status in ({placeholders})
-              and julianday(scheduled_for) < julianday(?)
-            """,
-            (*dispatch_statuses, cutoff),
-        )
-        deleted_dispatches = int(cursor.rowcount)
-        connection.commit()
-        connection.execute("vacuum")
-    return {
-        "deleted_terminal_runs": deleted_runs,
-        "deleted_run_events": deleted_events,
-        "deleted_run_cancellations": deleted_cancellations,
-        "deleted_run_executions": deleted_executions,
-        "deleted_run_audit_events": deleted_audit,
-        "deleted_terminal_dispatches": deleted_dispatches,
-    }
+def apply_online_retention(state_dir: Path, policy: object) -> Dict[str, object]:
+    """Commit batches of up to 500 terminal runs/dispatches on the live unified store."""
+    source = existing_directory(state_dir, "state directory", expand_user=True)
+    if inspect_state_layout(source) != CURRENT_STATE_LAYOUT_VERSION:
+        raise ValueError("online retention requires the unified SQLite state layout")
+    database = source / UNIFIED_DATABASE
+    if database.is_symlink() or not database.is_file():
+        raise ValueError("online retention requires an existing SQLite database")
+    if verify_audit_integrity(database)["status"] != "valid":
+        raise ValueError("online retention requires a valid audit hash chain")
+    return _online_report(database, policy)
 
 
-def _eligible_run_count(database: Path, cutoff: str, run_statuses) -> int:
-    placeholders = ",".join("?" for _ in run_statuses)
-    with _readonly(database) as connection:
-        row = connection.execute(
-            f"""
-            select count(*) from runs
-            where status in ({placeholders})
-              and julianday(updated_at) < julianday(?)
-            """,
-            (*run_statuses, cutoff),
-        ).fetchone()
-    return int(row[0])
+def apply_configured_online_retention(config_path: Path, policy: object):
+    from .service import load_service_config
+    config = load_service_config(config_path)
+    if config.storage != "postgres":
+        return apply_online_retention(config.state_dir, policy)
+    from .persistence.postgres import PostgresBackend, inspect_workspace, STATE_LAYOUT_VERSION
+    if inspect_workspace(config) != STATE_LAYOUT_VERSION:
+        raise ValueError("online retention requires an initialized PostgreSQL workspace")
+    with closing(PostgresBackend.from_config(config)) as backend:
+        if backend.control_store(config.state_dir).verify_audit_integrity()["status"] != "valid":
+            raise ValueError("online retention requires a valid audit hash chain")
+        return _online_report(backend, policy)
 
 
-def _eligible_run_event_count(database: Path, cutoff: str, run_statuses) -> int:
-    placeholders = ",".join("?" for _ in run_statuses)
-    with _readonly(database) as connection:
-        row = connection.execute(
-            f"""
-            select count(*) from run_events
-            where run_id in (
-                select run_id from runs
-                where status in ({placeholders})
-                  and julianday(updated_at) < julianday(?)
-            )
-            """,
-            (*run_statuses, cutoff),
-        ).fetchone()
-    return int(row[0])
+def _online_report(database, policy):
+    normalized = normalize_retention_policy(policy)
+    settings = normalized["retention"]
+    policy_digest = canonical_json_checksum(normalized)
+    counts = _purge_live(database, settings, policy_digest)
+    return {"schema_version": "skill2workflow-online-retention-0.1.0", "status": "retention_applied",
+            "strategy": "online_batches", "policy_sha256": policy_digest,
+            "delete_before": settings["delete_before"], **counts}
 
 
-def _eligible_run_cancellation_count(database: Path, cutoff: str, run_statuses) -> int:
-    placeholders = ",".join("?" for _ in run_statuses)
-    with _readonly(database) as connection:
-        if not _table_exists(connection, "run_cancellations"):
-            return 0
-        row = connection.execute(
-            f"""
-            select count(*) from run_cancellations
-            where run_id in (
-                select run_id from runs
-                where status in ({placeholders})
-                  and julianday(updated_at) < julianday(?)
-            )
-            """,
-            (*run_statuses, cutoff),
-        ).fetchone()
-    return int(row[0])
+def _purge_live(database, settings, policy_digest):
+    run_statuses, dispatch_statuses = settings["terminal_run_statuses"], settings["terminal_dispatch_statuses"]
+    cutoff = settings["delete_before"]
+    postgres = getattr(database, "name", None) == "postgres"
+    pool = database if postgres else SQLiteRuntimeConnections(database)
+    ordinal = "retention_sequence" if postgres else "rowid"
+    timestamp = "retention_timestamp" if postgres else "julianday"
+    counts = dict.fromkeys(_ELIGIBLE.values(), 0)
+    run_marks = ",".join("?" for _ in run_statuses)
+    dispatch_marks = ",".join("?" for _ in dispatch_statuses)
+    with pool.connection() as db:
+        upper_run, upper_dispatch = db.execute(f"""select coalesce((select max({ordinal}) from runs),0),
+                                                  coalesce((select max({ordinal}) from schedule_dispatches),0)""").fetchone()
+    while True:
+        with pool.connection() as db:
+            if not postgres:
+                db.execute("pragma secure_delete=on")
+            db.execute("begin immediate")
+            run_ids = [r[0] for r in db.execute(f"""select r.run_id from runs r where r.{ordinal}<=?
+                       and {_eligible_runs_predicate(run_marks, timestamp)}
+                       order by r.run_id limit 500""", (upper_run, *run_statuses, cutoff))]
+            if run_ids:
+                marks = ",".join("?" for _ in run_ids)
+                counts["audit_events"] += _prune_run_audit(db, marks, run_ids, policy_digest)
+                for table in ("run_events", "run_cancellations", "run_executions", "runs"):
+                    counts[table] += db.execute(f"delete from {table} where run_id in ({marks})", run_ids).rowcount
+            deleted = db.execute(f"""delete from schedule_dispatches where dispatch_id in (
+                                 select dispatch_id from schedule_dispatches where {ordinal}<=? and status in ({dispatch_marks})
+                                 and {timestamp}(scheduled_for)<{timestamp}(?) order by dispatch_id limit 500)""",
+                                 (upper_dispatch, *dispatch_statuses, cutoff)).rowcount
+            counts["schedule_dispatches"] += deleted
+            if not run_ids and not deleted:
+                break
+    return _deleted_counts(counts)
 
 
-def _eligible_run_execution_count(database: Path, cutoff: str, run_statuses) -> int:
-    placeholders = ",".join("?" for _ in run_statuses)
-    with _readonly(database) as connection:
-        if not _table_exists(connection, "run_executions"):
-            return 0
-        row = connection.execute(
-            f"""
-            select count(*) from run_executions
-            where run_id in (
-                select run_id from runs
-                where status in ({placeholders})
-                  and julianday(updated_at) < julianday(?)
-            )
-            """,
-            (*run_statuses, cutoff),
-        ).fetchone()
-    return int(row[0])
+def _deleted_counts(counts):
+    return {"deleted_" + name: counts[table] for name, table in _ELIGIBLE.items()}
 
 
-def _eligible_run_audit_count(
-    control_database: Path, run_database: Path, cutoff: str, run_statuses
-) -> int:
-    placeholders = ",".join("?" for _ in run_statuses)
-    # A live readiness check can attach the run database. Admit it first to
-    # preserve the runs -> control order of nested runtime storage reads.
-    with sqlite_mode_guard(run_database, read_only=True), _readonly(control_database) as connection:
-        connection.execute(
-            "attach database ? as run_state",
-            (run_database.resolve().as_uri() + "?mode=ro",),
-        )
-        row = connection.execute(
-            f"""
-            select count(*) from audit_events
-            where exists (
-                select 1 from run_state.runs
-                where run_state.runs.run_id = audit_events.run_id
-                  and run_state.runs.status in ({placeholders})
-                  and julianday(run_state.runs.updated_at) < julianday(?)
-            )
-            """,
-            (*run_statuses, cutoff),
-        ).fetchone()
-        connection.execute("detach database run_state")
-    return int(row[0])
+def _prune_run_audit(db, marks, run_ids, policy_digest):
+    from .storage import _utc_now
+    selection = f"from audit_events where run_id in ({marks})"
+    def verified_links():
+        for seq, previous, digest, payload in db.execute(
+                "select sequence,prev_digest,digest,payload_json " + selection + " order by sequence", run_ids):
+            if _audit_digest(seq, previous, _decode_audit_event(payload)) != digest:
+                raise ValueError("online retention found an invalid audit digest")
+            yield seq, previous, digest
+    count, digest = _retention_links.commitment(verified_links())
+    if not count:
+        return 0
+    _retention_links.initialize(db)
+    receipt, _ = _append_audit_connection(db, {"type": _retention_links.TYPE, "timestamp": _utc_now(),
+                                               "count": count, "links_sha256": digest, "policy_sha256": policy_digest})
+    db.execute("insert into audit_retention_links select sequence,prev_digest,digest,? " + selection,
+               (receipt, *run_ids))
+    return db.execute("delete " + selection, run_ids).rowcount
 
 
-def _eligible_dispatch_count(database: Path, cutoff: str, dispatch_statuses) -> int:
-    placeholders = ",".join("?" for _ in dispatch_statuses)
-    with _readonly(database) as connection:
-        row = connection.execute(
-            f"""
-            select count(*) from schedule_dispatches
-            where status in ({placeholders})
-              and julianday(scheduled_for) < julianday(?)
-            """,
-            (*dispatch_statuses, cutoff),
-        ).fetchone()
-    return int(row[0])
+def _purge_retained_copy(state_dir, settings, policy_digest, databases=None):
+    def seal_compacted_database(path):
+        # Closing the last SQLite writer folds a WAL before its bytes are sealed.
+        if databases is not None:
+            databases[path.name].update(_manifest_entry(state_dir, path.name, "sqlite"))
+
+    run_database, control_database, scheduler_database = component_databases(state_dir, inspect_state_layout(state_dir))
+    if run_database == control_database:
+        with sqlite_connection(control_database, mode="ro") as db:
+            linked = _retention_links.exists(db)
+        if linked:
+            counts = _purge_live(run_database, settings, policy_digest)
+            with sqlite_connection(run_database, mode="rw") as db:
+                db.execute("vacuum")
+            seal_compacted_database(run_database)
+            return counts
+    run_statuses, dispatch_statuses = settings["terminal_run_statuses"], settings["terminal_dispatch_statuses"]
+    cutoff = settings["delete_before"]
+    counts = {"run_cancellations": 0, "run_executions": 0}  # Optional on older stores.
+    for path in dict.fromkeys((control_database, run_database, scheduler_database)):
+        # URI mode is required for the read-only cross-file join on historical layouts.
+        with closing(sqlite3.connect(path, uri=True)) as db:
+            db.execute("pragma foreign_keys=on")
+            db.execute("pragma secure_delete=on")
+            db.execute("begin immediate")
+            available = set(schema.table_names(db))
+            if path in (control_database, run_database):
+                run_table = "runs"
+                if path != run_database:
+                    db.execute("attach database ? as run_state", (run_database.resolve().as_uri() + "?mode=ro",))
+                    run_table = "run_state.runs"
+                ledgers = ["audit_events"] if path == control_database else []
+                if path == run_database:
+                    ledgers.extend(("run_cancellations", "run_executions", "run_summaries", "run_deadline_index",
+                                    "trigger_run_bindings", "run_events", "runs"))
+                counts.update(_purge_copy_ledger(db, available, run_table, "run_id", "updated_at",
+                                                 run_statuses, cutoff, ledgers))
+                if path == control_database:
+                    _ensure_audit_integrity_schema(db, rebuild=True)
+            if path == scheduler_database:
+                counts.update(_purge_copy_ledger(db, available, "schedule_dispatches", "dispatch_id", "scheduled_for",
+                                                 dispatch_statuses, cutoff, ("dispatch_trigger_bindings", "schedule_dispatches")))
+            db.commit()
+            db.execute("vacuum")
+        seal_compacted_database(path)
+    return _deleted_counts(counts)
 
 
-def _nonterminal_run_count(database: Path, run_statuses) -> int:
-    placeholders = ",".join("?" for _ in run_statuses)
-    with _readonly(database) as connection:
-        row = connection.execute(
-            f"select count(*) from runs where status not in ({placeholders})",
-            run_statuses,
-        ).fetchone()
-    return int(row[0])
-
-
-def _claimed_dispatch_count(database: Path) -> int:
-    with _readonly(database) as connection:
-        row = connection.execute(
-            "select count(*) from schedule_dispatches where status = 'claimed'"
-        ).fetchone()
-    return int(row[0])
-
-
-def _readonly(database: Path):
-    return sqlite_connection(database.resolve(), mode="ro")
-
-
-def _table_exists(connection, table: str) -> bool:
-    row = connection.execute(
-        "select 1 from sqlite_master where type = 'table' and name = ?",
-        (table,),
-    ).fetchone()
-    return row is not None
-
-
-def _policy_checksum(policy: Dict[str, object]) -> str:
-    payload = json.dumps(
-        policy,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
-
-
-def _normalize_cutoff(value: object) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError("retention delete_before must be an aware ISO-8601 timestamp")
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError as error:
-        raise ValueError(
-            "retention delete_before must be an aware ISO-8601 timestamp"
-        ) from error
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise ValueError("retention delete_before must be an aware ISO-8601 timestamp")
-    return parsed.astimezone(timezone.utc).isoformat()
-
-
-def _existing_directory(path: Path, label: str) -> Path:
-    value = Path(path).expanduser()
-    if value.is_symlink() or not value.exists() or not value.is_dir():
-        raise ValueError(f"{label} must be an existing non-symlink directory")
-    return value.resolve()
-
-
-def _new_path(path: Path, label: str) -> Path:
-    value = Path(path).expanduser()
-    absolute = value if value.is_absolute() else Path.cwd() / value
-    resolved = absolute.resolve(strict=False)
-    if resolved.exists() or absolute.is_symlink():
-        raise ValueError(f"{label} must not already exist")
-    return resolved
-
-
-def _is_within(path: Path, parent: Path) -> bool:
-    try:
-        path.relative_to(parent)
-        return True
-    except ValueError:
-        return False
+def _purge_copy_ledger(db, available, source, key, timestamp, statuses, cutoff, ledgers):
+    """Select each eligible identity once for all of its historical child tables."""
+    marks = ",".join("?" for _ in statuses)
+    ids = "temp.eligible_" + key
+    db.execute(f"create temp table {ids}(id primary key) without rowid")
+    db.execute(f"insert or ignore into {ids} select {key} from {source} "
+               f"where status in ({marks}) and julianday({timestamp})<julianday(?)", (*statuses, cutoff))
+    return {table: db.execute(f"delete from {table} where {key} in (select id from {ids})").rowcount
+            for table in ledgers if table in available}

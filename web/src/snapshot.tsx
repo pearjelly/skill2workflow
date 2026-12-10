@@ -1,0 +1,66 @@
+import { useMemo } from "preact/hooks";
+import { isRecord, rows } from "./json-records";
+import type { Snapshot } from "./client";
+
+import { auditColumns, Json, Records, runColumns, useRecordView, workflowColumns, type Row } from "./records";
+const views = {
+  runs: { title: "Runs", columns: runColumns },
+  workflows: { title: "Registry", columns: workflowColumns },
+  audit_events: { title: "Audit", columns: auditColumns },
+  connectors: { title: "Connectors", columns: ["id", "name", "kind", "status"] },
+  version_comparisons: { title: "Version changes", columns: [
+    "workflow_id", "versions", "from_status", "to_status", "node_count_delta", "edge_count_delta",
+  ] },
+} as const;
+const stats = {
+  workflow_count: "Workflow versions", run_count: "Runs", audit_event_count: "Audit events", connector_count: "Connectors",
+};
+const countFields = Object.keys(stats) as (keyof typeof stats)[];
+export function readSnapshot(value: unknown): Snapshot {
+  if (!value || typeof value !== "object") throw Error("Choose a control-plane snapshot.");
+  const data = value as Row, summary = data.summary;
+  if (data.schema_version !== "skill2workflow-control-snapshot-0.1.0" || !isRecord(summary)
+      || !countFields.every(key => {
+        const n = summary[key];
+        return typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+      }) || !data.operator_insights || !Object.keys(views).every(key => rows(data[key])))
+    throw Error("Unrecognized control-plane snapshot.");
+  return data as Snapshot;
+}
+export function SnapshotRecords({
+  snapshot,
+  openRun,
+}: {
+  snapshot: Snapshot;
+  openRun?: (id: string) => void;
+}) {
+  const {view: tab, tabs, selected, choose} = useRecordView(views, "runs", snapshot, openRun);
+  const {columns} = views[tab],
+    records = snapshot[tab],
+    bounds = snapshot.window?.[tab];
+  const summary = useMemo(() => JSON.stringify(
+    { summary: snapshot.summary, insights: snapshot.operator_insights }, null, 2,
+  ), [snapshot]);
+  return (
+    <section>
+      <dl class="studio-stats">
+        {countFields.map(key => (
+          <div key={key}>
+            <dt>{stats[key]}</dt>
+            <dd>{snapshot.summary[key]}</dd>
+          </div>
+        ))}
+      </dl>
+      <Records rows={records} columns={columns} filter="Filter records" scroll
+        toolbar={tabs}
+        choose={choose}>
+        <details>
+          <summary>Summary and operator insights</summary>
+          <pre class="studio-json">{summary}</pre>
+        </details>
+        {bounds && <p>{bounds.returned} shown of {bounds.total}</p>}
+      </Records>
+      {selected && <Json data={selected} />}
+    </section>
+  );
+}

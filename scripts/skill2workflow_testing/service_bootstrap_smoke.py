@@ -7,17 +7,20 @@ import json
 import os
 import shutil
 import signal
-import socket
 import stat
-import subprocess
 import sys
-import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Dict
 
+from scripts.skill2workflow_testing.service import (
+    available_port as _available_port,
+    SmokeCLI, source_environment,
+    wait_until_ready as _wait_ready,
+)
 from skill2workflow.service import load_service_config
+from skill2workflow.state_layout import database_names, inspect_state_layout
 
 
 def run_service_bootstrap_smoke(
@@ -30,27 +33,9 @@ def run_service_bootstrap_smoke(
     work_dir.mkdir(parents=True, exist_ok=True)
     workspace = work_dir / "service"
     port = _available_port()
-    environment = os.environ.copy()
-    source = str(repo_root / "src")
-    existing = environment.get("PYTHONPATH")
-    environment["PYTHONPATH"] = source if not existing else source + os.pathsep + existing
-    initialize = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "skill2workflow.cli",
-            "service-init",
-            "--root",
-            str(workspace),
-            "--port",
-            str(port),
-        ],
-        cwd=str(repo_root),
-        env=environment,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
+    cli = SmokeCLI([sys.executable, "-m", "skill2workflow.cli"], repo_root, source_environment(repo_root))
+    init_args = ("service-init", "--root", workspace, "--port", port)
+    initialize = cli.run(*init_args)
     if initialize.returncode != 0:
         raise RuntimeError("service bootstrap initialization failed")
     summary = json.loads(initialize.stdout)
@@ -71,46 +56,14 @@ def run_service_bootstrap_smoke(
         )
     )
 
-    repeat = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "skill2workflow.cli",
-            "service-init",
-            "--root",
-            str(workspace),
-            "--port",
-            str(port),
-        ],
-        cwd=str(repo_root),
-        env=environment,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
+    repeat = cli.run(*init_args)
     no_overwrite = (
         repeat.returncode == 1
         and repeat.stdout == ""
         and secret_path.read_text(encoding="utf-8").strip() == secret
     )
 
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "skill2workflow.cli",
-            "service",
-            "--config",
-            str(config_path),
-        ],
-        cwd=str(repo_root),
-        env=environment,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    graceful_exit = False
-    try:
+    with cli.service(config_path) as process:
         ready = _wait_ready(port, process)
         unauthorized = _status(f"http://127.0.0.1:{port}/metrics") == 401
         metrics_status, metrics = _authenticated_metrics(port, secret)
@@ -119,20 +72,10 @@ def run_service_bootstrap_smoke(
         )
         process.send_signal(signal.SIGTERM)
         graceful_exit = process.wait(timeout=10) == 0
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait(timeout=5)
-        if process.stdout:
-            process.stdout.close()
-        if process.stderr:
-            process.stderr.close()
 
     state_initialized = (
         (config.state_dir / "state-layout.json").is_file()
-        and (config.state_dir / "runs.sqlite3").is_file()
-        and (config.state_dir / "control.sqlite3").is_file()
-        and (config.state_dir / "scheduler.sqlite3").is_file()
+        and all((config.state_dir / name).is_file() for name in database_names(inspect_state_layout(config.state_dir)))
     )
     checks = {
         "workspace_initialized": summary.get("status") == "initialized",
@@ -172,17 +115,6 @@ def main(argv=None) -> int:
     return 0
 
 
-def _wait_ready(port: int, process: subprocess.Popen) -> bool:
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            return False
-        if _status(f"http://127.0.0.1:{port}/readyz") == 200:
-            return True
-        time.sleep(0.05)
-    return False
-
-
 def _status(url: str) -> int:
     try:
         with urllib.request.urlopen(url, timeout=0.5) as response:
@@ -209,12 +141,6 @@ def _authenticated_metrics(port: int, secret: str):
             return int(error.code), ""
         finally:
             error.close()
-
-
-def _available_port() -> int:
-    with socket.socket() as server:
-        server.bind(("127.0.0.1", 0))
-        return int(server.getsockname()[1])
 
 
 def _owner_only(path: Path) -> bool:

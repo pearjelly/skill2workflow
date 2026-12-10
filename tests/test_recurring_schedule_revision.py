@@ -8,8 +8,9 @@ from unittest.mock import patch
 
 from skill2workflow.backup import create_state_backup, restore_state_backup
 from skill2workflow.control_plane import LocalControlPlane
-from skill2workflow.schedules import RecurringScheduleDispatcher, RecurringScheduleStore
+from skill2workflow.schedules import RecurringScheduleStore
 from skill2workflow.service_client import ServiceActionError, patch_recurring_schedule
+from tests.support.schedules import configured_recurring_store, acquire_dispatcher, published_recurring_store, recurring_store
 from tests.test_approval_review import _invoke
 from tests.test_http_json_admission import _runtime
 from tests.test_recurring_schedules import _recurring_definition, _workflow
@@ -18,6 +19,47 @@ from tests.test_service import AUTH_TOKEN, _delete_json, _get_json, _patch_json,
 
 
 class RecurringScheduleRevisionTests(TestCase):
+    def test_store_checks_cursor_before_revision_and_reads_both_in_one_lookup(self):
+        from contextlib import contextmanager
+        from skill2workflow.schedules import RecurringScheduleStore
+        from tests.test_recurring_schedules import _recurring_definition
+
+        with TemporaryDirectory() as tmp:
+            store = RecurringScheduleStore(Path(tmp))
+            definition = store.add(_recurring_definition())
+            meta = definition["schedule"]
+            key = meta["id"]
+            cursor = meta["next_run_at"]
+            revision = store.get_edit_state(key)["revision"]
+            with self.assertRaisesRegex(ValueError, "patch precondition failed"):
+                store.patch_with_result(key, {"enabled": False}, expected_next_run_at="2031-01-01T00:00:00Z",
+                                        expected_revision="invalid")
+            with self.assertRaisesRegex(ValueError, "recurring schedule not found"):
+                store.patch_with_result("missing", {"enabled": False}, expected_next_run_at=cursor, expected_revision="invalid")
+            with self.assertRaisesRegex(ValueError, "expected_revision must"):
+                store.delete_with_result("missing", expected_next_run_at=cursor, expected_revision="invalid")
+            queries = []
+            connect = store._connection
+
+            @contextmanager
+            def traced():
+                with connect() as db:
+                    db.set_trace_callback(queries.append)
+                    try:
+                        yield db
+                    finally:
+                        db.set_trace_callback(None)
+
+            with patch.object(store, "_connection", traced):
+                _, changed = store.patch_with_result(key, {"enabled": False}, expected_next_run_at=cursor,
+                                                     expected_revision=revision)
+            self.assertTrue(changed)
+            reads = [sql for sql in queries if sql.lstrip().lower().startswith("select") and
+                     ("from recurring_schedules" in sql.lower() or "from recurring_schedule_revisions" in sql.lower())]
+            self.assertEqual(len(reads), 1, reads)
+            self.assertIn("recurring_schedule_revisions", reads[0])
+            self.assertNotEqual(store.get_edit_state(key)["revision"], revision)
+
     def test_remote_guard_refuses_stale_edit_when_only_private_input_changed(self):
         with TemporaryDirectory() as tmp:
             config = _service_config(Path(tmp))
@@ -65,10 +107,8 @@ class RecurringScheduleRevisionTests(TestCase):
                 self.assertEqual(store.get(SCHEDULE)['trigger']['input'], winner['trigger']['input'])
 
     def test_edit_state_refuses_an_incomplete_projection_without_fabricating_a_missing_schedule(self):
-        with TemporaryDirectory() as tmp:
-            config = _service_config(Path(tmp))
-            store = RecurringScheduleStore(config.state_dir)
-            store.add(_recurring_definition(extra_schedule={'starts_at': '2099-08-11T00:00:00Z', 'enabled': False}))
+        initial_definition = _recurring_definition(extra_schedule={'starts_at': '2099-08-11T00:00:00Z', 'enabled': False})
+        with configured_recurring_store(_service_config, initial_definition) as (config, store):
             with _runtime(config) as (host, port):
                 origin = f'http://{host}:{port}/api/v1/recurring-schedules'
                 self.assertEqual(_get_json(origin + '/does-not-exist', token=AUTH_TOKEN)[0], 404)
@@ -78,15 +118,10 @@ class RecurringScheduleRevisionTests(TestCase):
                                  (503, {'error': 'recurring schedule edit state unavailable'}))
 
     def test_scheduler_progress_and_noop_do_not_rotate_revision_but_aba_edit_does(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            control = LocalControlPlane(root, storage='sqlite')
-            control.publish_workflow(_workflow())
-            store = RecurringScheduleStore(root)
-            store.add(_recurring_definition())
+        with published_recurring_store(_workflow(), _recurring_definition()) as (_publisher, store):
+            root = store.state_dir
             initial = store.get_edit_state(SCHEDULE)
-            dispatcher = RecurringScheduleDispatcher(root, owner_id='owner', lease_seconds=30)
-            self.assertTrue(dispatcher.try_acquire(now_epoch=1000))
+            dispatcher = acquire_dispatcher(self, root, 'owner', lease_seconds=30)
             self.assertEqual(dispatcher.dispatch_due('2026-08-11T00:00:00Z', now_epoch=1001)['count'], 1)
             current = store.get_edit_state(SCHEDULE)
             self.assertEqual(current['revision'], initial['revision'])
@@ -107,9 +142,7 @@ class RecurringScheduleRevisionTests(TestCase):
             self.assertNotIn(restored['revision'], (current['revision'], disabled['revision']))
 
     def test_prefix_repair_rotates_revision_and_stale_delete_cannot_remove_schedule(self):
-        with TemporaryDirectory() as tmp:
-            store = RecurringScheduleStore(Path(tmp))
-            store.add(_recurring_definition(extra_schedule={'enabled': False}))
+        with recurring_store(_recurring_definition(extra_schedule={'enabled': False})) as store:
             _seed_legacy_prefix(store)
             before = store.get_edit_state(SCHEDULE)
             guard = {'expected_next_run_at': before['next_run_at'], 'expected_revision': before['revision']}
@@ -153,9 +186,7 @@ class RecurringScheduleRevisionTests(TestCase):
             self.assertEqual(json.loads(request.call_args.kwargs['body'])['expected_revision'], revision)
 
     def test_concurrent_guarded_edits_and_rollback_preserve_the_winner(self):
-        with TemporaryDirectory() as tmp:
-            store = RecurringScheduleStore(Path(tmp))
-            store.add(_recurring_definition())
+        with recurring_store(_recurring_definition()) as store:
             original = store.get_edit_state(SCHEDULE)
             guard = {'expected_next_run_at': original['next_run_at'], 'expected_revision': original['revision']}
             barrier = threading.Barrier(2)

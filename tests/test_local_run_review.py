@@ -15,31 +15,25 @@ from skill2workflow.executor import LocalExecutor
 from skill2workflow.quickstart import initialize_quickstart_workspace
 from skill2workflow.sqlite_lock_probe import _wal_writer
 from skill2workflow.storage import SqliteControlStore, SqliteRunStore
+from tests.support.sqlite import before_query, durable_files, install_run_fixture
 from tests.test_approval_preconditions import _approve_in_wal_writer, _control, _sequence, _service
-from tests.test_executor import _AdvancingConnectorRuntime, _TestClock, _approval_workflow, _http_connector_workflow
+from tests.support.connector_runtime import AdvancingConnectorRuntime, WorkflowClock
+from tests.test_executor import _approval_workflow, _http_connector_workflow
 from skill2workflow.service_client import ServiceActionError, fetch_run_detail
+from tests.support.cli import invoke_cli
 
 
 PRIVATE = 'private-local-review-canary'
 
 
 def _inspect(root, run_id, *extra):
-    output, errors = StringIO(), StringIO()
-    with redirect_stdout(output), redirect_stderr(errors):
-        status = main(['control-run', run_id, '--state-dir', str(root), '--storage', 'sqlite', *extra])
-    return status, output.getvalue(), errors.getvalue()
-
-
-def _files(root):
-    return {str(path.relative_to(root)): path.read_bytes()
-            for path in root.rglob('*') if path.is_file()}
+    status, output, errors = invoke_cli('control-run', run_id, '--state-dir', str(root), '--storage', 'sqlite', *extra)
+    return status, output, errors
 
 
 def _page(root, *extra):
-    output, errors = StringIO(), StringIO()
-    with redirect_stdout(output), redirect_stderr(errors):
-        status = main(['control-run-page', '--state-dir', str(root), *extra])
-    return status, output.getvalue(), errors.getvalue()
+    status, output, errors = invoke_cli('control-run-page', '--state-dir', str(root), *extra)
+    return status, output, errors
 
 
 def _page_run(name, *, workflow='workflow_review', status='waiting', node='review'):
@@ -58,8 +52,8 @@ class LocalRunReviewTests(TestCase):
             for code in ('workflow_timeout', 'execution_timeout', 'node_timeout'):
                 with self.subTest(storage=storage, code=code), TemporaryDirectory() as directory:
                     root = Path(directory)
-                    clock = _TestClock()
-                    connector = _AdvancingConnectorRuntime(clock, milliseconds=10)
+                    clock = WorkflowClock()
+                    connector = AdvancingConnectorRuntime(clock, milliseconds=10)
                     control = LocalControlPlane(root, storage=storage)
                     control.executor = LocalExecutor(root, storage=storage, clock=clock, connector_runtime=connector)
                     if code == 'workflow_timeout':
@@ -102,8 +96,10 @@ class LocalRunReviewTests(TestCase):
             state = control.resume_published_run(waiting['run_id'], approved=False)
             self.assertEqual(state['status'], 'failed')
             state['events'][-1]['error_code'] = PRIVATE
-            control.executor.store.save(state)
-            status, output, errors = _inspect(root, state['run_id'], '--redacted')
+            fixture = root / 'unknown-error'
+            with closing(LocalControlPlane(fixture, storage='sqlite')) as seed:
+                seed.executor.store.save(state)
+            status, output, errors = _inspect(fixture, state['run_id'], '--redacted')
             self.assertEqual((status, errors), (0, ''))
             detail = json.loads(output)
             decision = next(event for event in detail['events'] if event['type'] == 'human_gate_resumed')
@@ -139,11 +135,11 @@ class LocalRunReviewTests(TestCase):
             with store._connection() as connection:
                 connection.execute('update runs set updated_at = ?, state_json = ?',
                                    ('2026-11-11T00:00:00+00:00', PRIVATE))
-            before = _files(root)
+            before = durable_files(root)
             args = ('--status', 'waiting', '--workflow-id', 'workflow_review', '--max-items', '2')
             with patch('skill2workflow.cli.LocalControlPlane', side_effect=AssertionError('control created')), \
                  patch.object(SqliteRunStore, '_initialize', side_effect=AssertionError('store initialized')), \
-                 patch('skill2workflow.dashboard.SqliteControlStore', side_effect=AssertionError('audit opened')):
+                 patch.object(SqliteControlStore, '__init__', side_effect=AssertionError('audit opened')):
                 status, output, errors = _page(root, *args)
                 self.assertEqual((status, errors), (0, ''))
                 first = json.loads(output)
@@ -162,7 +158,7 @@ class LocalRunReviewTests(TestCase):
             self.assertEqual(second['window'], {'max_items': 2, 'total': 3, 'returned': 1,
                                                'has_more': False, 'next_cursor': None})
             self.assertNotIn(PRIVATE, output + next_output)
-            self.assertEqual(_files(root), before)
+            self.assertEqual(durable_files(root), before)
 
     def test_local_run_page_refuses_invalid_and_unavailable_state_without_creating_it(self):
         with TemporaryDirectory() as directory:
@@ -171,11 +167,11 @@ class LocalRunReviewTests(TestCase):
                 with self.subTest(args=args):
                     self.assertEqual(_page(root, *args), (1, '', 'local run page unavailable\n'))
                     self.assertFalse(root.exists())
-            store = SqliteRunStore(root)
-            store.db_path.write_text(PRIVATE, encoding='utf-8')
-            before = _files(root)
+            database = SqliteRunStore(root).db_path
+            database.write_text(PRIVATE, encoding='utf-8')
+            before = durable_files(root)
             self.assertEqual(_page(root), (1, '', 'local run page unavailable\n'))
-            self.assertEqual(_files(root), before)
+            self.assertEqual(durable_files(root), before)
 
     def test_local_run_page_caps_printed_bytes_without_partial_output(self):
         with TemporaryDirectory() as directory:
@@ -200,7 +196,7 @@ class LocalRunReviewTests(TestCase):
                 with original(store) as connection:
                     if store.read_only:
                         def insert_between_queries(sql):
-                            if 'group by status' in sql.lower() and not changed:
+                            if 'join runs using (run_id)' in sql.lower() and not changed:
                                 commit(root)
                                 changed.append(True)
                         connection.set_trace_callback(insert_between_queries)
@@ -225,7 +221,9 @@ class LocalRunReviewTests(TestCase):
                 control, _, waiting = _control(root)
                 run_id = waiting['run_id']
                 sequence = _sequence(waiting)
-                with control.executor.store._connection() as connection:
+                with closing(sqlite3.connect(control.executor.store.db_path)) as connection, connection:
+                    # Simulate an external writer producing an inconsistent parent/child pair.
+                    connection.execute('pragma foreign_keys=off')
                     if damage.startswith('summary_'):
                         column = {'summary_status': 'status', 'summary_node': 'current_node',
                                   'summary_workflow': 'workflow_id', 'summary_version': 'workflow_version'}[damage]
@@ -268,7 +266,7 @@ class LocalRunReviewTests(TestCase):
                 control, _, waiting = _control(root)
                 if damage == 'sparse_state':
                     waiting['events'].append(None)
-                    control.executor.store.save(waiting)
+                    install_run_fixture(control.executor.store, waiting)
                 else:
                     with control.executor.store._connection() as connection:
                         if damage == 'missing_first':
@@ -336,15 +334,14 @@ class LocalRunReviewTests(TestCase):
             with control.executor.store._connection() as connection:
                 connection.execute('update runs set state_json = ?', (PRIVATE,))
             (root / 'audit.log.jsonl').write_text(PRIVATE, encoding='utf-8')
-            before = _files(root)
+            before = durable_files(root)
             with patch('skill2workflow.dashboard.LocalControlPlane', side_effect=AssertionError('executor created')), \
                     patch.object(SqliteRunStore, '_initialize', side_effect=AssertionError('run schema changed')), \
-                    patch.object(SqliteControlStore, '_initialize', side_effect=AssertionError('audit schema changed')), \
-                    patch.object(SqliteControlStore, '_import_json_state', side_effect=AssertionError('JSON imported')):
+                    patch.object(SqliteControlStore, '_initialize', side_effect=AssertionError('audit schema changed')):
                 detail = dashboard.build_local_run_review(root, waiting['run_id'], storage='sqlite')
             self.assertEqual(detail['run']['current_node'], waiting['current_node'])
             self.assertNotIn(PRIVATE, json.dumps(detail))
-            self.assertEqual(_files(root), before)
+            self.assertEqual(durable_files(root), before)
 
     def test_unavailable_or_unsafe_state_is_not_initialized_or_disclosed(self):
         for kind in ('missing', 'legacy', 'missing_database', 'symlink', 'fifo', 'corrupt', 'schema', 'projection',
@@ -355,7 +352,7 @@ class LocalRunReviewTests(TestCase):
                 if kind != 'missing':
                     control, _, waiting = _control(root)
                     run_id = waiting['run_id']
-                    database = root / 'runs.sqlite3'
+                    database = control.executor.store.db_path
                     if kind == 'legacy':
                         (root / 'state-layout.json').unlink()
                     elif kind == 'missing_database':
@@ -368,6 +365,7 @@ class LocalRunReviewTests(TestCase):
                         database.unlink()
                         os.mkfifo(database)
                     elif kind == 'corrupt':
+                        del control  # close pooled writers before damaging the durable file
                         database.write_text(PRIVATE, encoding='utf-8')
                     elif kind in ('schema', 'projection'):
                         with control.executor.store._connection() as connection:
@@ -376,9 +374,9 @@ class LocalRunReviewTests(TestCase):
                             else:
                                 connection.execute('update run_summaries set detail_projection_json = ?', (PRIVATE,))
                     elif kind == 'missing_control':
-                        (root / 'control.sqlite3').unlink()
+                        database.unlink()
                     elif kind == 'corrupt_audit':
-                        with closing(sqlite3.connect(root / 'control.sqlite3')) as connection, connection:
+                        with closing(sqlite3.connect(database)) as connection, connection:
                             connection.execute('update audit_events set payload_json = ?', (PRIVATE,))
                 before_names = sorted(str(path.relative_to(Path(directory))) for path in Path(directory).rglob('*'))
                 status, output, errors = _inspect(root, run_id, '--redacted')
@@ -397,10 +395,10 @@ class LocalRunReviewTests(TestCase):
 
     def test_readonly_connections_use_explicit_uri_and_reject_writes(self):
         with TemporaryDirectory() as directory:
-            root = Path(directory) / 'state ?#空间'
-            _control(root)
             connect = sqlite3.connect
             for store_type in (SqliteRunStore, SqliteControlStore):
+                root = Path(directory) / store_type.__name__ / 'state ?#空间'
+                _control(root)
                 with patch('skill2workflow.storage.sqlite3.connect', wraps=connect) as opened:
                     store = store_type(root, read_only=True)
                     with store._connection() as connection:
@@ -419,21 +417,26 @@ class LocalRunReviewTests(TestCase):
     def test_event_tail_is_bounded_and_oversized_output_is_refused_not_clipped(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            control, _, waiting = _control(root)
+            _, _, waiting = _control(root)
             waiting['events'] = [{'type': 'node_completed', 'node_id': 'start'} for _ in range(75)] + [
                 {'type': 'human_gate_waiting', 'node_id': waiting['current_node']}]
-            control.executor.store.save(waiting)
+            fixture = root / 'long-tail'
+            SqliteControlStore(fixture)
+            store = SqliteRunStore(fixture)
+            store.save(waiting)
             # Damage outside the selected 50-event tail is not a full-history audit.
-            with control.executor.store._connection() as connection:
+            with store._connection() as connection:
                 connection.execute('delete from run_events where run_id = ? and sequence = 1', (waiting['run_id'],))
-            status, output, errors = _inspect(root, waiting['run_id'], '--redacted')
+            status, output, errors = _inspect(fixture, waiting['run_id'], '--redacted')
             self.assertEqual((status, errors), (0, ''))
             detail = json.loads(output)
             self.assertEqual(detail['window'], {'max_events': 50, 'total': 76, 'returned': 50, 'truncated': True})
             self.assertEqual([event['sequence'] for event in detail['events']], list(range(27, 77)))
             waiting['workflow']['nodes'] += [{'id': 'extra_' + str(index), 'type': 'end'} for index in range(1000)]
-            control.executor.store.save(waiting)
-            self.assertEqual(_inspect(root, waiting['run_id'], '--redacted'),
+            oversized = root / 'oversized'
+            with closing(LocalControlPlane(oversized, storage='sqlite')) as seed:
+                seed.executor.store.save(waiting)
+            self.assertEqual(_inspect(oversized, waiting['run_id'], '--redacted'),
                              (1, '', 'local run review unavailable\n'))
 
     def test_live_wal_summary_and_waiting_ordinal_remain_one_snapshot(self):
@@ -442,30 +445,9 @@ class LocalRunReviewTests(TestCase):
             writer, _, waiting = _control(root)
             original, changed = SqliteRunStore._connection, []
 
-            class Cursor:
-                def __init__(self, cursor):
-                    self.cursor = cursor
-
-                def fetchone(self):
-                    row = self.cursor.fetchone()
-                    changed.append(commit(root, waiting['run_id']))
-                    return row
-
-            class Connection:
-                def __init__(self, connection):
-                    self.connection = connection
-
-                def execute(self, sql, *args):
-                    cursor = self.connection.execute(sql, *args)
-                    return Cursor(cursor) if 'from run_summaries' in sql else cursor
-
-            @contextmanager
-            def during_read(store):
-                with original(store) as connection:
-                    yield Connection(connection) if store.read_only else connection
-
             with _wal_writer(writer.executor.store.db_path, _approve_in_wal_writer) as commit:
-                with patch.object(SqliteRunStore, '_connection', new=during_read):
+                opening = before_query(original, "from run_events", lambda: changed.append(commit(root, waiting["run_id"])))
+                with patch.object(SqliteRunStore, "_connection", opening):
                     detail = dashboard.build_local_run_review(root, waiting['run_id'], storage='sqlite')
                 gate = [event for event in detail['events'] if event['type'] == 'human_gate_waiting'][-1]
                 self.assertEqual((detail['run']['current_node'], gate['node_id'], gate['sequence']),

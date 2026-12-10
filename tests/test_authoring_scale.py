@@ -44,7 +44,7 @@ class AuthoringScaleTests(TestCase):
                 module_line_visits(compiler, compiler.compile_ir_to_workflow, ir),
                 module_line_visits(visualizer, visualizer.workflow_to_litegraph, workflow),
             )
-        for operation, small, large in zip(("wiring DSL", "projecting links"), counts[64], counts[256]):
+        for operation, small, large in zip(("wiring DSL", "projecting links"), counts[64], counts[256], strict=True):
             with self.subTest(operation=operation):
                 self.assertGreater(small, 0)
                 self.assertLess(large, 6 * small, "quadrupling a checklist should not cause quadratic scans")
@@ -58,7 +58,7 @@ class AuthoringScaleTests(TestCase):
         self.assertEqual(ids, ["start", *(f"node_{i:03d}_record_item_{i}" for i in range(1, n + 1)), "failure", "end"])
         self.assertEqual(
             [(e["from"], e["to"]) for e in edges],
-            list(zip(ids[: n + 1], ids[1 : n + 1] + ["end"])) + [(i, "failure") for i in ids[1 : n + 1]],
+            list(zip(ids[: n + 1], ids[1 : n + 1] + ["end"], strict=True)) + [(i, "failure") for i in ids[1 : n + 1]],
         )
         graph = visualizer.workflow_to_litegraph(workflow)
         self.assertEqual(graph["links"][n + 1 :], [[n + 2 + i, 2 + i, 1, n + 2, i, "flow"] for i in range(n)])

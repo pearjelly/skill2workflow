@@ -5,9 +5,18 @@ maps are JSON dictionaries; core container and identity fields are typed.
 These annotations do not replace runtime validation or introduce dependencies.
 """
 
-from typing import Any, Dict, List, TypedDict
+import re
+from typing import Any, Dict, List, Literal, TypedDict, get_args
 
 JSONMap = Dict[str, Any]
+ExecutionStatus = Literal["created", "running", "waiting", "completed", "failed", "cancelled", "interrupted"]
+RUN_STATES = get_args(ExecutionStatus)
+LOCAL_RUN_ID_PATTERN = r"^run_[A-Za-z0-9_-]{1,123}$"
+_LOCAL_RUN_ID = re.compile(LOCAL_RUN_ID_PATTERN)
+
+
+def is_local_run_id(value):
+    return isinstance(value, str) and _LOCAL_RUN_ID.fullmatch(value) is not None
 
 
 class SkillIR(TypedDict, total=False):

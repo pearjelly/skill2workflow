@@ -22,7 +22,7 @@ source. It uses the fixed metric labels `status` and `status_class` only.
 ## Panels
 
 - service readiness and scheduler-lease ownership;
-- current in-flight business requests against the fixed 16-slot budget;
+- current in-flight business requests with a starter threshold of 16;
 - durable uncertain dispatch count;
 - HTTP response rate by fixed response class;
 - run attention states (`running`, `waiting`, `failed`, `interrupted`, and

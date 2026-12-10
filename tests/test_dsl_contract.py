@@ -2,6 +2,8 @@ import json
 from pathlib import Path
 from unittest import TestCase
 
+from tests.support.workflows import invalid_step_edges
+
 from skill2workflow.compiler import validate_workflow, validate_workflow_structured
 
 
@@ -75,21 +77,8 @@ class DslContractTests(TestCase):
                 self.assertEqual(validate_workflow_structured(workflow), [])
 
     def test_structured_validation_errors_have_codes_paths_and_messages(self):
-        workflow = {
-            "schema_version": "0.1.0",
-            "workflow": {"id": "workflow_invalid", "name": "invalid", "version": "0.1.0", "status": "draft"},
-            "entry": "missing",
-            "nodes": [
-                {"id": "start", "type": "start", "title": "Start", "on_success": "step"},
-                {"id": "step", "type": "step", "title": "Step", "on_success": "end", "on_failure": "failure"},
-                {"id": "failure", "type": "failure", "title": "Failure"},
-                {"id": "end", "type": "end", "title": "End"},
-            ],
-            "edges": [
-                {"id": "edge_1", "from": "start", "to": "missing", "condition": None, "label": "next"},
-                {"id": "edge_1", "from": "step", "to": "end", "condition": None, "label": "next"},
-            ],
-        }
+        workflow = invalid_step_edges()
+        workflow["entry"] = "missing"
 
         errors = validate_workflow_structured(workflow)
 

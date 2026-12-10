@@ -2,31 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import os as os
 import re
-import selectors
 import signal
 import socket
-import socketserver
 import sqlite3
-import stat
 import threading
 import time
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable, Dict, Optional, Tuple
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from . import __version__ as __version__
 from ._json_values import DuplicateJsonKeyError, request_json_object as request_json_object, unique_json_object
-from ._secret_file import read_secret_file, read_stable_regular_file
+from .security.safe_io import require_private_directory as _require_private_directory, file_identity, read_stable_regular_file
 from .backup import (
-    MAX_REMOTE_BACKUP_INVENTORY_ITEMS,
-    MAX_REMOTE_BACKUP_INVENTORY_PAGE_ITEMS,
     build_remote_backup_inventory as build_remote_backup_inventory,
     build_remote_backup_inventory_page as build_remote_backup_inventory_page,
     build_remote_backup_retention_plan as build_remote_backup_retention_plan,
@@ -37,15 +33,16 @@ from .backup import (
 from .artifact_io import WorkflowCandidateMismatch as WorkflowCandidateMismatch, validate_expected_candidate_checksum as validate_expected_candidate_checksum
 from .approval_review import _approval_outcome_report as _approval_outcome_report
 from .control_plane import (
-    LocalControlPlane, MAX_RUN_AUDIT_PAGE_ITEMS, MAX_RUN_AUDIT_PAGE_RESPONSE_BYTES as MAX_RUN_AUDIT_PAGE_RESPONSE_BYTES,
+    LocalControlPlane as LocalControlPlane, MAX_RUN_AUDIT_PAGE_ITEMS, MAX_RUN_AUDIT_PAGE_RESPONSE_BYTES as MAX_RUN_AUDIT_PAGE_RESPONSE_BYTES,
     MAX_RUN_AUDIT_SUMMARY_RESPONSE_BYTES as MAX_RUN_AUDIT_SUMMARY_RESPONSE_BYTES, RUN_AUDIT_SUMMARY_SCHEMA_VERSION as RUN_AUDIT_SUMMARY_SCHEMA_VERSION,
     WaitingAuditConflict as WaitingAuditConflict, last_recorded_approval as last_recorded_approval, normalize_expected_waiting_sequence, run_audit_page_position,
 )
-from .connectors import ConnectorRuntime, normalize_http_allowed_origins
+from .connectors import ConnectorRuntime
+from .domain.config import ServiceDocument
 from .credentials import (
+    MAX_AUTH_TOKEN_BYTES as MAX_AUTH_TOKEN_BYTES, read_service_bearer_token as read_service_bearer_token,
     DirectoryCredentialProvider,
     LarkTenantAccessTokenCredentialProvider,
-    validate_lark_tenant_access_token_config,
 )
 from .explain import (
     MAX_WORKFLOW_EXPLANATION_BYTES,
@@ -65,7 +62,6 @@ from .dashboard import (
     MAX_LIVE_SNAPSHOT_BYTES,
     MAX_RECURRING_SCHEDULE_LIST_ITEMS as MAX_RECURRING_SCHEDULE_LIST_ITEMS,
     MAX_RECURRING_SCHEDULE_DISPATCH_LIST_ITEMS as MAX_RECURRING_SCHEDULE_DISPATCH_LIST_ITEMS,
-    MAX_RECURRING_SCHEDULE_DISPATCH_PAGE_ITEMS,
     MAX_RECURRING_SCHEDULE_DISPATCH_REVIEW_RESPONSE_BYTES as MAX_RECURRING_SCHEDULE_DISPATCH_REVIEW_RESPONSE_BYTES,
     MAX_RECURRING_SCHEDULE_CREATE_RESPONSE_BYTES as MAX_RECURRING_SCHEDULE_CREATE_RESPONSE_BYTES,
     MAX_RECURRING_SCHEDULE_UPDATE_RESPONSE_BYTES as MAX_RECURRING_SCHEDULE_UPDATE_RESPONSE_BYTES,
@@ -91,7 +87,6 @@ from .dashboard import (
     build_run_list_from_control as build_run_list_from_control,
     build_run_page_from_control as build_run_page_from_control,
     build_audit_event_page_from_control as build_audit_event_page_from_control,
-    MAX_AUDIT_EVENT_LIST_ITEMS,
     build_support_bundle_from_control as build_support_bundle_from_control,
 )
 from .schedules import (
@@ -99,8 +94,7 @@ from .schedules import (
     MAX_RECURRING_SCHEDULE_UPDATE_RECEIPT_BYTES as MAX_RECURRING_SCHEDULE_UPDATE_RECEIPT_BYTES,
     RecurringScheduleDispatcher, ScheduleKeyRepairConflict as ScheduleKeyRepairConflict, ScheduleRevisionConflict as ScheduleRevisionConflict,
     ScheduleTriggerKeyError as ScheduleTriggerKeyError, SchedulerLeaseError, ScheduleUpdateOperationConflict as ScheduleUpdateOperationConflict,
-    valid_recurring_schedule_edit_state as valid_recurring_schedule_edit_state, validate_recurring_schedule_revision,
-    validate_recurring_schedule_update_operation, validate_recurring_schedule_update_operation_id,
+    valid_recurring_schedule_edit_state as valid_recurring_schedule_edit_state,
 )
 from .retention import (
     build_state_retention_readiness_report as build_state_retention_readiness_report,
@@ -117,19 +111,15 @@ from .operational_readiness import (
     _workspace_proof_for_identity,
     validate_workspace_readiness_request as validate_workspace_readiness_request,
 )
-from .state_layout import ensure_service_state_layout, mark_service_state_initialized
-from .state_layout import (
-    CURRENT_STATE_LAYOUT_VERSION,
-    EMPTY_STATE_LAYOUT,
-    inspect_state_layout,
-    validate_current_state_marker,
-)
+from .state_layout import EMPTY_STATE_LAYOUT, ensure_service_state_layout, inspect_service_layout, mark_service_state_initialized
 from .telemetry import RuntimeTelemetry
 from .storage import ExecutionFencedError as ExecutionFencedError
+from .service_routes import MUTATING_ROUTE_LABELS, pagination
 from .triggers import TriggerIdempotencyError as TriggerIdempotencyError
 from .webhooks import (
-    MAX_REQUEST_BODY_BYTES,
-    WebhookError,
+    _content_length as _content_length,
+    MAX_REQUEST_BODY_BYTES as MAX_REQUEST_BODY_BYTES,
+    WebhookError as WebhookError,
     handle_webhook_request as handle_webhook_request,
     read_request_body as read_request_body,
 )
@@ -145,8 +135,6 @@ WORKFLOW_RELEASE_PREFLIGHT_SCHEMA_VERSION = (
 WORKFLOW_PROMOTION_SCHEMA_VERSION = "skill2workflow-workflow-promotion-0.1.0"
 WORKFLOW_DIFF_SCHEMA_VERSION = "skill2workflow-workflow-diff-0.1.0"
 WORKFLOW_DEPRECATION_SCHEMA_VERSION = "skill2workflow-workflow-deprecation-0.1.0"
-_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
-MAX_AUTH_TOKEN_BYTES = 16 * 1024
 MAX_SERVICE_CONFIG_BYTES = 64 * 1024
 MAX_SERVICE_CONFIG_NESTING = 16  # The current config uses at most three nested containers.
 LIVE_CONTROL_SNAPSHOT_MAX_ITEMS = 100
@@ -178,27 +166,9 @@ MAX_WORKFLOW_EXPLANATION_RESPONSE_BYTES = MAX_WORKFLOW_EXPLANATION_BYTES
 MAX_RETENTION_READINESS_RESPONSE_BYTES = 16 * 1024
 MAX_OPERATIONAL_READINESS_RESPONSE_BYTES = 16 * 1024
 MAX_RECURRING_SCHEDULE_ACTION_RESPONSE_BYTES = 16 * 1024
-MAX_CONCURRENT_BUSINESS_REQUESTS = 16
-_TRIGGER_RECEIPT_PATH = "/api/v1/trigger-receipts"
-_TRIGGER_RUN_REVIEW_PATH = "/api/v1/trigger-run-reviews"
 REQUEST_SOCKET_TIMEOUT_SECONDS = 5.0
 WORKFLOW_DEADLINE_SWEEP_INTERVAL_SECONDS = 1.0
 MAX_SERVICE_SCHEDULER_BATCH = 100
-_MUTATING_REQUEST_ROUTES = frozenset(
-    {
-        "workflow_trigger",
-        "workflow_release",
-        "workflow_promotion",
-        "workflow_deprecation",
-        "recurring_schedule_action",
-        "recurring_schedule_create",
-        "recurring_schedule_update",
-        "recurring_schedule_patch",
-        "recurring_schedule_delete",
-        "run_resume",
-        "run_cancel",
-    }
-)
 
 
 @dataclass(frozen=True)
@@ -215,6 +185,12 @@ class ServiceConfig:
     http_allowed_origins: Optional[Tuple[str, ...]] = None
     lark_tenant_access_token: Optional[Dict[str, str]] = None
     recurring_dispatch_enabled: bool = True
+    notifications_file: Optional[Path] = None
+    adapters_file: Optional[Path] = None
+    access_file: Optional[Path] = None
+    postgres_dsn_file: Optional[Path] = None
+    postgres_workspace: str = ""
+    worker_concurrency: int = 128
 
     def loopback_origin(self) -> str:
         """Return the configured service origin without opening workspace files."""
@@ -271,108 +247,31 @@ def _check_service_config_nesting(raw: bytes) -> None:
 
 
 def parse_service_config(payload: object) -> ServiceConfig:
-    """Validate a decoded service configuration without reading the filesystem."""
-
-    if not isinstance(payload, dict):
-        raise ValueError("service config must be a JSON object")
-    if set(payload) != {"schema_version", "service", "runtime", "auth", "credentials"}:
-        raise ValueError(
-            "service config must contain only schema_version, service, runtime, auth, and credentials"
-        )
-    if payload.get("schema_version") != SERVICE_SCHEMA_VERSION:
-        raise ValueError(f"service config schema_version must be {SERVICE_SCHEMA_VERSION}")
-
-    service = payload.get("service")
-    runtime = payload.get("runtime")
-    auth = payload.get("auth")
-    credentials = payload.get("credentials")
-    if not isinstance(service, dict) or set(service) != {"host", "port"}:
-        raise ValueError("service config service must contain only host and port")
-    if not isinstance(runtime, dict) or not set(runtime).issubset(
-        {"state_dir", "storage", "backup_parent_dir", "http_allowed_origins", "recurring_dispatch_enabled"}
-    ) or set(runtime) < {"state_dir", "storage"}:
-        raise ValueError(
-            "service config runtime must contain state_dir and storage, with optional "
-            "backup_parent_dir, http_allowed_origins, and recurring_dispatch_enabled"
-        )
-    if not isinstance(auth, dict) or set(auth) != {"provider", "token_file"}:
-        raise ValueError("service config auth must contain only provider and token_file")
-    if auth.get("provider") != "bearer_token_file":
-        raise ValueError("service config auth.provider must be bearer_token_file")
-    if not isinstance(credentials, dict) or not set(credentials).issubset(
-        {"provider", "directory", "lark_tenant_access_token"}
-    ) or set(credentials) < {"provider", "directory"}:
-        raise ValueError("service config credentials must contain provider and directory, with optional lark_tenant_access_token")
-    if credentials.get("provider") != "directory":
-        raise ValueError("service config credentials.provider must be directory")
-
-    host = service.get("host")
-    port = service.get("port")
-    state_dir_value = runtime.get("state_dir")
-    storage = runtime.get("storage")
-    recurring_dispatch_enabled = runtime.get("recurring_dispatch_enabled", True)
-    if type(recurring_dispatch_enabled) is not bool:
-        raise ValueError("service runtime.recurring_dispatch_enabled must be a boolean")
-    auth_token_file = _absolute_path(auth.get("token_file"), "service auth.token_file")
-    credential_dir = _absolute_path(credentials.get("directory"), "service credentials.directory")
-    lark_tenant_access_token = credentials.get("lark_tenant_access_token")
-    if lark_tenant_access_token is not None:
-        if not isinstance(lark_tenant_access_token, dict) or set(lark_tenant_access_token) != {
-            "handle", "app_id", "app_secret_handle"
-        }:
-            raise ValueError("service credentials.lark_tenant_access_token is invalid")
-        try:
-            validate_lark_tenant_access_token_config(
-                handle=lark_tenant_access_token.get("handle"),
-                app_id=lark_tenant_access_token.get("app_id"),
-                app_secret_handle=lark_tenant_access_token.get("app_secret_handle"),
-            )
-        except (TypeError, ValueError):
-            raise ValueError("service credentials.lark_tenant_access_token is invalid") from None
-    backup_parent_dir = (
-        _absolute_path(runtime.get("backup_parent_dir"), "service runtime.backup_parent_dir")
-        if "backup_parent_dir" in runtime
-        else None
-    )
-    try:
-        http_allowed_origins = normalize_http_allowed_origins(
-            runtime.get("http_allowed_origins"),
-            label="service runtime.http_allowed_origins",
-        )
-    except ValueError:
-        raise
-    if not isinstance(host, str) or host not in _LOOPBACK_HOSTS:
-        raise ValueError(
-            "service host must be an explicit loopback address behind the external TLS boundary"
-        )
-    if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= 65535:
-        raise ValueError("service port must be an integer from 0 through 65535")
-    if not isinstance(state_dir_value, str) or not state_dir_value.strip():
-        raise ValueError("service runtime.state_dir must be a non-empty absolute path")
-    state_dir = Path(state_dir_value)
-    if not state_dir.is_absolute():
-        raise ValueError("service runtime.state_dir must be an absolute path")
-    if storage != "sqlite":
-        raise ValueError("service runtime.storage must be sqlite")
+    """Validate the wire document before constructing local paths or opening files."""
+    doc = ServiceDocument.read(payload)
+    runtime = doc.runtime
+    optional_paths = {key: Path(value) for key, value in runtime.model_dump(exclude_unset=True).items()
+                      if key in ("backup_parent_dir", "adapters_file", "notifications_file", "postgres_dsn_file")}
+    lark = doc.credentials.lark_tenant_access_token
     return ServiceConfig(
-        host=host,
-        port=port,
-        state_dir=state_dir,
-        storage=storage,
-        auth_token_file=auth_token_file,
-        credential_dir=credential_dir,
-        lark_tenant_access_token=lark_tenant_access_token,
-        backup_parent_dir=backup_parent_dir,
-        http_allowed_origins=http_allowed_origins,
-        recurring_dispatch_enabled=recurring_dispatch_enabled,
+        host=doc.service.host, port=doc.service.port, state_dir=Path(runtime.state_dir), storage=runtime.storage,
+        auth_token_file=Path(doc.auth.token_file), credential_dir=Path(doc.credentials.directory),
+        access_file=Path(doc.auth.access_file) if doc.auth.access_file else None,
+        lark_tenant_access_token=lark.model_dump() if lark else None,
+        postgres_workspace=runtime.postgres_workspace, worker_concurrency=runtime.worker_concurrency,
+        recurring_dispatch_enabled=runtime.recurring_dispatch_enabled,
+        http_allowed_origins=tuple(runtime.http_allowed_origins) or None, **optional_paths,
     )
 
 
 class FileBearerTokenAuthenticator:
-    """Authenticate one team token from an external file, rereading it per request."""
+    """Authenticate against the current private token file identity."""
 
     def __init__(self, token_file: Path):
         self.token_file = Path(token_file)
+        self._cache_lock = threading.Lock()
+        self._token_identity = None
+        self._token = ""
         self._read_token()
 
     def is_ready(self) -> bool:
@@ -398,86 +297,95 @@ class FileBearerTokenAuthenticator:
         )
 
     def _read_token(self) -> str:
-        return read_service_bearer_token(self.token_file)
+        with self._cache_lock:
+            try:
+                identity = file_identity(self.token_file.lstat())
+                if self._token_identity != identity:
+                    self._token_identity = None
+                    self._token = ""
+                    token = read_service_bearer_token(self.token_file)
+                    if file_identity(self.token_file.lstat()) != identity:
+                        raise ValueError("service auth token file changed while being read")
+                    self._token_identity, self._token = identity, token
+                return self._token
+            except OSError as error:
+                self._token_identity, self._token = None, ""
+                raise ValueError("service auth token file is unavailable") from error
 
 
-def read_service_bearer_token(token_file: Path) -> str:
-    """Read one private Bearer token through a bounded, identity-checked descriptor."""
-
-    payload = read_secret_file(
-        token_file,
-        label="service auth token file",
-        max_bytes=MAX_AUTH_TOKEN_BYTES,
-        oversized_message="service auth token file exceeds the size limit",
-    )
+@contextmanager
+def cleanup_on_exit(cleanup):
+    """Run cleanup on every exit while preserving an earlier startup or serving error."""
     try:
-        token = payload.decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise ValueError("service auth token file is unavailable") from error
-    if token.endswith("\r\n"):
-        token = token[:-2]
-    elif token.endswith("\n"):
-        token = token[:-1]
-    if len(token.encode("utf-8")) < 32 or "\r" in token or "\n" in token:
-        raise ValueError("service auth token must be one line with at least 32 UTF-8 bytes")
-    return token
+        yield
+    except BaseException:
+        with suppress(BaseException):
+            cleanup()
+        raise
+    else:
+        cleanup()
 
 
 class RuntimeService:
     """Own one local HTTP server and its readiness lifecycle."""
 
-    def __init__(self, config: ServiceConfig, event_logger=None):
+    def __init__(self, config: ServiceConfig, event_logger=None, *, _bind_listener=True, _authenticator=None):
         self.config = config
-        validate_service_runtime_environment(config)
+        self.backend = self.scheduler = self.control_plane = self._server = None
+        try:
+            self._initialize(config, event_logger, _authenticator)
+            if _bind_listener:
+                self._server = _RuntimeListener(config.host, config.port)
+            self._log_lifecycle("starting")
+        except BaseException:
+            self._abort_startup()
+            raise
+
+    def _initialize(self, config, event_logger, authenticator):
+        authenticator, directory_credentials, _ = _inspect_runtime_environment(config, authenticator)
         self._workspace_identity = _workspace_directory_identity(config.state_dir)
-        ensure_service_state_layout(config.state_dir)
-        self.telemetry = RuntimeTelemetry(config.state_dir)
-        self.authenticator = FileBearerTokenAuthenticator(config.auth_token_file)
-        directory_credentials = DirectoryCredentialProvider(config.credential_dir)
+        if config.storage == "postgres":
+            from .persistence.postgres import PostgresBackend
+            self.backend = PostgresBackend.from_config(config)
+        else:
+            ensure_service_state_layout(config.state_dir)
+        self.telemetry = RuntimeTelemetry(config.state_dir, backend=self.backend)
+        # State initialization may overlap token rotation or changes to credentials.
+        # Recheck at the same point without rereading a token with the same identity.
+        authenticator._read_token()
+        if not directory_credentials.is_ready():
+            raise ValueError("credential directory must be a private non-symlink directory")
+        self.authenticator = authenticator
         self.credential_provider = directory_credentials
         if config.lark_tenant_access_token is not None:
             self.credential_provider = LarkTenantAccessTokenCredentialProvider(
                 directory_credentials,
                 **config.lark_tenant_access_token,
             )
-        self.connector_runtime = ConnectorRuntime(
-            http_allowed_origins=config.http_allowed_origins,
-        )
+        self.connector_runtime = _service_connector_runtime(config)
         self.scheduler = ServiceScheduleLoop(
             config.state_dir,
             credential_provider=self.credential_provider,
             connector_runtime=self.connector_runtime,
             telemetry=self.telemetry,
             recurring_dispatch_enabled=config.recurring_dispatch_enabled,
+            queued=True,
+            storage=self.backend or config.storage,
         )
-        self.control_plane = LocalControlPlane(
-            config.state_dir,
-            storage=config.storage,
-            credential_provider=self.credential_provider,
-            connector_runtime=self.connector_runtime,
-            execution_owner=self.scheduler.dispatcher.owner_id,
-        )
-        inspect_state_backup_readiness(
-            config.state_dir,
-            require_stopped=False,
-        )
-        mark_service_state_initialized(config.state_dir)
+        # HTTP, queued and scheduled work use the same owner. Request-specific
+        # execution guards belong to the calling context, not to the control plane.
+        self.control_plane = self.scheduler.dispatcher.control_plane
+        if self.backend is None:
+            inspect_state_backup_readiness(config.state_dir, require_stopped=False)
+            mark_service_state_initialized(config.state_dir)
         if _workspace_directory_identity(config.state_dir) != self._workspace_identity:
             raise ValueError("service state directory changed during startup")
         self.event_logger = event_logger
-        self._request_admission = threading.BoundedSemaphore(
-            MAX_CONCURRENT_BUSINESS_REQUESTS
-        )
-        # Lifecycle transitions can be driven by the serving thread, a signal
-        # handler, or an embedding caller.  An RLock keeps the ready/draining
-        # decision atomic and remains safe when a signal is delivered while
-        # the serving thread already owns the lock.
+        # The serving thread and embedding callers can request a drain concurrently.
         self._lifecycle_lock = threading.RLock()
         self._status = "starting"
+        self._shutdown_requested = False
         self._shutdown_writer: Optional[socket.socket] = None
-        self._server = _http_server(config.host, config.port, _handler_for(self))
-        self._server.timeout = 0.2
-        self._log_lifecycle("starting")
 
     @property
     def status(self) -> str:
@@ -494,13 +402,16 @@ class RuntimeService:
             _workspace_proof_for_identity(current, challenge), expected,
         )
 
+    def rejects_during_drain(self, method, route):
+        return self.status == "draining" and method != "GET" and route in MUTATING_ROUTE_LABELS
+
     def readiness(self):
         if self.status != "ready":
             return 503, {"service": "skill2workflow", "status": "not_ready"}
         try:
             if not self.authenticator.is_ready() or not self.credential_provider.is_ready():
                 raise ValueError("security provider unavailable")
-            if not self.scheduler.is_ready():
+            if self.backend is None and not self.scheduler.is_ready():
                 raise ValueError("scheduler lease unavailable")
             self.control_plane.check_workflow_registry()
         except (OSError, sqlite3.Error, ValueError):
@@ -510,6 +421,16 @@ class RuntimeService:
             "status": "ready",
             "storage": self.config.storage,
         }
+
+    def request_shutdown_from_signal(self, _signum, _frame):
+        # A signal may interrupt a logger write or a scheduler critical section.
+        # Run the drain on the next loop iteration, after those locks are released.
+        self._shutdown_requested = True
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # ASGI startup observes the pending request before marking ready.
+        loop.call_soon_threadsafe(self.begin_shutdown)
 
     def begin_shutdown(self) -> None:
         with self._lifecycle_lock:
@@ -524,81 +445,33 @@ class RuntimeService:
                         # just before select(). No connection to the HTTP port.
                         self._shutdown_writer.close()
 
-    def admit_request(self, route: str) -> str:
-        """Atomically decide whether one request may enter the service.
-
-        The lifecycle decision and business-request semaphore acquisition share
-        one short critical section.  A request admitted before shutdown may
-        finish normally; a mutating request arriving after ``draining`` is
-        published is rejected before authentication, body parsing, or any
-        control-plane side effect.  Read-only diagnostics remain available for
-        shutdown investigation.
-        """
-
-        with self._lifecycle_lock:
-            if self._status == "draining" and route in _MUTATING_REQUEST_ROUTES:
-                return "draining"
-            if route in {"health", "readiness"}:
-                return "allowed"
-            if not self._request_admission.acquire(blocking=False):
-                return "busy"
-            return "admitted"
-
     def serve(self, ready_callback: Optional[Callable[["RuntimeService"], None]] = None) -> None:
-        had_primary_error = False
-        try:
-            try:
-                self.scheduler.start()
-                self._serve_listener(ready_callback)
-            except BaseException:
-                had_primary_error = True
-                raise
-        finally:
-            cleanup_error = None
-            try:
-                self._server.server_close()
-            except BaseException as error:
-                cleanup_error = error
-            try:
-                self.scheduler.stop()
-            except BaseException as error:
-                if cleanup_error is None:
-                    cleanup_error = error
-            finally:
-                with self._lifecycle_lock:
-                    self._status = "stopped"
-                    self._log_lifecycle("stopped")
-            if cleanup_error is not None and not had_primary_error:
-                raise cleanup_error
+        with cleanup_on_exit(self._mark_stopped), cleanup_on_exit(self.scheduler.stop), cleanup_on_exit(self._server.server_close):
+            self.scheduler.start()
+            from .api.app import serve_asgi
+            serve_asgi(self, ready_callback)
 
-    def _serve_listener(self, ready_callback) -> None:
-        reader, writer = socket.socketpair()
-        with reader, writer, selectors.DefaultSelector() as selector:
-            selector.register(reader, selectors.EVENT_READ)
-            selector.register(self._server, selectors.EVENT_READ)
+    def _mark_stopped(self):
+        with self._lifecycle_lock, cleanup_on_exit(self.close_storage):
+            self._status = "stopped"
+            self._log_lifecycle("stopped")
+
+    def close_storage(self):
+        if self.backend is not None:
+            self.backend.close()
+        elif self.scheduler is not None:
             try:
-                with self._lifecycle_lock:
-                    self._shutdown_writer = writer
-                    if self._status == "draining":
-                        return
-                    self._status = "ready"
-                    # Signal handlers on this thread can re-enter the RLock
-                    # between the above check and store. EOF is irreversible.
-                    if writer.fileno() == -1:
-                        self._status = "draining"
-                        return
-                    self._log_lifecycle("ready")
-                if ready_callback:
-                    ready_callback(self)
-                while self.status == "ready":
-                    events = selector.select()
-                    if any(key.fileobj is reader for key, _ in events):
-                        return
-                    if events and self.status == "ready":
-                        self._server.handle_request()
+                self.scheduler.dispatcher.store._connections.close()
             finally:
-                with self._lifecycle_lock:
-                    self._shutdown_writer = None
+                self.scheduler.dispatcher.control_plane.close()
+
+    def _abort_startup(self):
+        # Construction or signal setup failed before serve() took ownership.
+        if self._server is not None:
+            with suppress(Exception):
+                self._server.server_close()
+        with suppress(Exception):
+            self.close_storage()
 
     def _log_lifecycle(self, status: str) -> None:
         if self.event_logger is None:
@@ -613,41 +486,47 @@ class RuntimeService:
 
 
 def validate_service_runtime_environment(config: ServiceConfig) -> str:
-    """Validate the non-network startup boundary without changing service state."""
-
-    FileBearerTokenAuthenticator(config.auth_token_file)
-    _require_private_directory(config.credential_dir, "service credential directory")
-    DirectoryCredentialProvider(config.credential_dir)
-    return validate_service_state_environment(config)
-
-
-def validate_service_state_environment(config: ServiceConfig) -> str:
-    """Validate only the private, compatible, read-only SQLite state boundary."""
-
-    _require_private_directory(config.state_dir, "service state directory")
-    layout = inspect_state_layout(config.state_dir)
-    if layout == EMPTY_STATE_LAYOUT:
-        return layout
-    ensure_service_state_layout(config.state_dir)
-    marker = validate_current_state_marker(config.state_dir)
-    if not marker["service_initialized"]:
-        return EMPTY_STATE_LAYOUT
-    inspect_state_backup_readiness(config.state_dir, require_stopped=False)
-    if layout != CURRENT_STATE_LAYOUT_VERSION:
-        raise ValueError("service state layout is not current")
+    """Validate runtime inputs and storage before starting the service."""
+    _, _, layout = _inspect_runtime_environment(config)
     return layout
 
 
-def _require_private_directory(path: Path, label: str) -> None:
-    value = Path(path)
-    try:
-        details = value.lstat()
-    except OSError as error:
-        raise ValueError(f"{label} must exist") from error
-    if stat.S_ISLNK(details.st_mode) or not stat.S_ISDIR(details.st_mode):
-        raise ValueError(f"{label} must be a non-symlink directory")
-    if stat.S_IMODE(details.st_mode) & 0o077:
-        raise ValueError(f"{label} must not be accessible by group or others")
+def _inspect_runtime_environment(config, authenticator=None):
+    if authenticator is None or authenticator.token_file != Path(config.auth_token_file):
+        authenticator = FileBearerTokenAuthenticator(config.auth_token_file)
+    else:
+        authenticator._read_token()
+    credentials = _service_directory_credentials(config)
+    return authenticator, credentials, validate_service_state_environment(config)
+
+
+def _service_directory_credentials(config):
+    _require_private_directory(config.credential_dir, "service credential directory")
+    return DirectoryCredentialProvider(config.credential_dir)
+
+
+def _service_connector_runtime(config):
+    profiles = None
+    if config.adapters_file:
+        from .adapters.native import load_profiles
+        profiles = load_profiles(config.adapters_file)
+    return ConnectorRuntime(profiles=profiles, http_allowed_origins=config.http_allowed_origins)
+
+
+def validate_service_state_environment(config: ServiceConfig) -> str:
+    """Check the configured storage catalog without creating runtime state."""
+
+    _require_private_directory(config.state_dir, "service state directory")
+    if config.storage == "postgres":
+        from .persistence.postgres import inspect_workspace
+        return inspect_workspace(config)
+    layout = inspect_service_layout(config.state_dir)
+    if layout == EMPTY_STATE_LAYOUT:
+        return layout
+    readiness = inspect_state_backup_readiness(config.state_dir, require_stopped=False)
+    if readiness["state_layout_version"] != layout:
+        raise ValueError("service state layout is not current")
+    return layout
 
 
 class ServiceScheduleLoop:
@@ -661,19 +540,27 @@ class ServiceScheduleLoop:
         connector_runtime=None,
         *,
         recurring_dispatch_enabled: bool = True,
+        queued: bool = False,
+        storage="sqlite",
     ):
+        self.distributed = getattr(storage, "name", None) == "postgres"
         if type(recurring_dispatch_enabled) is not bool:
             raise ValueError("recurring dispatch setting must be a boolean")
         self._recurring_dispatch_enabled = recurring_dispatch_enabled
+        self._queued = queued
+        self._wake_workers = None
+        self._arm_recurring_timer = None
         self.dispatcher = RecurringScheduleDispatcher(
             state_dir,
             credential_provider=credential_provider,
             connector_runtime=connector_runtime,
             lease_seconds=10,
+            storage=storage,
         )
         self.telemetry = telemetry
         self._dispatch_stop = threading.Event()
         self._heartbeat_stop = threading.Event()
+        self._clock_hint = threading.Event()
         # A newly held lease is not an activation signal: takeover must first
         # finish fencing interrupted work and reconciling its audit evidence.
         self._recovery_complete = threading.Event()
@@ -730,6 +617,7 @@ class ServiceScheduleLoop:
         if self._deadline_thread:
             self._deadline_thread.join()
         self._heartbeat_stop.set()
+        self._clock_hint.set()
         if self._heartbeat_thread:
             self._heartbeat_thread.join()
         self.dispatcher.release()
@@ -740,59 +628,57 @@ class ServiceScheduleLoop:
         with self._dispatch_gate_lock:
             self._dispatch_enabled = False
             self._dispatch_stop.set()
+            self.dispatcher.store.changed.set()
             # Stop new admissions, but preserve recovery for HTTP writes already
             # admitted. A lost lease still invalidates them during drain.
 
-    def capture_operator_write_guard(self) -> Callable[[sqlite3.Connection], None]:
-        """Bind a request to its recovery generation and transaction-time lease."""
-        check_recovery = self._capture_recovery_guard()
+    def _generation(self, *, admitting=False):
+        """Snapshot the recovered generation. Drain stops admissions while allowing committed work to finish."""
+        with self._dispatch_gate_lock:
+            if self._last_error or not self._recovery_complete.is_set() or (admitting and not self._dispatch_enabled):
+                return None
+            return self._recovery_generation
 
-        def check(connection: sqlite3.Connection) -> None:
-            check_recovery()
+    def _require_recovered(self, generation):
+        if generation is None or generation != self._generation():
+            raise SchedulerLeaseError("scheduler recovery changed before the write")
+
+    def capture_operator_write_guard(self) -> Callable[[sqlite3.Connection], None]:
+        if self.distributed:
+            return lambda connection: None  # PostgreSQL schedule CAS takes the workspace writer lock.
+        generation = self._generation()
+
+        def check(connection):
+            self._require_recovered(generation)
             self.dispatcher.require_current_lease(connection)
 
         return check
 
     def capture_execution_guard(self) -> Callable[[], None]:
-        """Keep a run mutation on the recovery generation that admitted it."""
-        check_recovery = self._capture_recovery_guard()
+        if self.distributed:
+            return lambda: None  # Every ready PostgreSQL replica admits run mutations.
+        return self._run_write_guard(self._generation(), request=True)
 
-        def check() -> None:
-            check_recovery()
+    def _scheduler_run_write_guard(self, generation=None):
+        return self._run_write_guard(generation, request=False)
+
+    def _run_write_guard(self, generation, *, request):
+        # Recovery itself writes before a generation is activated. Every other
+        # writer checks the generation on both sides of the database lease read.
+        def check():
+            if request or generation is not None:
+                self._require_recovered(generation)
             try:
                 owned = self.dispatcher.has_current_lease()
             except (OSError, ValueError, sqlite3.Error):
+                if not request:
+                    raise
                 owned = False
             if not owned:
-                raise SchedulerLeaseError("scheduler lease is unavailable during run mutation")
-            check_recovery()
-
-        return check
-
-    def _capture_recovery_guard(self, generation: Optional[int] = None) -> Callable[[], None]:
-        with self._dispatch_gate_lock:
-            expected = self._recovery_generation if generation is None else generation
-
-        def check() -> None:
-            with self._dispatch_gate_lock:
-                if (expected != self._recovery_generation or self._last_error
-                        or not self._recovery_complete.is_set()):
-                    raise SchedulerLeaseError("scheduler recovery changed before the write")
-
-        return check
-
-    def _scheduler_run_write_guard(self, generation: Optional[int] = None) -> Callable[[], None]:
-        """Recheck ownership after obtaining a run or audit writer lock."""
-        check_recovery = self._capture_recovery_guard(generation) if generation is not None else None
-
-        def check() -> None:
-            if check_recovery is not None:
-                check_recovery()
-            if not self.dispatcher.has_current_lease():
-                raise SchedulerLeaseError("scheduler lease was lost before a background write")
-            if check_recovery is not None:
-                check_recovery()
-
+                message = "scheduler lease is unavailable during run mutation" if request else "scheduler lease was lost before a background write"
+                raise SchedulerLeaseError(message)
+            if request or generation is not None:
+                self._require_recovered(generation)
         return check
 
     def _heartbeat(self) -> None:
@@ -815,53 +701,107 @@ class ServiceScheduleLoop:
             except Exception as error:
                 self._record_failure(error)
                 delay = 0.2
-            self._heartbeat_stop.wait(delay)
+            clock = self.dispatcher.store.timer_listening
+            wait = getattr(clock, "wait_for_heartbeat", None)
+            if wait is None or clock.stopped:
+                self._heartbeat_stop.wait(delay)
+            else:
+                wait(delay)
 
     def _dispatch(self) -> None:
-        while not self._dispatch_stop.is_set():
-            if not self._admit_dispatch():
+        wake = self.dispatcher.store.changed
+        while True:
+            wake.clear()
+            if self._dispatch_stop.is_set() or not self._admit_dispatch():
                 return
-            try:
-                with self._dispatch_gate_lock:
-                    generation = self._recovery_generation
-                if self._admit_scheduler_work(generation):
-                    tracked_dispatch = False
-                    if self.telemetry is not None:
-                        try:
-                            tracked_dispatch = self.telemetry.begin_scheduler_dispatch()
-                        except Exception:
-                            # Operational metrics are best-effort and must not
-                            # change recurring-trigger execution semantics.
-                            tracked_dispatch = False
-                    try:
-                        self.dispatcher.dispatch_due(
-                            datetime.now(timezone.utc).isoformat(),
-                            max_items=MAX_SERVICE_SCHEDULER_BATCH,
-                            admit_trigger=lambda generation=generation: self._admit_scheduler_work(generation),
-                            claim_guard=lambda generation=generation: self._require_dispatch_generation(generation),
-                        )
-                    finally:
-                        if self.telemetry is not None:
-                            try:
-                                self.telemetry.end_scheduler_dispatch(tracked_dispatch)
-                            except Exception:
-                                pass
-            except SchedulerLeaseError:
-                pass
-            except Exception as error:
-                self._record_failure(error)
-            self._dispatch_stop.wait(0.2)
+            delay = None
+            with self._background_activity():
+                generation = self._generation(admitting=True)
+                if generation is not None and self._admit_scheduler_work(generation):
+                    with self._track_dispatch():
+                        now = datetime.now(timezone.utc).isoformat()
+
+                        def claim_guard(generation=generation):
+                            self._require_dispatch_generation(generation)
+                        if self._queued:
+                            if self.dispatcher.enqueue_due(now, max_items=MAX_SERVICE_SCHEDULER_BATCH, claim_guard=claim_guard):
+                                self._notify_workers()
+                        else:
+                            self.dispatcher.dispatch_due(now, max_items=MAX_SERVICE_SCHEDULER_BATCH,
+                                admit_trigger=lambda generation=generation: self._admit_scheduler_work(generation),
+                                claim_guard=claim_guard)
+                    next_at = self.dispatcher.store.next_enabled_at(arm_timer=True)
+                    with self._dispatch_gate_lock:
+                        if self._arm_recurring_timer is not None:
+                            self._arm_recurring_timer(next_at)
+                        elif next_at is not None:
+                            # Embedded dispatchers without an attached pool own their clock.
+                            delay = min(threading.TIMEOUT_MAX, max(0.0, next_at - time.time()))
+            wake.wait(delay)
+
+    @contextmanager
+    def _background_activity(self):
+        """Lease loss leaves the service on standby. Unexpected storage failures close readiness."""
+        try:
+            yield
+        except SchedulerLeaseError:
+            pass
+        except Exception as error:
+            self._record_failure(error)
+
+    @contextmanager
+    def _track_dispatch(self):
+        tracked = False
+        if self.telemetry is not None:
+            with suppress(Exception):
+                tracked = self.telemetry.begin_scheduler_dispatch()
+        try:
+            yield
+        finally:
+            if self.telemetry is not None:
+                with suppress(Exception):
+                    self.telemetry.end_scheduler_dispatch(tracked)
+
+    def set_worker_wakeup(self, wake, *, arm_timer=None, timer_listening=None):
+        with self._dispatch_gate_lock:
+            self._wake_workers = wake
+            self._arm_recurring_timer = arm_timer
+            self.dispatcher.store.timer_listening = timer_listening
+            self.dispatcher.store.changed.set()  # Hand the clock to or from the worker loop.
+            if wake is not None:
+                wake()  # Durable jobs may predate this worker lifespan.
+
+    def _notify_workers(self):
+        with self._dispatch_gate_lock:
+            if self._wake_workers is not None:
+                self._wake_workers()
+
+    def take_jobs(self, limit):
+        generation = self._generation(admitting=True)
+        if generation is not None and self._admit_dispatch() and self._admit_scheduler_work(generation):
+            with self._background_activity():
+                jobs = self.dispatcher.take_jobs(limit, lambda: self._require_dispatch_generation(generation))
+                return [(generation, job) for job in jobs]
+        return []
+
+    def execute_job(self, generation, job):
+        claim, fingerprint, policy = job
+        try:
+            if not self._admit_scheduler_work(generation):
+                self.dispatcher._finish_claim(claim, "uncertain", error_type="DispatchNotAdmitted")
+                return
+            guard = self._scheduler_run_write_guard(generation)
+            with self._track_dispatch(), self.dispatcher.control_plane.executor.bind_execution_guard(guard):
+                self.dispatcher.execute_claim(claim, fingerprint, policy, lambda: self._admit_scheduler_work(generation))
+        except Exception as error:
+            self._record_failure(error)
 
     def _poll_deadlines(self) -> None:
         while not self._dispatch_stop.is_set():
-            try:
-                with self._dispatch_gate_lock:
-                    generation = self._recovery_generation
-                self._sweep_workflow_deadlines(generation=generation)
-            except SchedulerLeaseError:
-                pass
-            except Exception as error:
-                self._record_failure(error)
+            with self._background_activity():
+                generation = self._generation(admitting=True)
+                if generation is not None:
+                    self._sweep_workflow_deadlines(generation=generation)
             self._dispatch_stop.wait(0.2)
 
     def _admit_dispatch(self) -> bool:
@@ -874,15 +814,16 @@ class ServiceScheduleLoop:
         with self._dispatch_gate_lock:
             if not self._dispatch_stop.is_set() and not self._last_error:
                 self._recovery_generation += 1
+                reset_clock = getattr(self.dispatcher.store.timer_listening, "reset", None)
+                if reset_clock is not None:
+                    reset_clock()
                 self._recovery_complete.set()
+                self.dispatcher.store.changed.set()
+                self._notify_workers()  # A previous leader may already have advanced every due cursor.
 
     def _admit_scheduler_work(self, generation: int) -> bool:
-        """Check lease and recovery before admitting scheduled work."""
-
-        with self._dispatch_gate_lock:
-            if (not self._dispatch_enabled or self._last_error or not self._recovery_complete.is_set()
-                    or generation != self._recovery_generation):
-                return False
+        if generation is None or self._generation(admitting=True) != generation:
+            return False
         try:
             owned = self.dispatcher.has_current_lease()
         except Exception as error:
@@ -893,17 +834,12 @@ class ServiceScheduleLoop:
                 if generation == self._recovery_generation:
                     self._recovery_complete.clear()
             return False
-        with self._dispatch_gate_lock:
-            return bool(self._dispatch_enabled and self._recovery_complete.is_set()
-                        and not self._last_error and generation == self._recovery_generation)
+        return self._generation(admitting=True) == generation
 
     def _require_dispatch_generation(self, generation: int) -> None:
-        # Called from the SQLite claim transaction: only check in-memory
-        # admission here; ownership is read on that transaction's connection.
-        with self._dispatch_gate_lock:
-            if (not self._dispatch_enabled or not self._recovery_complete.is_set()
-                    or self._last_error or generation != self._recovery_generation):
-                raise SchedulerLeaseError("scheduler recovery changed before claiming due work")
+        # Only the in-memory gate is checked here; the writer transaction checks ownership.
+        if generation is None or self._generation(admitting=True) != generation:
+            raise SchedulerLeaseError("scheduler recovery changed before claiming due work")
 
     def _record_failure(self, error: Exception) -> None:
         with self._dispatch_gate_lock:
@@ -925,15 +861,24 @@ class ServiceScheduleLoop:
             started_at = time.monotonic()
             if not force and started_at < self._next_workflow_deadline_sweep:
                 return
-            if generation is not None:
-                if not self._admit_scheduler_work(generation):
-                    return
-            elif force and not self.dispatcher.has_current_lease():
-                raise SchedulerLeaseError("scheduler lease was lost before deadline recovery")
+            dispatcher = self.dispatcher
+            control = dispatcher.control_plane
             write_guard = self._scheduler_run_write_guard(generation)
-            self.dispatcher.control_plane.expire_workflow_deadlines(
-                now=datetime.now(timezone.utc).isoformat(), write_guard=write_guard,
-            )
+            idle = False
+            if generation is not None:
+                if self._generation(admitting=True) != generation:
+                    return
+                if not force and control.storage == "sqlite" and control.executor.store.db_path == dispatcher.store.db_path:
+                    idle = control.executor.store.idle_deadline_sweep_for_lease(
+                        datetime.now(timezone.utc).isoformat(), dispatcher.LEASE_NAME, dispatcher.owner_id,
+                    )
+                if not idle and not self._admit_scheduler_work(generation):
+                    return
+            elif force and not dispatcher.has_current_lease():
+                raise SchedulerLeaseError("scheduler lease was lost before deadline recovery")
+            if not idle:
+                control.expire_workflow_deadlines(now=datetime.now(timezone.utc).isoformat(), write_guard=write_guard)
+            # A peer can take the lease after the idle observation has opened its WAL snapshot.
             write_guard()
             self._next_workflow_deadline_sweep = (
                 started_at + WORKFLOW_DEADLINE_SWEEP_INTERVAL_SECONDS
@@ -945,7 +890,12 @@ class ServiceScheduleLoop:
                     pass  # Metrics must not affect scheduler readiness or durable work.
 
     def _try_recover_scheduler(self) -> None:
-        if not self.dispatcher.try_acquire():
+        if self._last_error or not self.dispatcher.try_acquire():
+            return
+        # The attempt may have waited for the writer while another thread
+        # recorded a fatal fault and released our previous ownership.
+        if self._last_error:
+            self.dispatcher.release()
             return
         try:
             self._recover_after_acquire()
@@ -956,47 +906,28 @@ class ServiceScheduleLoop:
             return
         self._mark_recovery_complete()
 
+    def _recovery_batches(self):
+        """Yield between full batches, after their writer transaction has closed."""
+        limit = MAX_SERVICE_SCHEDULER_BATCH
+        guard = self._scheduler_run_write_guard()
+        control = self.dispatcher.control_plane
+        while self.dispatcher.recover_stale_claims(max_items=limit, after_acquire=True) >= limit:
+            yield "stale-claim recovery"
+        while control.recover_interrupted_runs_batch(max_items=limit, write_guard=guard)[1] >= limit:
+            yield "interrupted-run recovery"
+        cursor = ""
+        while True:
+            _, processed, next_cursor = control.reconcile_interrupted_run_audits_batch(
+                max_items=limit, after_run_id=cursor, write_guard=guard)
+            if processed < limit or not next_cursor or next_cursor == cursor:
+                return
+            yield "interrupted-run audit reconciliation"
+            cursor = next_cursor
+
     def _recover_after_acquire(self) -> None:
-        write_guard = self._scheduler_run_write_guard()
-        while True:
-            recovered = self.dispatcher.recover_stale_claims(
-                max_items=MAX_SERVICE_SCHEDULER_BATCH,
-                after_acquire=True,
-            )
-            if recovered < MAX_SERVICE_SCHEDULER_BATCH:
-                break
+        for phase in self._recovery_batches():
             if not self.dispatcher.renew():
-                raise SchedulerLeaseError("scheduler lease was lost during stale-claim recovery")
-        while True:
-            _recovered, processed = (
-                self.dispatcher.control_plane.recover_interrupted_runs_batch(
-                    max_items=MAX_SERVICE_SCHEDULER_BATCH, write_guard=write_guard,
-                )
-            )
-            if processed < MAX_SERVICE_SCHEDULER_BATCH:
-                break
-            if not self.dispatcher.renew():
-                raise SchedulerLeaseError(
-                    "scheduler lease was lost during interrupted-run recovery"
-                )
-        after_run_id = ""
-        while True:
-            _repaired, processed, next_run_id = (
-                self.dispatcher.control_plane.reconcile_interrupted_run_audits_batch(
-                    max_items=MAX_SERVICE_SCHEDULER_BATCH,
-                    after_run_id=after_run_id,
-                    write_guard=write_guard,
-                )
-            )
-            if processed < MAX_SERVICE_SCHEDULER_BATCH:
-                break
-            if not next_run_id or next_run_id == after_run_id:
-                break
-            if not self.dispatcher.renew():
-                raise SchedulerLeaseError(
-                    "scheduler lease was lost during interrupted-run audit reconciliation"
-                )
-            after_run_id = next_run_id
+                raise SchedulerLeaseError(f"scheduler lease was lost during {phase}")
         self._sweep_workflow_deadlines(force=True)
 
 
@@ -1007,21 +938,31 @@ def serve_runtime_service(
 ) -> None:
     """Serve until SIGINT/SIGTERM or an explicit graceful shutdown request."""
 
-    service = RuntimeService(config, event_logger=event_logger)
-    previous_handlers = _install_signal_handlers(service)
-    try:
-        service.serve(ready_callback=ready_callback)
-    finally:
-        _restore_signal_handlers(previous_handlers)
+    from .api.tracing import service_exporter
+    with service_exporter():
+        service = RuntimeService(config, event_logger=event_logger)
+        try:
+            previous_handlers = _install_signal_handlers(service)
+        except BaseException:
+            service._abort_startup()
+            raise
+        try:
+            service.serve(ready_callback=ready_callback)
+        finally:
+            _restore_signal_handlers(previous_handlers)
 
 
 def _install_signal_handlers(service: RuntimeService):
     if threading.current_thread() is not threading.main_thread():
         return {}
     previous = {}
-    for signum in (signal.SIGINT, signal.SIGTERM):
-        previous[signum] = signal.getsignal(signum)
-        signal.signal(signum, lambda _signum, _frame: service.begin_shutdown())
+    try:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous[signum] = signal.signal(signum, service.request_shutdown_from_signal)
+    except BaseException:
+        with suppress(Exception):
+            _restore_signal_handlers(previous)
+        raise
     return previous
 
 
@@ -1032,400 +973,41 @@ def _restore_signal_handlers(previous) -> None:
         signal.signal(signum, handler)
 
 
-def _handler_for(service: RuntimeService):
-    from .service_routes import WorkflowRoutes, RunRoutes, ScheduleRoutes, BackupRoutes, OpsRoutes, dispatch
+@contextmanager
+def _loop_signal_wakeup(service: RuntimeService, loop):
+    if os.name != "posix" or signal.getsignal(signal.SIGTERM) != service.request_shutdown_from_signal:
+        yield
+        return
+    # The OS can deliver a process signal to a worker while the main thread is
+    # blocked in the selector. Wake it at signal receipt, before Python runs
+    # the main-thread handler and schedules the drain.
+    reader, writer = socket.socketpair()
 
-    class RuntimeRequestHandler(WorkflowRoutes, RunRoutes, ScheduleRoutes, BackupRoutes, OpsRoutes, BaseHTTPRequestHandler):
-        runtime_service = service
+    def drain():
+        with suppress(BlockingIOError):
+            reader.recv(256)
 
-        def setup(self):
-            super().setup()
-            self.connection.settimeout(REQUEST_SOCKET_TIMEOUT_SECONDS)
-
-        def do_GET(self):
-            self._dispatch_request()
-
-        def do_POST(self):
-            self._dispatch_request()
-
-        def do_PUT(self):
-            self._dispatch_request()
-
-        def do_PATCH(self):
-            self._dispatch_request()
-
-        def do_DELETE(self):
-            self._dispatch_request()
-
-        def _dispatch_request(self):
-            started_at = time.monotonic()
-            path = urlsplit(self.path).path
-            route = _request_route(self.command, path)
-            self._response_status = 500
-            self._response_started = False
-            admission = service.admit_request(route)
-            tracked_request = False
-            if admission == "admitted":
-                try:
-                    tracked_request = service.telemetry.begin_request(route)
-                except Exception:
-                    # Metrics are best-effort and must never change request
-                    # admission or turn a successful handler into a failure.
-                    tracked_request = False
-            try:
-                try:
-                    if admission == "draining":
-                        self._send_json(
-                            503,
-                            {"error": "service is draining"},
-                            headers={"Retry-After": "1"},
-                        )
-                    elif admission == "busy":
-                        self._send_json(
-                            429,
-                            {"error": "service concurrency limit reached"},
-                            headers={"Retry-After": "1"},
-                        )
-                    else:
-                        dispatch(self, self.command, path)
-                except (BrokenPipeError, ConnectionResetError, TimeoutError):
-                    self.close_connection = True
-                except Exception:
-                    self._send_internal_error()
-            finally:
-                if admission == "admitted":
-                    try:
-                        service.telemetry.end_request(tracked_request)
-                    except Exception:
-                        pass
-                    service._request_admission.release()
-                try:
-                    service.telemetry.observe_http(route, self._response_status)
-                except Exception:
-                    pass
-                if service.event_logger is not None:
-                    try:
-                        service.event_logger.request_completed(
-                            method=self.command,
-                            route=route,
-                            status_code=self._response_status,
-                            duration_ms=(time.monotonic() - started_at) * 1000,
-                        )
-                    except Exception:
-                        pass
-
-        def _send_internal_error(self) -> None:
-            """Return one fixed error without exposing unexpected exception details."""
-
-            self.close_connection = True
-            if self._response_started:
-                return
-            try:
-                self._send_json(503, {"error": "service unavailable"})
-            except (OSError, ValueError):
-                self.close_connection = True
+    with reader, writer, ExitStack() as cleanup:
+        reader.setblocking(False)
+        writer.setblocking(False)
+        loop.add_reader(reader, drain)
+        cleanup.callback(loop.remove_reader, reader)
+        previous = signal.set_wakeup_fd(writer.fileno(), warn_on_full_buffer=False)
+        cleanup.callback(signal.set_wakeup_fd, previous)
+        yield
 
 
-        def _send_json(self, status_code: int, payload: Dict[str, object], headers=None, *, compact=False) -> None:
-            options = {"separators": (",", ":")} if compact else {"indent": 2}
-            data = json.dumps(payload, ensure_ascii=False, **options).encode("utf-8")
-            self._response_status = status_code
-            self._response_started = True
-            self.send_response(status_code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(data)))
-            for name, value in (headers or {}).items():
-                self.send_header(str(name), str(value))
-            self.end_headers()
-            self.wfile.write(data)
-            self.wfile.flush()
+class _RuntimeListener:
+    """Own the socket passed to Uvicorn, including when startup exits early."""
+    def __init__(self, host, port):
+        address = "127.0.0.1" if host == "localhost" else host
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        self.socket = socket.create_server((address, port), family=family)
+        self.server_address = self.socket.getsockname()
+        self.server_port = self.server_address[1]
 
-        def _send_text(self, status_code: int, payload: str) -> None:
-            data = payload.encode("utf-8")
-            self._response_status = status_code
-            self._response_started = True
-            self.send_response(status_code)
-            self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-            self.wfile.flush()
-
-        def log_message(self, format, *args):
-            return
-
-    return RuntimeRequestHandler
-
-
-def _request_route(method: str, path: str) -> str:
-    if method == "GET" and path == "/healthz":
-        return "health"
-    if method == "GET" and path == "/readyz":
-        return "readiness"
-    if method == "GET" and path == "/metrics":
-        return "metrics"
-    if method == "GET" and path == "/api/v1/control-snapshot":
-        return "control_snapshot"
-    if method == "GET" and path == "/api/v1/workflow-artifacts":
-        return "workflow_artifact_report"
-    if method == "GET" and path == "/api/v1/backup-readiness":
-        return "backup_readiness"
-    if method == "GET" and path == "/api/v1/backup-inventory":
-        return "backup_inventory"
-    if method == "GET" and path == "/api/v1/backup-inventory-pages":
-        return "backup_inventory_page"
-    if method == "POST" and path == "/api/v1/backup-retention-plan":
-        return "backup_retention_plan"
-    if method == "POST" and path == "/api/v1/retention-readiness":
-        return "retention_readiness"
-    if method in {"GET", "POST"} and path == "/api/v1/operational-readiness":
-        return "operational_readiness"
-    if method == "GET" and path == "/api/v1/audit-integrity":
-        return "audit_integrity"
-    if method == "GET" and path == "/api/v1/runtime-info":
-        return "runtime_info"
-    if method == "GET" and path == "/api/v1/workflows":
-        return "workflow_inventory"
-    if method == "GET" and _workflow_explanation_parts(path) is not None:
-        return "workflow_explanation"
-    if method == "POST" and _workflow_preflight_parts(path) is not None:
-        return "workflow_preflight"
-    if method == "POST" and _trigger_lookup_parts(path, _TRIGGER_RECEIPT_PATH) is not None:
-        return "trigger_receipt"
-    if method == "POST" and _trigger_lookup_parts(path, _TRIGGER_RUN_REVIEW_PATH) is not None:
-        return "trigger_run_review"
-    if method == "POST" and path == "/api/v1/workflow-release-preflights":
-        return "workflow_release_preflight"
-    if method == "POST" and path == "/api/v1/workflow-release-target-reviews":
-        return "workflow_release_target_review"
-    if method == "POST" and path == "/api/v1/workflow-releases":
-        return "workflow_release"
-    if method == "POST" and path == "/api/v1/workflow-promotions":
-        return "workflow_promotion"
-    if method == "POST" and path == "/api/v1/workflow-deprecations":
-        return "workflow_deprecation"
-    if method == "GET" and _workflow_diff_parts(path) is not None:
-        return "workflow_diff"
-    if method == "GET" and path == "/api/v1/recurring-schedules":
-        return "recurring_schedule_list"
-    if method == "GET" and _recurring_schedule_update_receipt_id(path):
-        return "recurring_schedule_update_receipt"
-    if method == "GET" and _recurring_schedule_update(path):
-        return "recurring_schedule_edit_state"
-    if method == "POST" and path == "/api/v1/recurring-schedules":
-        return "recurring_schedule_create"
-    if method == "PATCH" and _recurring_schedule_patch(path):
-        return "recurring_schedule_patch"
-    if method == "PUT" and _recurring_schedule_update(path):
-        return "recurring_schedule_update"
-    if method == "DELETE" and _recurring_schedule_delete(path):
-        return "recurring_schedule_delete"
-    if method == "GET" and _recurring_schedule_dispatch_list(path) is not None:
-        return "recurring_schedule_dispatch_list"
-    if method == "GET" and _recurring_schedule_dispatch_page(path) is not None:
-        return "recurring_schedule_dispatch_page"
-    if method in {"GET", "POST"} and _recurring_schedule_dispatch_review(path):
-        return "recurring_schedule_dispatch_review"
-    if method == "GET" and _recurring_schedule_dispatch_id(path, "run"):
-        return "recurring_schedule_dispatch_run_review"
-    if method == "POST" and _recurring_schedule_action(path):
-        return "recurring_schedule_action"
-    if method == "GET" and path == "/api/v1/audit-consistency":
-        return "audit_consistency"
-    if method == "GET" and _audit_consistency_run_id(path):
-        return "audit_consistency"
-    if method == "GET" and path == "/api/v1/support-bundle":
-        return "support_bundle"
-    if method == "GET" and path == "/runs":
-        return "run_list"
-    if method == "GET" and path == "/api/v1/runs":
-        return "run_page"
-    if method == "GET" and path == "/api/v1/audit-events":
-        return "audit_event_list"
-    if method == "GET" and _run_detail_id(path):
-        return "run_detail"
-    if path.startswith("/webhooks/"):
-        return "workflow_trigger"
-    if method == "POST" and _resume_run_id(path):
-        return "run_resume"
-    if method == "POST" and _cancel_run_id(path):
-        return "run_cancel"
-    return "unknown"
-
-
-def _http_server(host: str, port: int, handler):
-    if host == "localhost":
-        host = "127.0.0.1"
-
-    class RuntimeHTTPServer(ThreadingHTTPServer):
-        daemon_threads = False
-        block_on_close = True
-
-        def server_bind(self):
-            # Only the bound address is used; reverse DNS must not gate startup.
-            socketserver.TCPServer.server_bind(self)
-            self.server_name, self.server_port = self.server_address[:2]
-
-    if host == "::1":
-        class IPv6HTTPServer(RuntimeHTTPServer):
-            address_family = socket.AF_INET6
-
-        return IPv6HTTPServer((host, port), handler)
-    return RuntimeHTTPServer((host, port), handler)
-
-
-def _schedule_revision_options(payload: Dict[str, object]) -> Dict[str, object]:
-    if "expected_revision" not in payload:
-        return {}
-    revision = payload["expected_revision"]
-    validate_recurring_schedule_revision(revision)
-    return {"expected_revision": revision}
-
-
-def _schedule_edit_options(payload: Dict[str, object]) -> Dict[str, object]:
-    options = _schedule_revision_options(payload)
-    if "operation_id" in payload:
-        operation_id = payload["operation_id"]
-        validate_recurring_schedule_update_operation(
-            operation_id, options.get("expected_revision"), payload.get("expected_next_run_at"),
-        )
-        options["operation_id"] = operation_id
-    return options
-
-
-def _recurring_schedule_action(path: str):
-    parts = path.split("/")
-    if (
-        len(parts) != 6
-        or parts[:4] != ["", "api", "v1", "recurring-schedules"]
-        or parts[5] not in {"enable", "disable"}
-    ):
-        return None
-    schedule_id = _decode_schedule_path_id(parts[4])
-    if schedule_id is None:
-        return None
-    return schedule_id, parts[5]
-
-
-def _recurring_schedule_update_receipt_id(path: str) -> str:
-    prefix = "/api/v1/recurring-schedule-update-receipts/"
-    if not path.startswith(prefix):
-        return ""
-    operation_id = path[len(prefix):]
-    try:
-        validate_recurring_schedule_update_operation_id(operation_id)
-    except ValueError:
-        return ""
-    return operation_id
-
-
-def _recurring_schedule_update(path: str):
-    parts = path.split("/")
-    if (
-        len(parts) != 5
-        or parts[:4] != ["", "api", "v1", "recurring-schedules"]
-    ):
-        return ""
-    return _decode_schedule_path_id(parts[4]) or ""
-
-
-def _recurring_schedule_patch(path: str):
-    """Return a safe schedule id for the PATCH mutation route."""
-    return _recurring_schedule_update(path)
-
-
-def _recurring_schedule_delete(path: str):
-    return _recurring_schedule_update(path)
-
-
-def _decode_schedule_path_id(segment: str):
-    try:
-        schedule_id = unquote(segment, errors="strict")
-    except UnicodeDecodeError:
-        return None
-    if (
-        not schedule_id
-        or len(schedule_id) > 128
-        or any(not (char.isalnum() or char in {"-", "_", "."}) for char in schedule_id)
-    ):
-        return None
-    return schedule_id
-
-
-def _recurring_schedule_dispatch_list(path: str):
-    if path == "/api/v1/recurring-schedule-dispatches":
-        return ""
-    parts = path.split("/")
-    if (
-        len(parts) != 6
-        or parts[:4] != ["", "api", "v1", "recurring-schedules"]
-        or parts[5] != "dispatches"
-    ):
-        return None
-    return _decode_schedule_path_id(parts[4])
-
-
-def _recurring_schedule_dispatch_page(path: str):
-    if path == "/api/v1/recurring-schedule-dispatch-pages":
-        return ""
-    parts = path.split("/")
-    if (
-        len(parts) != 6
-        or parts[:4] != ["", "api", "v1", "recurring-schedules"]
-        or parts[5] != "dispatch-pages"
-    ):
-        return None
-    return _decode_schedule_path_id(parts[4])
-
-
-def _recurring_schedule_dispatch_review(path: str):
-    """Return a safe dispatch id for the explicit uncertain-review route."""
-    return _recurring_schedule_dispatch_id(path, "review")
-
-
-def _recurring_schedule_dispatch_id(path: str, action: str):
-    parts = path.split("/")
-    if (
-        len(parts) != 6
-        or parts[:4] != ["", "api", "v1", "recurring-schedule-dispatches"]
-        or parts[5] != action
-    ):
-        return None
-    try:
-        dispatch_id = unquote(parts[4], errors="strict")
-    except UnicodeDecodeError:
-        return None
-    if (
-        not dispatch_id
-        or len(dispatch_id) > 128
-        or any(not (char.isalnum() or char in {"-", "_", "."}) for char in dispatch_id)
-    ):
-        return None
-    return dispatch_id
-
-
-def _cancel_run_id(path: str) -> str:
-    return _run_action_id(path, "cancel")
-
-
-def _resume_run_id(path: str) -> str:
-    return _run_action_id(path, "resume")
-
-
-def _run_detail_id(path: str) -> str:
-    parts = path.split("/")
-    if len(parts) != 3 or parts[0] or parts[1] != "runs":
-        return ""
-    run_id = parts[2]
-    if (
-        not run_id.startswith("run_")
-        or len(run_id) > 128
-        or any(not (char.isalnum() or char in {"_", "-"}) for char in run_id)
-    ):
-        return ""
-    return run_id
+    def server_close(self):
+        self.socket.close()
 
 
 def _approval_outcome_query(request_path: str) -> Optional[int]:
@@ -1438,174 +1020,11 @@ def _approval_outcome_query(request_path: str) -> Optional[int]:
     return normalize_expected_waiting_sequence(int(match.group(1)))
 
 
-def _run_page_query(request_path: str) -> Dict[str, object]:
-    """Parse the bounded query contract for filtered run discovery."""
-
-    try:
-        query = parse_qs(
-            urlsplit(str(request_path)).query,
-            keep_blank_values=True,
-            max_num_fields=8,
-        )
-    except ValueError as error:
-        raise ValueError("run page query is invalid") from error
-    allowed = {"cursor", "max_items", "status", "workflow_id"}
-    if any(key not in allowed for key in query):
-        raise ValueError("run page query contains an unsupported field")
-
-    def one(key: str) -> str:
-        values = query.get(key, [""])
-        if len(values) != 1:
-            raise ValueError(f"run page query field {key} must appear once")
-        return str(values[0])
-
-    raw_limit = one("max_items") or "100"
-    try:
-        max_items = int(raw_limit)
-    except (TypeError, ValueError) as error:
-        raise ValueError("run page max_items must be an integer") from error
-    return {
-        "cursor": one("cursor"),
-        "max_items": max_items,
-        "status": one("status"),
-        "workflow_id": one("workflow_id"),
-    }
-
-
-def _audit_event_page_query(request_path: str) -> Dict[str, object]:
-    """Parse the bounded query contract for remote audit event pages."""
-
-    try:
-        query = parse_qs(
-            urlsplit(str(request_path)).query,
-            keep_blank_values=True,
-            max_num_fields=12,
-        )
-    except ValueError as error:
-        raise ValueError("audit event query is invalid") from error
-    allowed = {
-        "cursor", "max_items", "workflow_id", "workflow_version", "run_id", "event_type"
-    }
-    if any(key not in allowed for key in query):
-        raise ValueError("audit event query contains an unsupported field")
-
-    def one(key: str) -> str:
-        values = query.get(key, [""])
-        if len(values) != 1:
-            raise ValueError(f"audit event query field {key} must appear once")
-        return str(values[0])
-
-    raw_limit = one("max_items") or str(MAX_AUDIT_EVENT_LIST_ITEMS)
-    try:
-        max_items = int(raw_limit)
-    except (TypeError, ValueError) as error:
-        raise ValueError("audit event max_items must be an integer") from error
-    return {
-        "cursor": one("cursor"),
-        "max_items": max_items,
-        "workflow_id": one("workflow_id"),
-        "workflow_version": one("workflow_version"),
-        "run_id": one("run_id"),
-        "event_type": one("event_type"),
-    }
-
-
-def _recurring_schedule_dispatch_page_query(request_path: str) -> Dict[str, object]:
-    """Parse the bounded query contract for cursor-paged dispatch evidence."""
-
-    try:
-        query = parse_qs(
-            urlsplit(str(request_path)).query,
-            keep_blank_values=True,
-            max_num_fields=4,
-        )
-    except ValueError as error:
-        raise ValueError("recurring schedule dispatch page query is invalid") from error
-    allowed = {"cursor", "max_items"}
-    if any(key not in allowed for key in query):
-        raise ValueError("recurring schedule dispatch page query contains an unsupported field")
-
-    def one(key: str) -> str:
-        values = query.get(key, [""])
-        if len(values) != 1:
-            raise ValueError(f"recurring schedule dispatch page query field {key} must appear once")
-        return str(values[0])
-
-    raw_limit = one("max_items") or str(MAX_RECURRING_SCHEDULE_DISPATCH_PAGE_ITEMS)
-    try:
-        max_items = int(raw_limit)
-    except (TypeError, ValueError) as error:
-        raise ValueError("recurring schedule dispatch page max_items must be an integer") from error
-    return {"cursor": one("cursor"), "max_items": max_items}
-
-
-def _backup_inventory_query(request_path: str) -> Dict[str, object]:
-    """Parse the bounded query contract for remote backup inventory."""
-
-    try:
-        query = parse_qs(
-            urlsplit(str(request_path)).query,
-            keep_blank_values=True,
-            max_num_fields=2,
-        )
-    except ValueError as error:
-        raise ValueError("backup inventory query is invalid") from error
-    if any(key not in {"max_items"} for key in query):
-        raise ValueError("backup inventory query contains an unsupported field")
-    values = query.get("max_items", [""])
-    if len(values) != 1:
-        raise ValueError("backup inventory query field max_items must appear once")
-    raw_limit = str(values[0]) or str(MAX_REMOTE_BACKUP_INVENTORY_ITEMS)
-    try:
-        max_items = int(raw_limit)
-    except (TypeError, ValueError) as error:
-        raise ValueError("backup inventory max_items must be an integer") from error
-    if not 1 <= max_items <= MAX_REMOTE_BACKUP_INVENTORY_ITEMS:
-        raise ValueError(
-            "backup inventory max_items must be an integer from 1 through "
-            f"{MAX_REMOTE_BACKUP_INVENTORY_ITEMS}"
-        )
-    return {"max_items": max_items}
-
-
-def _backup_inventory_page_query(request_path: str) -> Dict[str, object]:
-    """Parse the bounded query contract for cursor-paged backup inventory."""
-
-    try:
-        query = parse_qs(
-            urlsplit(str(request_path)).query,
-            keep_blank_values=True,
-            max_num_fields=3,
-        )
-    except ValueError as error:
-        raise ValueError("backup inventory page query is invalid") from error
-    allowed = {"max_items", "cursor"}
-    if any(key not in allowed for key in query):
-        raise ValueError("backup inventory page query contains an unsupported field")
-
-    def one(key: str) -> str:
-        values = query.get(key, [""])
-        if len(values) != 1:
-            raise ValueError(f"backup inventory page query field {key} must appear once")
-        return str(values[0])
-
-    raw_limit = one("max_items") or str(MAX_REMOTE_BACKUP_INVENTORY_PAGE_ITEMS)
-    try:
-        max_items = int(raw_limit)
-    except (TypeError, ValueError) as error:
-        raise ValueError("backup inventory page max_items must be an integer") from error
-    if not 1 <= max_items <= MAX_REMOTE_BACKUP_INVENTORY_PAGE_ITEMS:
-        raise ValueError(
-            "backup inventory page max_items must be an integer from 1 through "
-            f"{MAX_REMOTE_BACKUP_INVENTORY_PAGE_ITEMS}"
-        )
-    cursor = one("cursor")
-    if len(cursor) > 512 or any(
-        character not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-        for character in cursor
-    ):
-        raise ValueError("backup inventory page cursor is invalid")
-    return {"max_items": max_items, "cursor": cursor}
+_run_page_query = pagination.RUN_PAGE.parse
+_audit_event_page_query = pagination.AUDIT_PAGE.parse
+_recurring_schedule_dispatch_page_query = pagination.DISPATCH_PAGE.parse
+_backup_inventory_query = pagination.BACKUPS.parse
+_backup_inventory_page_query = pagination.BACKUP_PAGE.parse
 
 
 def _run_audit_page_query(query: str) -> Dict[str, object]:
@@ -1622,124 +1041,3 @@ def _run_audit_page_query(query: str) -> Dict[str, object]:
     cursor = fields.get("cursor", [""])[0]
     run_audit_page_position(max_items, cursor)
     return {"max_items": max_items, "cursor": cursor}
-
-
-def _audit_consistency_run_id(path: str) -> str:
-    parts = path.split("/")
-    if len(parts) != 5 or parts[:3] != ["", "api", "v1"] or parts[3] != "audit-consistency":
-        return ""
-    run_id = parts[4]
-    if (
-        not run_id.startswith("run_")
-        or len(run_id) > 128
-        or any(not (char.isalnum() or char in {"_", "-"}) for char in run_id)
-    ):
-        return ""
-    return run_id
-
-
-def _workflow_diff_parts(path: str):
-    parts = path.split("/")
-    if len(parts) != 7 or parts[:4] != ["", "api", "v1", "workflow-diffs"]:
-        return None
-    values = tuple(unquote(value) for value in parts[4:])
-    if any(not value or len(value) > 128 for value in values):
-        return None
-    if any(
-        any(ord(char) < 0x20 or ord(char) == 0x7F for char in value)
-        for value in values
-    ):
-        return None
-    return values
-
-
-def _workflow_explanation_parts(path: str):
-    parts = path.split("/")
-    if len(parts) != 6 or parts[:4] != ["", "api", "v1", "workflow-explanations"]:
-        return None
-    values = tuple(unquote(value) for value in parts[4:])
-    if any(not value or len(value) > 128 for value in values):
-        return None
-    if any(
-        any(ord(char) < 0x20 or ord(char) == 0x7F for char in value)
-        for value in values
-    ):
-        return None
-    return values
-
-
-def _workflow_preflight_parts(path: str):
-    parts = path.split("/")
-    if len(parts) != 6 or parts[:4] != ["", "api", "v1", "workflow-preflights"]:
-        return None
-    values = tuple(unquote(value) for value in parts[4:])
-    if any(not value or len(value) > 128 for value in values):
-        return None
-    if any(
-        any(ord(char) < 0x20 or ord(char) == 0x7F for char in value)
-        for value in values
-    ):
-        return None
-    return values
-
-
-def _trigger_lookup_parts(path: str, route: str):
-    prefix = route + "/"
-    if not path.startswith(prefix):
-        return None
-    parts = path[len(prefix):].split("/")
-    if len(parts) != 2:
-        return None
-    try:
-        values = tuple(unquote(part, errors="strict") for part in parts)
-    except UnicodeDecodeError:
-        return None
-    if any(not 1 <= len(value) <= 128 or any(
-        ord(char) < 0x20 or ord(char) == 0x7F or char in "/?#" for char in value
-    ) for value in values):
-        return None
-    return values
-
-
-def _run_action_id(path: str, action: str) -> str:
-    parts = path.split("/")
-    if len(parts) != 4 or parts[0] or parts[1] != "runs" or parts[3] != action:
-        return ""
-    run_id = parts[2]
-    if (
-        not run_id.startswith("run_")
-        or len(run_id) > 128
-        or any(not (char.isalnum() or char in {"_", "-"}) for char in run_id)
-    ):
-        return ""
-    return run_id
-
-
-def _content_length(handler: BaseHTTPRequestHandler) -> int:
-    if handler.headers.get("Transfer-Encoding"):
-        raise WebhookError("transfer encoding is not supported", status_code=400)
-    content_lengths = handler.headers.get_all("Content-Length", [])
-    if len(content_lengths) > 1:
-        raise WebhookError("multiple content lengths are not supported", status_code=400)
-    raw_value = content_lengths[0] if content_lengths else "0"
-    try:
-        value = int(raw_value)
-    except ValueError:
-        raise WebhookError("content length must be a non-negative integer", status_code=400) from None
-    if value < 0:
-        raise WebhookError("content length must be a non-negative integer", status_code=400)
-    if value > MAX_REQUEST_BODY_BYTES:
-        raise WebhookError(
-            f"request body exceeds {MAX_REQUEST_BODY_BYTES} bytes",
-            status_code=413,
-        )
-    return value
-
-
-def _absolute_path(value, field: str) -> Path:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{field} must be a non-empty absolute path")
-    path = Path(value)
-    if not path.is_absolute():
-        raise ValueError(f"{field} must be an absolute path")
-    return path

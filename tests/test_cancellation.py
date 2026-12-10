@@ -2,14 +2,14 @@ import json
 import subprocess
 import sys
 import threading
-import urllib.error
-import urllib.request
-from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
-from tests.http_fixtures import HTTPServer
+from scripts.skill2workflow_testing.service import cancellation_workflow, request_json
+from tests.support.runtime import serving
+from tests.support.smoke import check_workspace_smoke
+from tests.support.http import BlockingConnectorPeer
 
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.executor import LocalExecutor
@@ -21,96 +21,92 @@ AUTH_TOKEN = "loop48-cancellation-bearer-token-0123456789abcdef"
 
 class CancellationTests(TestCase):
     def test_cancel_during_malformed_http_response_prevents_retry(self):
-        started, release = threading.Event(), threading.Event()
+        malformed = b"private-provider-canary\r\n\r\n"
+        with BlockingConnectorPeer(malformed, method="POST", raw_response=True) as peer:
+            worker = None
+            errors, result = [], {}
+            try:
+                with TemporaryDirectory() as tmp:
+                    state_dir = Path(tmp)
+                    executor = LocalExecutor(state_dir, storage='sqlite')
+                    workflow = _connector_workflow(retries=3)
+                    workflow['nodes'][1]['connector'] = {
+                        'id': 'http', 'kind': 'http',
+                        'request': {'method': 'POST', 'url': peer.url('/'),
+                                    'body': {'operation': 'example'}, 'timeout_ms': 10000},
+                    }
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                self.rfile.read(int(self.headers['Content-Length']))
-                self.server.calls += 1
-                started.set()
-                if release.wait(timeout=8):
-                    self.connection.sendall(b'private-provider-canary\r\n\r\n')
-                self.close_connection = True
+                    def run():
+                        try:
+                            result.update(executor.run(workflow))
+                        except Exception as error:
+                            errors.append(error)
 
-            def log_message(self, *args):
-                pass
+                    worker = threading.Thread(target=run, daemon=True)
+                    worker.start()
+                    self.assertTrue(peer.entered.wait(timeout=5), 'HTTP request did not reach the receiver')
+                    runs = LocalExecutor(state_dir, storage='sqlite').list_runs()
+                    self.assertEqual(len(runs), 1)
+                    requested = LocalExecutor(state_dir, storage='sqlite').cancel(runs[0]['run_id'])
+                    self.assertEqual(requested['status'], 'cancel_requested')
+                    peer.release.set()
+                    worker.join(timeout=8)
+                    self.assertFalse(worker.is_alive())
+                    self.assertEqual(errors, [])
+                    persisted = LocalExecutor(state_dir, storage='sqlite').get_run(result['run_id'])
+                    for state in (result, persisted):
+                        self.assertEqual(state['status'], 'cancelled')
+                        events = [event['type'] for event in state['events']]
+                        self.assertIn('run_cancelled', events)
+                        self.assertNotIn('node_retrying', events)
+                        self.assertNotIn('end', state['node_results'])
+                        self.assertNotIn('private-provider-canary', json.dumps(state))
+                    self.assertEqual(peer.requests, ['/'])
+            finally:
+                peer.release.set()
+                if worker is not None:
+                    worker.join(timeout=8)
 
-        server = HTTPServer(('127.0.0.1', 0), Handler)
-        server.calls = 0
-        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
-        server_thread.start()
-        worker = None
-        errors, result = [], {}
-        try:
-            with TemporaryDirectory() as tmp:
-                state_dir = Path(tmp)
-                executor = LocalExecutor(state_dir, storage='sqlite')
-                workflow = _connector_workflow(retries=3)
-                workflow['nodes'][1]['connector'] = {
-                    'id': 'http', 'kind': 'http',
-                    'request': {'method': 'POST', 'url': 'http://127.0.0.1:' + str(server.server_address[1]) + '/',
-                                'body': {'operation': 'example'}, 'timeout_ms': 10000},
-                }
+    def test_service_stop_timeout_reports_only_process_and_pipe_state(self):
+        import io
+        import os
+        from contextlib import redirect_stderr
+        from unittest.mock import Mock, call
+        from scripts.cancellation_smoke import _stop_service
 
-                def run():
+        marker = b"private-output-canary"
+        for status, keep_writer in ((None, True), (0, True), (0, False)):
+            with self.subTest(status=status, keep_writer=keep_writer):
+                read_fd, write_fd = os.pipe()
+                with os.fdopen(read_fd, "rb") as reader:
+                    os.write(write_fd, marker)
+                    if not keep_writer:
+                        os.close(write_fd)
+                    process = Mock(pid=os.getpid(), stderr=reader, returncode=status)
+                    process.poll.return_value = status
+                    process.communicate.side_effect = [subprocess.TimeoutExpired("service", 5), ("", "")]
+                    diagnostic = io.StringIO()
                     try:
-                        result.update(executor.run(workflow))
-                    except Exception as error:
-                        errors.append(error)
-
-                worker = threading.Thread(target=run, daemon=True)
-                worker.start()
-                self.assertTrue(started.wait(timeout=5), 'HTTP request did not reach the receiver')
-                runs = LocalExecutor(state_dir, storage='sqlite').list_runs()
-                self.assertEqual(len(runs), 1)
-                requested = LocalExecutor(state_dir, storage='sqlite').cancel(runs[0]['run_id'])
-                self.assertEqual(requested['status'], 'cancel_requested')
-                release.set()
-                worker.join(timeout=8)
-                self.assertFalse(worker.is_alive())
-                self.assertEqual(errors, [])
-                persisted = LocalExecutor(state_dir, storage='sqlite').get_run(result['run_id'])
-                for state in (result, persisted):
-                    self.assertEqual(state['status'], 'cancelled')
-                    events = [event['type'] for event in state['events']]
-                    self.assertIn('run_cancelled', events)
-                    self.assertNotIn('node_retrying', events)
-                    self.assertNotIn('end', state['node_results'])
-                    self.assertNotIn('private-provider-canary', json.dumps(state))
-                self.assertEqual(server.calls, 1)
-        finally:
-            release.set()
-            if worker is not None:
-                worker.join(timeout=8)
-            server.shutdown()
-            server.server_close()
-            server_thread.join(timeout=3)
-        self.assertFalse(server_thread.is_alive())
+                        with redirect_stderr(diagnostic), self.assertRaisesRegex(RuntimeError, "did not stop after SIGTERM"):
+                            _stop_service(process)
+                    finally:
+                        if keep_writer:
+                            os.close(write_fd)
+                    report = diagnostic.getvalue()
+                    self.assertIn("child=" + ("running" if status is None else "exited"), report)
+                    self.assertIn("kernel_wait=", report)
+                    if sys.platform.startswith("linux"):
+                        self.assertIn("stderr_writer=" + ("open" if keep_writer else "closed"), report)
+                        self.assertIn(f"queued_stderr_bytes={len(marker)}", report)
+                    self.assertNotIn(marker.decode(), report)
+                    self.assertEqual(process.communicate.call_args_list, [call(timeout=5), call(timeout=5)])
+                    process.kill.assert_called_once_with()
 
     def test_real_process_smoke_proves_concurrent_and_durable_cancellation(self):
-        with TemporaryDirectory() as tmp:
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "scripts/cancellation_smoke.py",
-                    "--work-dir",
-                    str(Path(tmp) / "smoke"),
-                ],
-                cwd=str(Path(__file__).resolve().parents[1]),
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        evidence = json.loads(result.stdout)
-        self.assertEqual(evidence["status"], "passed")
-        self.assertTrue(evidence["checks"]["concurrent_request_persisted"])
-        self.assertTrue(evidence["checks"]["external_attempt_recorded"])
-        self.assertTrue(evidence["checks"]["successor_suppressed"])
-        self.assertTrue(evidence["checks"]["waiting_cancel_immediate"])
-        self.assertTrue(evidence["checks"]["compact_audit"])
+        check_workspace_smoke(self, "cancellation_smoke.py", timeout=20, required=(
+            "concurrent_request_persisted", "external_attempt_recorded", "successor_suppressed",
+            "waiting_cancel_immediate", "compact_audit",
+        ))
 
     def test_waiting_run_cancellation_is_terminal_idempotent_and_not_resumable(self):
         for storage in ("json", "sqlite"):
@@ -327,21 +323,24 @@ class CancellationTests(TestCase):
                     credential_dir=credential_dir,
                 )
             )
-            thread = threading.Thread(target=service.serve, daemon=True)
-            thread.start()
-            host, port = service.server_address
-            url = f"http://{host}:{port}/runs/{waiting['run_id']}/cancel"
-            try:
+            run_id = waiting["run_id"]
+            append = service.control_plane.store.append_lifecycle_if_missing
+
+            def fail_cancellation_audit(events, **options):
+                if any(event["type"] == "run_cancel_requested" and event["run_id"] == run_id for event in events):
+                    raise RuntimeError("audit append failed")
+                return append(events, **options)
+
+            with serving(service):
+                host, port = service.server_address
+                url = f"http://{host}:{port}/runs/{run_id}/cancel"
                 with patch.object(
-                    service.control_plane,
-                    "_append_missing_audit_events",
-                    side_effect=RuntimeError("audit append failed"),
+                    service.control_plane.store,
+                    "append_lifecycle_if_missing",
+                    side_effect=fail_cancellation_audit,
                 ):
                     failed_status, failed = _post(url, token=AUTH_TOKEN)
                 retried_status, retried = _post(url, token=AUTH_TOKEN)
-            finally:
-                service.begin_shutdown()
-                thread.join(timeout=3)
 
             report = LocalControlPlane(state_dir, storage="sqlite").inspect_run_audit(
                 run_id=waiting["run_id"]
@@ -352,7 +351,6 @@ class CancellationTests(TestCase):
         self.assertEqual(retried_status, 200)
         self.assertEqual(retried["status"], "cancelled")
         self.assertEqual(report["status"], "clean")
-        self.assertFalse(thread.is_alive())
 
 
 class _BlockingRuntime:
@@ -383,53 +381,13 @@ class _CancelOnFirstAttemptRuntime:
 
 
 def _post(url, token="", payload=None):
-    body = {} if payload is None else payload
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode("utf-8"),
-        method="POST",
-    )
-    request.add_header("Content-Type", "application/json")
-    if token:
-        request.add_header("Authorization", f"Bearer {token}")
-    try:
-        with urllib.request.urlopen(request, timeout=3) as response:
-            return response.status, json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        try:
-            return error.code, json.loads(error.read().decode("utf-8"))
-        finally:
-            error.close()
+    return request_json(url, "POST", {} if payload is None else payload, token or None, timeout=3)
 
 
 def _waiting_workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_cancel",
-            "name": "Cancellation",
-            "version": "0.1.0",
-            "status": "published",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "title": "start", "type": "start", "on_success": "review"},
-            {
-                "id": "review", "title": "review",
-                "type": "human_gate",
-                "connector": {"id": "manual", "kind": "manual"},
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "failure", "title": "failure", "type": "failure"},
-            {"id": "end", "title": "end", "type": "end"},
-        ],
-        "edges": [
-            {"id": "edge_start_review", "from": "start", "to": "review", "label": "next"},
-            {"id": "edge_review_end", "from": "review", "to": "end", "label": "approved"},
-            {"id": "edge_review_failure", "from": "review", "to": "failure", "label": "rejected"},
-        ],
-    }
+    workflow = cancellation_workflow("workflow_cancel", "Cancellation")
+    workflow["workflow"]["status"] = "published"
+    return workflow
 
 
 def _completed_workflow():
@@ -446,31 +404,8 @@ def _completed_workflow():
 
 
 def _connector_workflow(retries=0):
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_connector_cancel",
-            "name": "Connector cancellation",
-            "version": "0.1.0",
-            "status": "published",
-            "policies": {"default_retry": {"max_attempts": retries}},
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "title": "start", "type": "start", "on_success": "call"},
-            {
-                "id": "call", "title": "call",
-                "type": "tool_call",
-                "connector": {"id": "synthetic", "kind": "synthetic"},
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "failure", "title": "failure", "type": "failure"},
-            {"id": "end", "title": "end", "type": "end"},
-        ],
-        "edges": [
-            {"id": "edge_start_call", "from": "start", "to": "call", "label": "next"},
-            {"id": "edge_call_end", "from": "call", "to": "end", "label": "success"},
-            {"id": "edge_call_failure", "from": "call", "to": "failure", "label": "failure"},
-        ],
-    }
+    workflow = cancellation_workflow(
+        "workflow_connector_cancel", "Connector cancellation", connector={"id": "synthetic", "kind": "synthetic"}
+    )
+    workflow["workflow"].update(status="published", policies={"default_retry": {"max_attempts": retries}})
+    return workflow

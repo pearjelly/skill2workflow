@@ -1,17 +1,18 @@
 """Bounded run/audit scans over authenticated pages or local SQLite snapshots."""
 
-from contextlib import ExitStack
+from functools import partial
+from itertools import islice
 from pathlib import Path
 import sqlite3
 import stat
 import time
 
-from ._sqlite_access import sqlite_connection
+from ._sqlite_access import sampled_readers
 from .control_plane import (
-    LocalControlPlane, MAX_RUN_AUDIT_PAGE_ITEMS, build_run_audit_page, run_audit_page_cursor, run_audit_page_position,
+    _reconcile_audit_page, MAX_RUN_AUDIT_PAGE_ITEMS, build_run_audit_page, run_audit_page_position,
 )
-from .state_layout import STATE_LAYOUT_MARKER, validate_current_state_marker
-from .storage import SqliteControlStore, SqliteRunStore, _sqlite_read_snapshot
+from .state_layout import STATE_LAYOUT_MARKER, component_databases, inspect_state_layout, validate_current_state_marker
+from .persistence.windows import read_snapshot
 
 
 RUN_AUDIT_SCAN_SCHEMA_VERSION = "skill2workflow-run-audit-scan-0.1.0"
@@ -75,126 +76,88 @@ def scan_offline_run_audit(state_dir: Path, *, max_items=MAX_RUN_AUDIT_PAGE_ITEM
     _validate_scan_options(max_items, max_pages, cursor)
 
     def evaluate(runs, control):
-        def read_page(**options):
-            return build_run_audit_page(
-                lambda limit, **position: SqliteRunStore._read_run_audit_page(runs, limit, **position),
-                lambda run_ids: SqliteControlStore._audit_event_type_counts(control, run_ids),
-                **options,
-            )
+        return scan_run_audit_pages(partial(build_run_audit_page, runs, control),
+                                    max_items=max_items, max_pages=max_pages, cursor=cursor)
 
-        return scan_run_audit_pages(read_page, max_items=max_items, max_pages=max_pages, cursor=cursor)
+    return _with_run_audit_snapshots(state_dir, evaluate, stopped=True)
 
-    return _with_offline_audit_snapshots(state_dir, evaluate)
+
+def _audit_coverage_batches(runs, control):
+    after_run_id = ""
+    while True:
+        counts, _, next_id = _reconcile_audit_page(runs, control, MAX_RUN_AUDIT_PAGE_ITEMS, after_run_id, details=False)
+        yield counts, next_id is not None
+        if next_id is None:
+            return
+        after_run_id = next_id
 
 
 def check_clean_offline_run_audit(state_dir: Path) -> bool:
     """Require complete run-to-audit coverage in bounded batches, with no report rows."""
-
     def evaluate(runs, control):
         total = runs.execute("select count(*) from runs").fetchone()[0]
-        after_run_id = ""
         checked = 0
-        while True:
-            summaries, events, has_more = SqliteRunStore._read_run_audit_page(
-                runs, MAX_RUN_AUDIT_PAGE_ITEMS, after_run_id=after_run_id,
-            )
-            for row in summaries:
-                run_id = row["run_id"]
-                run_audit_page_cursor(run_id)  # Validate the opaque identifier without exposing it.
-                if run_id <= after_run_id:
-                    raise ValueError("run audit coverage did not advance")
-                after_run_id = run_id
-            counts, _ = LocalControlPlane._compare_run_audit(
-                summaries, events, include_details=False,
-                read_audit_counts=lambda run_ids: SqliteControlStore._audit_event_type_counts(control, run_ids),
-            )
+        for counts, _ in _audit_coverage_batches(runs, control):
             if counts["attention_runs"]:
                 return False
             checked += counts["checked_runs"]
-            if not has_more:
-                if checked != total:
-                    raise ValueError("run audit coverage is incomplete")
-                return True
-            if not summaries:
-                raise ValueError("run audit coverage did not advance")
+        if checked != total:
+            raise ValueError("run audit coverage is incomplete")
+        return True
 
-    return _with_offline_audit_snapshots(state_dir, evaluate)
+    return _with_run_audit_snapshots(state_dir, evaluate, stopped=True)
+
+
+def live_audit_coverage(runs, control):
+    """Read bounded counts from one pinned relational snapshot per store."""
+    if runs.execute("select 1 from runs where run_id is null or run_id = '' limit 1").fetchone():
+        raise ValueError("run audit coverage is incomplete")
+    checked = attention = 0
+    status = "incomplete"
+    for counts, has_more in islice(_audit_coverage_batches(runs, control), MAX_LIVE_RUN_AUDIT_BATCHES):
+        checked += counts["checked_runs"]
+        attention += counts["attention_runs"]
+        if not has_more:
+            status = "attention" if attention else "clean"
+    return {"status": status, "checked_runs": checked, "attention_runs": attention}
 
 
 def scan_live_run_audit(state_dir: Path, *, expected_identity: tuple[int, int]) -> dict:
     """Summarize coverage on an authenticated local workspace, without a lease or cursor."""
-
-    def evaluate(runs, control):
-        if runs.execute("select 1 from runs where run_id is null or run_id = '' limit 1").fetchone():
-            raise ValueError("run audit coverage is incomplete")
-        checked = attention = 0
-        after_run_id = ""
-        for _ in range(MAX_LIVE_RUN_AUDIT_BATCHES):
-            summaries, events, has_more = SqliteRunStore._read_run_audit_page(
-                runs, MAX_RUN_AUDIT_PAGE_ITEMS, after_run_id=after_run_id,
-            )
-            if has_more and not summaries:
-                raise ValueError("run audit coverage did not advance")
-            for summary in summaries:
-                run_id = summary["run_id"]
-                run_audit_page_cursor(run_id)
-                if run_id <= after_run_id:
-                    raise ValueError("run audit coverage did not advance")
-                after_run_id = run_id
-            counts, _ = LocalControlPlane._compare_run_audit(
-                summaries, events, include_details=False,
-                read_audit_counts=lambda run_ids: SqliteControlStore._audit_event_type_counts(control, run_ids),
-            )
-            checked += counts["checked_runs"]
-            attention += counts["attention_runs"]
-            if not has_more:
-                return {"status": "attention" if attention else "clean", "checked_runs": checked,
-                        "attention_runs": attention}
-        return {"status": "incomplete", "checked_runs": checked, "attention_runs": attention}
-
     if expected_identity is None:
         raise ValueError("configured workspace identity unavailable")
-    return _with_run_audit_snapshots(state_dir, evaluate, stopped=False, expected_identity=expected_identity)
-
-
-def _with_offline_audit_snapshots(state_dir: Path, evaluate):
-    return _with_run_audit_snapshots(state_dir, evaluate, stopped=True)
+    return _with_run_audit_snapshots(state_dir, live_audit_coverage, stopped=False, expected_identity=expected_identity)
 
 
 def _with_run_audit_snapshots(state_dir: Path, evaluate, *, stopped: bool, expected_identity=None):
     root = Path(state_dir)
-    paths = tuple(root / name for name in ("runs.sqlite3", "control.sqlite3", "scheduler.sqlite3"))
+    layout = inspect_state_layout(root)
+    paths = component_databases(root, layout)
     changed = ("offline run audit state changed during scan; stop writers and restart the scan" if stopped
                else "live run audit state changed during scan")
 
+    files = tuple(dict.fromkeys((root / STATE_LAYOUT_MARKER, *paths)))
     def identities():
-        return (_identity(root, stat.S_ISDIR), *(_identity(path, stat.S_ISREG)
-                 for path in (root / STATE_LAYOUT_MARKER, *paths)))
+        return (_identity(root, stat.S_ISDIR), *(_identity(path, stat.S_ISREG) for path in files))
 
     try:
         before = identities()
         if not stopped and before[0] != expected_identity:
             raise _RunAuditScanRefusal(changed)
-        validate_current_state_marker(root)
-        with ExitStack() as stack:
-            # A live scheduler renews its lease independently. Watch the
-            # identity of its database, not its data_version; the scan only
-            # draws evidence from the run and control databases.
-            connections = tuple(stack.enter_context(sqlite_connection(path, mode="ro"))
-                                for path in (paths if stopped else paths[:2]))
-            runs, control = connections[:2]
-            versions = _data_versions(connections)
+        if validate_current_state_marker(root)["state_layout_version"] != layout:
+            raise _RunAuditScanRefusal(changed)
+        # Live scans ignore independent commits to a separate scheduler database.
+        with sampled_readers(paths if stopped else paths[:2]) as (readers, committed):
+            runs, control = (readers[path] for path in paths[:2])
             if identities() != before:
                 raise _RunAuditScanRefusal(changed)
-            if stopped and _has_active_lease(connections[2]):
+            if stopped and _has_active_lease(readers[paths[-1]]):
                 raise _RunAuditScanRefusal("offline run audit scan requires stopped state; active scheduler lease found")
 
-            with _sqlite_read_snapshot(runs), _sqlite_read_snapshot(control):
+            with read_snapshot(runs), read_snapshot(control):
                 result = evaluate(runs, control)
-            # Compare each connection's own version after leaving its snapshot.
-            # An observed commit invalidates even a partial report and its cursor.
-            if ((stopped and _has_active_lease(connections[2])) or _data_versions(connections) != versions
-                    or identities() != before):
+            if ((stopped and _has_active_lease(readers[paths[-1]])) or committed()
+                    or identities() != before or inspect_state_layout(root) != layout):
                 raise _RunAuditScanRefusal(changed)
             return result
     except _RunAuditScanRefusal:
@@ -209,10 +172,6 @@ def _identity(path, accepts_mode):
     if not accepts_mode(details.st_mode) or not details.st_ino:
         raise ValueError("invalid offline scan path")
     return details.st_dev, details.st_ino
-
-
-def _data_versions(connections):
-    return tuple(connection.execute("pragma data_version").fetchone()[0] for connection in connections)
 
 
 def _has_active_lease(scheduler):

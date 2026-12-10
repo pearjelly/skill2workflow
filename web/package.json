@@ -1,0 +1,31 @@
+{
+  "name": "skill2workflow-workspace",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "generate:api": "python3 ../scripts/export_contracts.py --openapi ../schemas/openapi.json && openapi-typescript ../schemas/openapi.json -o src/api.generated.ts",
+    "predev": "npm run generate:api",
+    "dev": "vite build --watch",
+    "pretypecheck": "npm run generate:api",
+    "typecheck": "tsc --noEmit",
+    "pretest": "npm run generate:api",
+    "test": "node --experimental-strip-types --test src/*.test.ts",
+    "build": "npm run typecheck && vite build && python3 ../scripts/workspace_assets.py --record",
+    "verify": "npm run check:source && npm run bundle:verify",
+    "check:source": "npm run generate:api && npm run --ignore-scripts test && npm run --ignore-scripts typecheck",
+    "bundle:verify": "vite build && python3 ../scripts/workspace_assets.py --check"
+  },
+  "dependencies": {
+    "@dagrejs/dagre": "3.1.4",
+    "preact": "11.3.0"
+  },
+  "devDependencies": {
+    "@playwright/cli": "0.1.25",
+    "openapi-typescript": "7.13.0",
+    "typescript": "5.9.3",
+    "vite": "8.4.1"
+  }
+}

@@ -26,7 +26,7 @@ class QuickstartPreviewChecksumTests(TestCase):
             plain = invoke(*base, '--dry-run', supplied=raw)
             self.assertEqual(plain[0], 0)
             with patch.object(quickstart, 'read_skill_text', wraps=quickstart.read_skill_text) as read, \
-                    patch.object(quickstart, 'compile_ir_to_workflow', wraps=quickstart.compile_ir_to_workflow) as compile_ir:
+                    patch.object(quickstart, 'compile_checked_ir', wraps=quickstart.compile_checked_ir) as compile_ir:
                 code, output, err = invoke(*base, '--dry-run', SHOW, supplied=raw)
                 self.assertEqual((code, err), (0, ''))
                 read.assert_called_once_with(skill)
@@ -70,11 +70,11 @@ class QuickstartPreviewChecksumTests(TestCase):
             base = dict(skill_path=skill, trigger_input={'id': 1}, port=0)
             receipt = quickstart.initialize_quickstart_workspace(root, **base, dry_run=True, show_preview_checksum=True)
             pin = receipt['preview_checksum']
-            def changed_compiler(ir):
-                workflow = compiler(ir)
+            def changed_compiler(ir, **options):
+                workflow = compiler(ir, **options)
                 workflow['workflow']['version'] = '0.2.0'
                 return workflow
-            compiler = quickstart.compile_ir_to_workflow
+            compiler = quickstart.compile_checked_ir
             with patch.object(quickstart, '_provision_service_workspace') as provision:
                 for dest, changes in [(parent / 'other', {}), (root, {'trigger_input': {'id': True}}),
                                       (root, {'port': 8081}), (root, {'host': 'localhost'})]:
@@ -84,7 +84,7 @@ class QuickstartPreviewChecksumTests(TestCase):
                 with self.assertRaisesRegex(ValueError, 'does not match the reviewed preview'):
                     quickstart.initialize_quickstart_workspace(root, **base, expected_preview_checksum=pin)
                 skill.write_text(original, encoding='utf-8')
-                with patch.object(quickstart, 'compile_ir_to_workflow', side_effect=changed_compiler):
+                with patch.object(quickstart, 'compile_checked_ir', side_effect=changed_compiler):
                     with self.assertRaisesRegex(ValueError, 'does not match the reviewed preview'):
                         quickstart.initialize_quickstart_workspace(root, **base, expected_preview_checksum=pin)
                 provision.assert_not_called()

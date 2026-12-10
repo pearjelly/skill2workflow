@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from skill2workflow import _sqlite_access as access
 from skill2workflow.go_live import assess_go_live
+from tests.support.runtime import serving
 from skill2workflow.service import RuntimeService, load_service_config
 from skill2workflow.service_bootstrap import initialize_service_workspace
 from tests.test_service import _approval_workflow
@@ -166,9 +167,7 @@ class SQLiteModeIsolationTests(TestCase):
             runtime = RuntimeService(load_service_config(config_file))
             runtime.control_plane.publish_workflow(_approval_workflow())
             origin = "http://127.0.0.1:{}".format(runtime.server_address[1])
-            ready = threading.Event()
             concurrent = threading.Barrier(3)
-            server = threading.Thread(target=runtime.serve, kwargs={"ready_callback": lambda _: ready.set()}, daemon=True)
 
             def metrics():
                 concurrent.wait(3)
@@ -189,15 +188,9 @@ class SQLiteModeIsolationTests(TestCase):
                     state = runtime.control_plane.run_published_workflow("workflow_service_approval", "0.1.0")
                     self.assertEqual(state["status"], "waiting")
 
-            server.start()
-            try:
-                self.assertTrue(ready.wait(3))
+            with serving(runtime, ready_timeout=3):
                 with ThreadPoolExecutor(max_workers=3) as workers:
                     for task in [workers.submit(operation) for operation in (metrics, readiness, writes)]:
                         task.result(8)
                 self.assertFalse(runtime.scheduler._last_error)
-            finally:
-                runtime.begin_shutdown()
-                server.join(5)
-            self.assertFalse(server.is_alive())
             self.assertEqual(len(runtime.control_plane.list_runs()), 12)

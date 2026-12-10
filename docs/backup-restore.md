@@ -1,8 +1,29 @@
 # Verified Backup And Restore
 
-Loop 44 adds an operator-controlled, verified backup and restore path for the self-hosted SQLite runtime. A backup uses the manifest contract `skill2workflow-state-backup-0.1.0`, records either the current `skill2workflow-sqlite-layout-0.1.0` identity or the recognized `skill2workflow-sqlite-layout-legacy-unversioned` source identity, and contains the three production databases plus every immutable workflow artifact referenced by the control database. Current-layout backups also contain the owner-only `state-layout.json` marker.
+The `skill2workflow-state-backup-0.1.0` manifest identifies the source layout and hashes each database, the layout marker when present, and the referenced immutable workflow artifacts. Layout `skill2workflow-sqlite-layout-0.2.0` uses one file, `state.sqlite3`. Backups of split `0.1.0` and unversioned workspaces retain their original database files.
 
-This is an offline application-consistent snapshot. It is not a hot-backup, replication, retention, or disaster-recovery service.
+## Online snapshot
+
+For a running unified workspace, use the SQLite online backup API through the CLI.
+
+```bash
+skill2workflow backup --online --state-dir /var/lib/skill2workflow --output-dir /var/backups/skill2workflow/snapshot
+skill2workflow backup-verify --backup-dir /var/backups/skill2workflow/snapshot
+```
+
+The snapshot includes committed WAL frames. Its own registry determines which immutable artifacts to copy. Scheduler leases are cleared in the copy before verification. The published database can be read independently of the source WAL and shared-memory files.
+
+## Offline backup with workspace files
+
+For an offline workspace with local one-shot schedules or a connector inventory, include both in the same verified backup.
+
+```bash
+skill2workflow state backup --include-workspace-files \
+  --state-dir /var/lib/skill2workflow --output-dir /var/backups/skill2workflow/workspace
+skill2workflow backup-verify --backup-dir /var/backups/skill2workflow/workspace
+```
+
+This option uses the 0.2.0 backup manifest from the [standalone schema export](reference.md#standalone-json-schemas). It records the number of schedule files and whether `connectors.json` existed. An empty connector inventory stays empty when restored. A schedule link to a regular file becomes a separate owner-only file in the backup and the restored workspace. Stop the service and local writers before capturing these files. Use the current verifier and restore command for this format. Both commands also accept existing 0.1.0 backups.
 
 ## Before Taking A Backup
 
@@ -13,7 +34,7 @@ kill -TERM <skill2workflow-service-pid>
 wait <skill2workflow-service-pid>
 ```
 
-The backup command rejects an unexpired scheduler lease. It then holds write locks on `scheduler.sqlite3`, `control.sqlite3`, and `runs.sqlite3` while copying them. These locks exclude accidental concurrent CLI writes during the snapshot, but the supported operational contract remains offline: stop the service and do not run mutating CLI commands until backup completion.
+The default offline backup rejects an unexpired scheduler lease and holds write locks on the source databases while copying them. These locks exclude accidental concurrent CLI writes during the snapshot, but the supported operational contract remains offline: stop the service and do not run mutating CLI commands until backup completion.
 
 Lock connections cannot create a source database, and copy connections
 open the source read-only. The backup checks source file identities before
@@ -26,7 +47,7 @@ these checks are not an atomic defense against deliberate path replacement.
 ### Check readiness without a running service
 
 New [Quickstart workspaces](quickstart.md#back-up-before-the-first-decision)
-prepare all three SQLite databases without a service or scheduler lease, so
+prepare the SQLite runtime tables without a service or scheduler lease, so
 their waiting run can be backed up before the first decision. Existing partial
 workspaces remain subject to the same missing-database refusal; the readiness
 check never creates a replacement database.
@@ -61,7 +82,7 @@ JSON remains the default; `--format json` selects it explicitly. Both formats
 use one report and retain the same exit statuses below. Formatting does not
 reread state or change the remote service API.
 
-The local command reuses the [backup-readiness report](../schemas/backup-readiness-0.1.0.schema.json)
+The local command reuses the [backup-readiness report](reference.md#standalone-json-schemas "backup-readiness-0.1.0.schema.json")
 and needs no service URL, token, or network access. Exit `0` with `ready`
 means the preflight checks passed and no current lease was observed. Exit `1`
 with `blocked` and `active_scheduler_lease` means wait for the lease to expire
@@ -104,6 +125,8 @@ skill2workflow backup-verify \
   --backup-dir /var/backups/skill2workflow/2026-08-11
 ```
 
+Inventory verifies each selected backup on its first read. Subsequent inventories reuse that result while every declared file and parent directory retains its identity, permissions, size and change timestamps. Explicit verification and restore always re-read and validate all backup members.
+
 For a read-only view of a backup parent directory, use the bounded inventory
 command:
 
@@ -119,7 +142,7 @@ entry reports a fixed integrity status, creation time, layout identity, file
 count, workflow-artifact count, and total bytes; it never returns absolute paths,
 workflow contents, credentials, or manifest error details. The command
 is read-only and does not delete, upload, or rewrite backups. Its contract is
-[`schemas/state-backup-list-0.1.0.schema.json`](../schemas/state-backup-list-0.1.0.schema.json).
+[`schemas/state-backup-list-0.1.0.schema.json`](reference.md#standalone-json-schemas "state-backup-list-0.1.0.schema.json").
 
 Before any manual expiration, produce a read-only retention plan. The policy
 requires an explicit UTC cutoff and the minimum number of newest valid backups
@@ -151,8 +174,8 @@ fixed inventory limit, the plan is `blocked` with `inventory_truncated` and
 contains no deletion candidates. The output includes a policy digest, fixed
 counts/byte totals, set names, reasons, and no absolute paths or backup
 contents. This command never deletes, renames, uploads, or rewrites a backup.
-Its contracts are [`schemas/backup-retention-policy-0.1.0.schema.json`](../schemas/backup-retention-policy-0.1.0.schema.json)
-and [`schemas/backup-retention-plan-0.1.0.schema.json`](../schemas/backup-retention-plan-0.1.0.schema.json).
+The [standalone schema export](reference.md#standalone-json-schemas) includes
+`backup-retention-policy-0.1.0.schema.json` and `backup-retention-plan-0.1.0.schema.json`.
 
 From a source checkout, prefix each command with `PYTHONPATH=src python3 -m skill2workflow.cli`.
 
@@ -178,15 +201,17 @@ backup boundary.
 
 ## Backup Contents
 
-The backup contains only:
+The default 0.1.0 backup contains:
 
 - `control.sqlite3`: published version registry and compact audit events;
 - `runs.sqlite3`: durable run state, run events, and the additive cancellation request ledger when present;
 - `scheduler.sqlite3`: recurring definitions, compact schedule summaries, and dispatch records;
 - the exact `workflows/**/*.json` artifacts referenced by `control.sqlite3`;
-- `manifest.json` using [`schemas/state-backup-manifest-0.1.0.schema.json`](../schemas/state-backup-manifest-0.1.0.schema.json).
+- `manifest.json` using `state-backup-manifest-0.1.0.schema.json` from the [standalone schema export](reference.md#standalone-json-schemas).
 
 Each declared file has a byte length and lowercase SHA-256 digest. Verification rejects unknown fields, an unsupported or mismatched state layout marker, duplicate or unsafe paths, undeclared files, missing files, size or digest mismatches, invalid workflow JSON, workflow/control checksum disagreement, missing or incompatible core table columns, a malformed optional `run_cancellations` table, an invalid current SQLite audit chain, and any SQLite `integrity_check` result other than `ok`.
+
+Creation records the digests of workflow artifacts and workspace files as it copies their source bytes, then independently verifies the staged files before publication. Workflow JSON must have unique object keys, and every registry entry referencing the same workflow file must agree on its checksum.
 
 Keep the backup directory sealed: only the manifest, its declared regular
 files, and their parent directories belong in it. Verification rejects
@@ -219,7 +244,7 @@ see [`published-artifact-read-boundary.md`](published-artifact-read-boundary.md)
 
 Scheduler lease rows are cleared in the snapshot. Durable dispatch claims are preserved; after restore, the scheduler applies its normal stale-claim `uncertain` recovery semantics. A recognized legacy `v0.1.0` source without `scheduler.sqlite3` is still backed up safely: the manifest sets `scheduler_database_synthesized: true` and the snapshot contains a new empty scheduler database while the source remains untouched.
 
-Service configuration, Bearer token files, mounted credential directories, unrelated state-directory files, local JSON schedules, and legacy JSON/JSONL state are not copied. In particular, credentials are not included. Back up and restore external secrets through the operator's secret manager, then rotate them according to policy.
+The default 0.1.0 format covers the SQLite state and registered workflow artifacts. Use the [offline workspace file option](#offline-backup-with-workspace-files) to include local one-shot schedules and `connectors.json`. Service configuration, Bearer token files, mounted credential directories, unrelated state files and legacy JSON runtime state remain outside the backup boundary. Back up and restore external secrets through the operator's secret manager, then rotate them according to policy.
 
 ## Restore
 
@@ -360,4 +385,4 @@ then exercises guarded continuation on the restored copy only.
 
 ## Deferred Boundaries
 
-Loop 44 does not provide online hot backup, incremental backup, compression, remote upload, encryption, signing, retention automation, scheduled backup jobs, point-in-time WAL recovery, network-filesystem coordination, or multi-node replication. State compatibility is documented in [`upgrade-migration.md`](upgrade-migration.md), bounded telemetry in [`observability.md`](observability.md), and offline terminal-data disposal in [`data-retention.md`](data-retention.md); backup-expiration automation, broader fault drills, and sustained operating evidence remain Production Baseline work.
+Deferred backup features include incremental backup, compression, remote upload, encryption, signing, retention automation, scheduled backup jobs, point-in-time WAL recovery, network-filesystem coordination, or multi-node replication. State compatibility is documented in [`upgrade-migration.md`](upgrade-migration.md), bounded telemetry in [`observability.md`](observability.md), and offline terminal-data disposal in [`data-retention.md`](data-retention.md); backup-expiration automation, broader fault drills, and sustained operating evidence remain Production Baseline work.

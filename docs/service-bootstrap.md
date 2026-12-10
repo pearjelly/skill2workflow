@@ -150,6 +150,26 @@ not create a task, start a workflow, retain a token, or print a secret. It
 returns only `ready`/`not_ready` with a fixed reason; ordinary go-live Doctor
 and readiness checks remain local and do not make this provider call.
 
+## Workspace credentials and roles
+
+The bootstrap token authenticates the local administrator. For additional identities, set `auth.access_file` in the service configuration to an absolute owner-only JSON file. Each API key uses its own private token file. Workspace roots and credential directories must be distinct absolute paths. A key or OIDC subject selects its workspace before any run, release, approval or audit lookup.
+
+```json
+{
+  "workspaces": {
+    "operations": {"state_dir": "/srv/operations/state", "credential_dir": "/srv/operations/credentials"}
+  },
+  "keys": [
+    {"actor_id": "audit-reader", "role": "viewer", "tenant_id": "operations", "token_file": "/srv/keys/audit-reader"},
+    {"actor_id": "reviewer", "role": "approver", "tenant_id": "operations", "token_file": "/srv/keys/reviewer"}
+  ]
+}
+```
+
+A viewer reads resources and runs preflight. An operator can trigger, cancel and signal runs, request checkpoint continuation and enable or disable recurring schedules. An approver submits forms and decisions against the waiting sequence. An admin also manages publications and schedules. The `default` tenant refers to the bootstrap workspace.
+
+Install the `oidc` extra for signed bearer tokens. In the access file, provide `oidc.issuer`, `oidc.audience`, a private absolute `oidc.jwks_file` and `oidc.subjects` mapping trusted subjects to actor, tenant and role. The service verifies RS256 signatures against the local JWKS and enforces issuer, audience and expiry. Replacing the token or JWKS file rotates credentials. Restart the service to apply workspace or grant changes.
+
 ## Data And Security Boundary
 
 The generated listener remains loopback-only. `localhost` binds to IPv4
@@ -181,3 +201,22 @@ and redacted output, proves a second initialization cannot overwrite the secret,
 starts the generated service unchanged, verifies readiness and authenticated
 metrics, rejects an unauthenticated request, sends `SIGTERM`, and confirms the
 durable SQLite state was initialized.
+
+### PostgreSQL replicas
+
+Install the PostgreSQL driver with `pip install 'skill2workflow[postgres]'` and provide libpq. Use PostgreSQL 14 or later. In the existing service configuration, set the following runtime fields on every replica.
+
+```json
+{
+  "state_dir": "/srv/skill2workflow/state",
+  "storage": "postgres",
+  "postgres_dsn_file": "/srv/skill2workflow/secrets/database.dsn",
+  "postgres_workspace": "operations"
+}
+```
+
+The DSN file contains one libpq connection string and must have owner-only permissions. The database role needs permission to create a schema in the database and own its tables. Replicas share the workspace name and database. Each replica can keep its configuration, bearer token and credential directory on its own host. Configured tenants get separate schemas derived from the workspace name and tenant identifier.
+
+Workflow publications, events, checkpoints, trigger receipts, audit hashes, schedules, timers and worker jobs reside in PostgreSQL. Workers claim jobs using `FOR UPDATE SKIP LOCKED`; committed job changes wake other replicas using PostgreSQL notifications. One lease holder runs scheduled dispatches and sweeps. New trigger and approval jobs can be admitted and executed by every healthy replica.
+
+Use PostgreSQL backups for these workspaces. Restore the database together with the service configurations and credential files needed by the restored workflows. Use `state retention-apply POLICY --online --config SERVICE` to prune a PostgreSQL workspace in live batches. The authenticated retention readiness route reports counts from a repeatable-read snapshot while the scheduler is active.

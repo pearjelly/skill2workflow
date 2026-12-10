@@ -3,6 +3,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+from scripts.skill2workflow_testing.service import linear_workflow
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,6 +11,11 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from tests.support.smoke import check_workspace_smoke
+from tests.support.sqlite import before_query
+from tests.support.state import cancellation_workflow
+from tests.support.storage_layout import split_layout
+from skill2workflow._sqlite_access import sqlite_connection
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.schedules import RecurringScheduleStore
 from skill2workflow.telemetry import (
@@ -20,6 +26,51 @@ from skill2workflow.telemetry import (
 
 
 class RuntimeTelemetryTests(TestCase):
+    def test_scrape_observes_one_commit_across_workflow_and_run_counts(self):
+        with TemporaryDirectory() as tmp, closing(LocalControlPlane(Path(tmp))) as control:
+            control.publish_workflow(_workflow())
+            control.run_published_workflow("workflow_private_customer_48392", "0.1.0")
+            RecurringScheduleStore(Path(tmp))
+            telemetry = RuntimeTelemetry(Path(tmp))
+            render = dict(service_status="ready", ready=True, scheduler_lease_owned=False)
+
+            def reclassify():
+                # A separate process owns the WAL writer, including on macOS
+                # builds that cannot safely mix SQLite open modes in-process.
+                subprocess.run([sys.executable, "-c", """
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("update workflow_versions set status='deprecated'")
+    db.execute("update runs set status='interrupted'")
+""", str(control.store.db_path)], check=True, timeout=5)
+
+            mid_read = before_query(sqlite_connection, "from runs group by status", reclassify)
+            with patch("skill2workflow.telemetry.sqlite_connection", mid_read):
+                before = telemetry.render(**render)
+            after = telemetry.render(**render)
+
+            self.assertIn('skill2workflow_workflows{status="published"} 1', before)
+            self.assertIn('skill2workflow_runs{status="completed"} 1', before)
+            self.assertIn('skill2workflow_workflows{status="deprecated"} 1', after)
+            self.assertIn('skill2workflow_runs{status="interrupted"} 1', after)
+
+    def test_split_workspace_reports_all_three_physical_stores(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            split_layout(root)
+            with closing(LocalControlPlane(root)) as control:
+                control.publish_workflow(_workflow())
+                control.run_published_workflow("workflow_private_customer_48392", "0.1.0")
+                RecurringScheduleStore(root).add(_schedule())
+                aggregate = RuntimeTelemetry(root).aggregate(
+                    service_status="ready", ready=True, scheduler_lease_owned=False,
+                )
+            self.assertEqual(aggregate["workflow_status_counts"]["published"], 1)
+            self.assertEqual(aggregate["run_status_counts"]["completed"], 1)
+            self.assertGreater(aggregate["audit_event_count"], 0)
+            self.assertEqual(aggregate["recurring_schedule_count"], 1)
+            self.assertFalse((root / "state.sqlite3").exists())
+
     def test_recurring_dispatch_mode_is_independent_of_readiness_and_lease(self):
         with TemporaryDirectory() as tmp:
             state_dir = Path(tmp)
@@ -354,6 +405,20 @@ class RuntimeTelemetryTests(TestCase):
                 "workflow_explanation",
                 "workflow_preflight",
                 "run_resume",
+                "run_approval",
+                "workspace_access",
+                "run_vote",
+                "run_event_stream",
+                "job_detail",
+                "workflow_definition",
+                "run_signal",
+                "run_checkpoint",
+                "workflow_release_preflight",
+                "draft_input_preflight",
+                "workflow_validation",
+                "graph_export",
+                "graph_import",
+                "skill_compile",
                 "unknown",
             },
         )
@@ -420,12 +485,12 @@ class RuntimeTelemetryTests(TestCase):
                 }
             )
             RecurringScheduleStore(state_dir)
-            with closing(sqlite3.connect(state_dir / "control.sqlite3")) as connection, connection:
+            with closing(sqlite3.connect(control.store.db_path)) as connection, connection:
                 connection.execute(
                     "update workflow_versions set status = ?",
                     ("private-workflow-status-49382",),
                 )
-            with closing(sqlite3.connect(state_dir / "runs.sqlite3")) as connection, connection:
+            with closing(sqlite3.connect(control.executor.store.db_path)) as connection, connection:
                 connection.execute(
                     "update runs set status = ?",
                     ("private-run-status-49382",),
@@ -443,49 +508,19 @@ class RuntimeTelemetryTests(TestCase):
         self.assertNotIn("private-run-status-49382", rendered)
 
     def test_real_process_observability_smoke_proves_auth_metrics_and_logs(self):
-        with TemporaryDirectory() as tmp:
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "scripts/observability_smoke.py",
-                    "--work-dir",
-                    str(Path(tmp) / "smoke"),
-                ],
-                cwd=str(Path(__file__).resolve().parents[1]),
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        evidence = json.loads(result.stdout)
-        self.assertEqual(evidence["status"], "passed")
-        self.assertTrue(evidence["checks"]["unauthenticated_metrics_denied"])
-        self.assertTrue(evidence["checks"]["authenticated_metrics_exported"])
-        self.assertTrue(evidence["checks"]["aggregate_state_visible"])
-        self.assertTrue(evidence["checks"]["inflight_request_gauge_visible"])
-        self.assertTrue(evidence["checks"]["low_cardinality_labels"])
-        self.assertTrue(evidence["checks"]["private_values_absent"])
-        self.assertTrue(evidence["checks"]["structured_lifecycle_logs"])
+        check_workspace_smoke(self, "observability_smoke.py", 20, required=(
+            "unauthenticated_metrics_denied",
+            "authenticated_metrics_exported",
+            "aggregate_state_visible",
+            "inflight_request_gauge_visible",
+            "low_cardinality_labels",
+            "private_values_absent",
+            "structured_lifecycle_logs",
+        ))
 
 
 def _workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_private_customer_48392",
-            "name": "Private telemetry fixture",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "type": "start", "title": "Start", "on_success": "end"},
-            {"id": "end", "type": "end", "title": "End"},
-        ],
-        "edges": [{"id": "edge_start_end", "from": "start", "to": "end", "label": "next"}],
-    }
+    return linear_workflow('workflow_private_customer_48392', 'Private telemetry fixture')
 
 
 def _schedule():
@@ -504,30 +539,4 @@ def _schedule():
 
 
 def _waiting_workflow():
-    return {
-        "schema_version": "0.1.0",
-        "workflow": {
-            "id": "workflow_waiting",
-            "name": "Waiting telemetry fixture",
-            "version": "0.1.0",
-            "status": "draft",
-        },
-        "entry": "start",
-        "nodes": [
-            {"id": "start", "title": "start", "type": "start", "on_success": "review"},
-            {
-                "id": "review", "title": "review",
-                "type": "human_gate",
-                "connector": {"id": "manual", "kind": "manual"},
-                "on_success": "end",
-                "on_failure": "failure",
-            },
-            {"id": "failure", "title": "failure", "type": "failure"},
-            {"id": "end", "title": "end", "type": "end"},
-        ],
-        "edges": [
-            {"id": "edge_start_review", "from": "start", "to": "review", "label": "next"},
-            {"id": "edge_review_end", "from": "review", "to": "end", "label": "approved"},
-            {"id": "edge_review_failure", "from": "review", "to": "failure", "label": "rejected"},
-        ],
-    }
+    return cancellation_workflow("workflow_waiting", "Waiting telemetry fixture")

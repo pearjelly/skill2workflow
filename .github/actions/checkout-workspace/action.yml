@@ -1,0 +1,11 @@
+name: Fetch this run's compiled workspace
+description: Download the current run's workspace and verify both release fingerprints.
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      with:
+        name: workspace-${{ github.sha }}
+        path: web/assets
+    - shell: bash
+      run: python3 scripts/workspace_assets.py --check

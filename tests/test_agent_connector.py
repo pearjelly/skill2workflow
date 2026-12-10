@@ -12,7 +12,6 @@ from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.executor import LocalExecutor
 from skill2workflow.external_connectors import load_external_connector
 from skill2workflow.parser import parse_skill_text
-from tests.test_http_assertions import Response
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -82,7 +81,7 @@ class AgentConnectorTests(TestCase):
             calls.append(payload)
             return fixture.executor(payload, **kwargs)
         runtime = ConnectorRuntime([ExternalConnector(fixture.manifest, execute)])
-        with TemporaryDirectory() as temporary, patch('skill2workflow.connectors._open_http_request', side_effect=[Response(b'{"record":1}'), Response(b'{"private":"unrelated-canary"}')]):
+        with TemporaryDirectory() as temporary, patch('skill2workflow.connectors._open_http_request', side_effect=[(200, {}, b'{"record":1}'), (200, {}, b'{"private":"unrelated-canary"}')]):
             state = LocalExecutor(Path(temporary), connector_runtime=runtime).run(workflow, context={'input': {'risk': 'low'}})
         self.assertEqual(state['status'], 'completed')
         self.assertEqual(set(calls[0]['context']['nodes']), {workflow['nodes'][1]['id']})
@@ -143,6 +142,31 @@ class AgentConnectorTests(TestCase):
                 candidate = copy.deepcopy(workflow)
                 change(candidate['nodes'][1])
                 self.assertTrue(validate_workflow_structured(candidate))
+
+    def test_large_chain_of_agent_dependencies_has_a_bounded_validation_footprint(self):
+        import tracemalloc
+
+        ids = ["start", *(f"agent_{i}" for i in range(1200)), "end"]
+        nodes = [{"id": "start", "type": "start", "title": "Start", "on_success": ids[1]}]
+        for previous, key, successor in zip(ids[:-2], ids[1:-1], ids[2:], strict=True):
+            nodes.append({"id": key, "type": "tool_call", "title": key, "on_success": successor,
+                          "connector": {"id": "deterministic_agent", "kind": "agent"},
+                          "action": {"kind": "agent_instruction", "instruction": "Classify"},
+                          "requires": [] if previous == "start" else [previous], "output_schema": OUTPUT})
+        nodes.append({"id": "end", "type": "end", "title": "End"})
+        workflow = {
+            "schema_version": "0.2.0",
+            "workflow": {"id": "agent-chain", "name": "Agent chain", "status": "draft", "version": "0.1.0"},
+            "entry": "start", "nodes": nodes,
+            "edges": [{"id": key, "from": key, "to": target, "label": "next"} for key, target in zip(ids[:-1], ids[1:], strict=True)],
+        }
+        tracemalloc.start()
+        try:
+            self.assertEqual(validate_workflow_structured(workflow), [])
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 16 * 1024 * 1024)
 
     def test_dependency_must_dominate_the_agent_across_all_decision_paths(self):
         config = {'connector': 'deterministic_agent', 'instruction': 'Classify', 'requires': [2], 'output_schema': OUTPUT}

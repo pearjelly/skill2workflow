@@ -1,0 +1,294 @@
+import type { components } from "./api.generated";
+import { ActionButtons, ErrorNotice } from "./feedback";
+import { useAction } from "./use-action";
+import { useLayoutEffect, useRef, useState } from "preact/hooks";
+import { downloadJson, inputRequest, message, request, reviewedJob, type WorkspaceRole } from "./client";
+
+import { auditColumns, Json, Records, runColumns, text, useRecordView, workflowColumns, type Row } from "./records";
+import { useResource } from "./use-reads";
+import { useTextBuffer } from "./source";
+import { Select, TextField } from "./select";
+
+type PageWindow = Partial<components["schemas"]["ListWindow"] & components["schemas"]["RunCursorWindow"]>;
+type Page = Row & { window?: PageWindow };
+const views = {
+  versions: {
+    path: "/api/v1/workflows",
+    field: "versions",
+    columns: [...workflowColumns, "aliases"],
+  },
+  schedules: {
+    path: "/api/v1/recurring-schedules",
+    field: "schedules",
+    columns: [
+      "schedule_id",
+      "workflow_id",
+      "status",
+      "interval_seconds",
+      "cron",
+      "timezone",
+      "next_run_at",
+    ],
+  },
+  runs: {
+    path: "/api/v1/runs?max_items=100",
+    field: "runs",
+    columns: runColumns,
+  },
+  audit: {
+    path: "/api/v1/audit-events?max_items=100",
+    field: "events",
+    columns: auditColumns,
+  },
+  readiness: { path: "/api/v1/operational-readiness", field: "", columns: [] },
+} as const;
+const dispatchColumns = ["dispatch_id", "status", "completed_at", "run_id"] as const;
+function ServiceProbe({ path, title }: { path: string; title: string }) {
+  const [status, setStatus] = useState("Checking…");
+  useResource<{ status: string }>(path, reply => setStatus(reply.status), setStatus);
+  return (
+    <p>
+      {title} · {status}
+    </p>
+  );
+}
+
+const emptyRows: Row[] = [];
+function usePages(path: string, field: string, refresh?: number) {
+  const [result, setResult] = useState<{ path: string; page: Page } | null>(null);
+  const page = result?.path === path ? result.page : undefined;
+  const rows = field && page ? page[field] as Row[] : emptyRows;
+  const {busy, error, setError, clear, read} = useAction();
+  function load(cursor = "") {
+    const suffix = cursor ? (path.includes("?") ? "&" : "?") + "cursor=" + encodeURIComponent(cursor) : "";
+    return read(signal => request<Page>(path + suffix, undefined, signal), next => {
+      if (field) {
+        const items = next[field];
+        if (!Array.isArray(items)) throw Error("Unexpected service projection.");
+        if (cursor) next[field] = [...rows, ...items];
+      }
+      setResult({path, page: next});
+    });
+  }
+  function reset() {
+    clear();
+    setResult(null);
+    load();
+  }
+  useLayoutEffect(() => { if (refresh !== undefined) reset(); }, [path, refresh]);
+  const cursor = page?.window?.next_cursor;
+  return {page, rows, busy, error, setError, read, load, reset, older: cursor ? () => load(cursor) : undefined};
+}
+
+export function Operator({ openRun, role, refresh, reload }: {
+  role: WorkspaceRole; openRun(id: string): void; refresh: number; reload(): void;
+}) {
+  const {view, tabs, selected, choose} = useRecordView(views, "versions", refresh, openRun);
+  const spec = views[view];
+  const { page: data, rows, busy, error, setError, older } = usePages(spec.path, spec.field, refresh);
+  const bounds = data?.window, bounded = bounds?.truncated || bounds?.has_more;
+  async function downloadSupport() {
+    try { downloadJson("skill2workflow-support-bundle.json", await request("/api/v1/support-bundle")); }
+    catch (error) { setError(message(error)); }
+  }
+  return (
+    <section class="studio-table">
+      <div class="studio-viewbar">
+        {tabs}
+        <ActionButtons actions={[["Reload", reload, busy], ["Download support bundle", downloadSupport]]} />
+      </div>
+      <Records rows={rows} columns={spec.columns} choose={choose} filter="Filter service records">
+        <ErrorNotice error={error} />
+        {bounds && <p>{rows.length} loaded of {bounds.total}{bounded && " · bounded window"}</p>}
+        {view === "readiness" && <div key={refresh}>
+          <ServiceProbe path="/healthz" title="Service health" />
+          <ServiceProbe path="/readyz" title="Service readiness" />
+          {data && <Json data={data} />}
+        </div>}
+      </Records>
+      {older && <button disabled={busy} onClick={older}>Load older records</button>}
+      {data && selected && view === "versions" && (
+        <Version role={role}
+          key={text(selected, "workflow_id") + ":" + text(selected, "version")}
+          row={selected}
+          complete={!bounded}
+          versions={rows}
+          openRun={openRun}
+          refresh={reload}
+        />
+      )}
+      {data && selected && view === "schedules" && (
+        <Dispatches mayReview={role === "admin"}
+          key={text(selected, "schedule_id")}
+          schedule={text(selected, "schedule_id")}
+        />
+      )}
+      {data && selected && view === "audit" && <Json data={selected} />}
+    </section>
+  );
+}
+type RegistryAction = "trigger" | "promote" | "deprecate";
+
+function Version({
+  role, row,
+  versions,
+  complete,
+  openRun,
+  refresh,
+}: {
+  role: WorkspaceRole;
+  complete: boolean;
+  row: Row;
+  versions: Row[];
+  openRun: (id: string) => void;
+  refresh: () => void;
+}) {
+  const id = text(row, "workflow_id"),
+    version = text(row, "version"),
+    ref = encodeURIComponent(id) + "/" + encodeURIComponent(version);
+  const [input, setInput] = useTextBuffer<string>("{}"),
+    [target, setTarget] = useState(""),
+    [data, setData] = useState<unknown>(null);
+  const { busy, error, setError, read } = useAction();
+  const [ready, setReady] = useState(false),
+    [pending, setPending] = useState<RegistryAction | "">("");
+  const [run, setRun] = useState("");
+  const key = useRef<string | undefined>(undefined);
+  const [job, setJob] = useState("");
+  function inspect<T>(load: (signal: AbortSignal) => Promise<T>, accept?: (reply: T) => void) {
+    setError("");
+    setPending("");
+    return read(load, reply => { setData(reply); accept?.(reply); });
+  }
+  function inspectPath(path: string) {
+    return inspect(signal => request(path, undefined, signal));
+  }
+  function preflight() {
+    return inspect(signal => inputRequest<Row>("/api/v1/workflow-preflights/" + ref, {}, input.current, signal),
+      reply => setReady(reply.ready === true));
+  }
+  function checkJob() {
+    return inspect(signal => reviewedJob(job, "trigger", signal), reply => {
+      if (reply.status === "succeeded") {
+        setRun(String(reply.run_id));
+        setJob("");
+      }
+    });
+  }
+  function confirm(action: RegistryAction) {
+    if (action === "trigger")
+      return inspect(signal => inputRequest<Row>("/api/v1/triggers/" + ref + "?wait_ms=3000",
+        {source: "live-ui", idempotency_key: key.current ??= crypto.randomUUID()}, input.current, signal), reply => {
+        if (typeof reply.job_id === "string") setJob(reply.job_id);
+        else if (typeof reply.run_id === "string") setRun(reply.run_id);
+        setReady(false);
+      });
+    return inspect(signal => {
+      if (action === "deprecate")
+        return request("/api/v1/workflow-deprecations", {workflow_id: id, version,
+          expected_checksum: row.checksum, expected_aliases: row.aliases}, signal);
+      const production = versions.find(v => v.workflow_id === id && Array.isArray(v.aliases) && v.aliases.includes("production"));
+      if (!production && !complete) throw Error("Refresh a complete registry before changing the production alias.");
+      return request("/api/v1/workflow-promotions", {workflow_id: id, version,
+        alias: "production", expected_current_version: production?.version || ""}, signal);
+    }, refresh);
+  }
+  const canPublish = role === "admin" && row.status === "published";
+  return (
+    <article class="studio-operator">
+      <h3>
+        {id} · {version}
+      </h3>
+      <fieldset disabled={busy}>
+        <button onClick={() => inspectPath("/api/v1/workflow-explanations/" + ref)}>Review workflow plan</button>
+        <Select label="Compare to" value={target} change={setTarget} placeholder="Select version"
+            options={versions.filter(v => v.workflow_id === id && v.version !== version).map(v => text(v, "version"))} />
+        <button disabled={!target} onClick={() => inspectPath("/api/v1/workflow-diffs/" + ref + "/" + encodeURIComponent(target))}>
+          Compare versions
+        </button>
+        <TextField label="Trigger input JSON" value={input.current} multiline change={value => {
+          setInput(value);
+          setReady(false);
+          setPending("");
+          setRun("");
+          setJob("");
+          setData(null);
+          key.current = undefined;
+        }} />
+        <ActionButtons actions={[
+          ["Check trigger input", preflight],
+          (role === "admin" || role === "operator") && ["Start run", () => setPending("trigger"), !ready],
+          !!job && ["Check trigger job", checkJob],
+          !!run && ["Review started run", () => openRun(run)],
+          canPublish && ["Promote to production", () => setPending("promote")],
+          canPublish && ["Deprecate version", () => setPending("deprecate")],
+        ]} />
+        {pending && (
+          <div role="group">
+            <p>
+              {pending} · {id}@{version}
+            </p>
+            <ActionButtons actions={[
+              ["Confirm " + pending, () => confirm(pending)], ["Keep existing state", () => setPending("")],
+            ]} />
+          </div>
+        )}
+      </fieldset>
+      <ErrorNotice error={error} />
+      {data != null && <Json data={data} />}
+    </article>
+  );
+}
+function Dispatches({ schedule, mayReview }: { schedule: string; mayReview: boolean }) {
+  const [selected, setSelected] = useState<Row | null>(null);
+  const [outcome, setOutcome] = useState("no_conclusion"), [confirm, setConfirm] = useState(false);
+  const { page, rows, busy, error, load, older, read, reset } = usePages(
+    "/api/v1/recurring-schedules/" + encodeURIComponent(schedule) + "/dispatch-pages?max_items=100", "dispatches",
+  );
+  function record() {
+    if (!selected) return;
+    setConfirm(false);
+    read(signal => request(
+      "/api/v1/recurring-schedule-dispatches/" + encodeURIComponent(text(selected, "dispatch_id")) + "/review",
+      { expected_completed_at: selected.completed_at, outcome }, signal,
+    ), () => {
+      setSelected(null);
+      reset();
+    });
+  }
+  return (
+    <article class="studio-operator">
+      <h3>{schedule}</h3>
+      <button disabled={busy} onClick={() => load()}>
+        Load dispatch evidence
+      </button>
+      {page && (
+        <Records rows={rows} columns={dispatchColumns}
+          choose={(r) => {
+            setSelected(r);
+            setConfirm(false);
+          }}
+        />
+      )}
+      {older && <button disabled={busy} onClick={older}>Load older dispatches</button>}
+      {selected && (
+        <>
+          <Json data={selected} />
+          {mayReview && selected.status === "uncertain" && (
+            <fieldset disabled={busy}>
+              <Select label="Review outcome" value={outcome} options={["no_conclusion", "effect_confirmed", "effect_not_observed"]}
+                   change={value => { setOutcome(value); setConfirm(false); }} />
+              <button onClick={() => setConfirm(true)}>Record review</button>
+              {confirm && (
+                <button onClick={record}>
+                  Confirm review for {text(selected, "dispatch_id")}
+                </button>
+              )}
+            </fieldset>
+          )}
+        </>
+      )}
+      <ErrorNotice error={error} />
+    </article>
+  );
+}

@@ -6,12 +6,10 @@ from ._http_target_review import http_review_document
 from ._skill_source import recorded_skill_line
 from .artifact_io import workflow_content_checksum
 from .compiler import validate_workflow_structured
+from .domain.explanation_page import MAX_PAGE_GRAPH_EDGES, MAX_PAGE_GRAPH_NODES, PAGE_SIZE, WorkflowExplanationPage
 from .explain import MAX_WORKFLOW_EXPLANATION_BYTES, describe_node_execution, node_execution_facts
 
 
-PAGE_SIZE = 20
-MAX_PAGE_GRAPH_NODES = 10_000
-MAX_PAGE_GRAPH_EDGES = 20_000
 _INDEX_LABELS = {
     "approval_waits": "Approval waits",
     "http_target_issues": "HTTP targets to repair",
@@ -19,9 +17,17 @@ _INDEX_LABELS = {
 }
 
 
+class ExplanationPageRangeError(ValueError):
+    """The requested page lies outside the saved graph."""
+
+
+class ExplanationChecksumMismatch(ValueError):
+    """The request pins a different workflow document."""
+
+
 def build_explanation_page(workflow, page, *, expected_checksum=None, fresh_step_annotations=None):
     if type(page) is not int or page < 1:
-        raise ValueError("node page must be a positive integer")
+        raise ExplanationPageRangeError("node page must be a positive integer")
     if isinstance(workflow, dict):
         for key, limit in (("nodes", MAX_PAGE_GRAPH_NODES), ("edges", MAX_PAGE_GRAPH_EDGES)):
             items = workflow.get(key)
@@ -33,11 +39,11 @@ def build_explanation_page(workflow, page, *, expected_checksum=None, fresh_step
         raise ValueError(f"invalid Workflow DSL ({errors[0]['code']}); use validate for details")
     checksum = workflow_content_checksum(workflow)  # Exact DSL, including draft status and recorded locations.
     if expected_checksum is not None and expected_checksum != checksum:
-        raise ValueError("workflow checksum changed; restart the review at --node-page 1")
+        raise ExplanationChecksumMismatch("workflow checksum changed; restart the review at --node-page 1")
     nodes = workflow["nodes"]
     pages = (len(nodes) + PAGE_SIZE - 1) // PAGE_SIZE
     if page > pages:
-        raise ValueError(f"workflow has {pages} page{'s' if pages != 1 else ''}; choose a page from 1 to {pages}")
+        raise ExplanationPageRangeError(f"workflow has {pages} page{'s' if pages != 1 else ''}; choose a page from 1 to {pages}")
     indices = {node["id"]: index for index, node in enumerate(nodes)}
     start = (page - 1) * PAGE_SIZE
     rows = []
@@ -80,14 +86,14 @@ def build_explanation_page(workflow, page, *, expected_checksum=None, fresh_step
             "source": source,
             "transitions": {key: indices.get(node.get("on_" + key)) for key in ("success", "failure", "fallback")},
         })
-    return {
+    return WorkflowExplanationPage.model_validate({
         "schema_version": "skill2workflow-workflow-explanation-page-0.1.0",
         "workflow_checksum": checksum,
         "node_count": len(nodes), "edge_count": len(workflow.get("edges", [])),
         "entry_index": indices[workflow["entry"]],
         "page": page, "page_size": PAGE_SIZE, "page_count": pages, "next_page": page + 1 if page < pages else None,
         "review_index": review_index, "nodes": rows,
-    }
+    }).model_dump()
 
 
 def render_explanation_page(report, fmt):

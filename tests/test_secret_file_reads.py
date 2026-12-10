@@ -1,6 +1,6 @@
+from functools import partial
 import json
 import os
-from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -9,6 +9,7 @@ from unittest.mock import patch
 from skill2workflow.credentials import CredentialResolutionError, DirectoryCredentialProvider, load_credential_file
 from skill2workflow.service import FileBearerTokenAuthenticator, MAX_AUTH_TOKEN_BYTES, read_service_bearer_token
 from skill2workflow.service_client import fetch_run_detail
+from tests.support.file_races import mutate_on_open, mutate_on_read
 from tests.test_approval_preconditions import _sequence, _service
 from tests.test_http_json_admission import _post
 from tests.test_service import AUTH_TOKEN
@@ -19,26 +20,23 @@ def _private_file(path, data):
     path.chmod(0o600)
 
 
-@contextmanager
-def _after_first_read(path, action):
-    initial = path.stat()
-    original = os.read
-    calls = []
-
-    def read_then_change(fd, count):
-        data = original(fd, count)
-        info = os.fstat(fd)
-        if (info.st_dev, info.st_ino) == (initial.st_dev, initial.st_ino):
-            if not calls:
-                action()
-            calls.append(len(data))
-        return data
-
-    with patch("os.read", side_effect=read_then_change):
-        yield calls
-
-
 class SecretFileReadTests(TestCase):
+    def test_ingress_cache_reuses_only_the_same_private_file_identity(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "token"
+            _private_file(path, b"a" * 48)
+            auth = FileBearerTokenAuthenticator(path)
+            with patch("skill2workflow.service.read_service_bearer_token", wraps=read_service_bearer_token) as read:
+                for _ in range(2):
+                    self.assertTrue(auth.authenticate("Bearer " + "a" * 48)[0])
+                self.assertEqual(read.call_count, 0)
+                path.chmod(0o644)
+                self.assertFalse(auth.is_ready())
+                path.unlink()
+                _private_file(path, b"b" * 48)
+                self.assertFalse(auth.authenticate("Bearer " + "a" * 48)[0])
+                self.assertTrue(auth.authenticate("Bearer " + "b" * 48)[0])
+
     def test_inflight_ingress_rotation_refuses_the_decision_then_accepts_fresh_token(self):
         with TemporaryDirectory() as tmp, _service(Path(tmp)) as (service, runtime, waiting, config):
             token_file = config.auth_token_file
@@ -55,7 +53,8 @@ class SecretFileReadTests(TestCase):
                 changes.append(True)
 
             def authenticate_during_rotation(header):
-                with _after_first_read(token_file, rotate):
+                os.utime(token_file, ns=(1, 1))  # Force a cache miss.
+                with mutate_on_read(token_file, rotate):
                     return original_auth(header)
 
             with patch.object(service.authenticator, "authenticate", side_effect=authenticate_during_rotation):
@@ -87,21 +86,11 @@ class SecretFileReadTests(TestCase):
                     operation, error = lambda path=path, provider=provider: provider.resolve(path.name), CredentialResolutionError
                 else:
                     operation, error = lambda path=path: load_credential_file(path), ValueError
-                original = os.open
-                swapped = []
-
-                def replace_before_open(name, flags, *args, fifo=fifo, original=original, path=path, swapped=swapped, **kwargs):
-                    if Path(name) in (path, Path(path.name)):
-                        self.assertTrue(flags & os.O_NONBLOCK, "a swapped FIFO must never block open")
-                        fifo.replace(path)
-                        swapped.append(True)
-                    return original(name, flags, *args, **kwargs)
-
-                with patch("os.open", side_effect=replace_before_open), \
+                with mutate_on_open(path, partial(fifo.replace, path), nonblocking=True, allow_basename=True) as opened, \
                         patch("os.read", side_effect=AssertionError("read an unverified descriptor")):
                     with self.assertRaises(error) as caught:
                         operation()
-                self.assertEqual(swapped, [True])
+                self.assertEqual(len(opened), 1)
                 self.assertNotIn(str(directory), str(caught.exception))
 
     def test_service_client_does_not_send_a_token_replaced_during_its_read(self):
@@ -110,7 +99,7 @@ class SecretFileReadTests(TestCase):
             path, replacement = root / "token", root / "replacement"
             _private_file(path, b"a" * 48)
             _private_file(replacement, b"b" * 48)
-            with _after_first_read(path, lambda: replacement.replace(path)), \
+            with mutate_on_read(path, lambda: replacement.replace(path)), \
                     patch("skill2workflow.service_client.urllib.request.build_opener") as opener:
                 with self.assertRaisesRegex(ValueError, "^service auth token file changed while being read$"):
                     fetch_run_detail("https://service.example", path, "run_example")
@@ -123,6 +112,7 @@ class SecretFileReadTests(TestCase):
                 old = b"a" * 48
                 _private_file(path, old)
                 auth = FileBearerTokenAuthenticator(path)
+                os.utime(path, ns=(2, 2))  # Force a cache miss before injecting the in-flight mutation.
                 inode = path.stat().st_ino
 
                 def modify(change=change, old=old, path=path):
@@ -132,7 +122,7 @@ class SecretFileReadTests(TestCase):
                         path.write_bytes(b"b" * len(old))
                         os.utime(path, ns=(1, 1))
 
-                with _after_first_read(path, modify):
+                with mutate_on_read(path, modify):
                     self.assertEqual(auth.authenticate("Bearer " + old.decode()),
                                      (False, "provider_unavailable"))
                 self.assertEqual(path.stat().st_ino, inode)
@@ -151,7 +141,7 @@ class SecretFileReadTests(TestCase):
                 directory.mkdir(mode=0o700)
                 _private_file(path, b"synthetic-new")
 
-            with _after_first_read(path, switch_directory):
+            with mutate_on_read(path, switch_directory):
                 with self.assertRaisesRegex(CredentialResolutionError, "^credential handle not found: value$"):
                     provider.resolve("value")
             self.assertEqual(provider.resolve("value"), "synthetic-new")
@@ -165,7 +155,7 @@ class SecretFileReadTests(TestCase):
             _private_file(value, b"same-value")
             _private_file(other, b"old-other")
             _private_file(replacement, b"new-other")
-            with _after_first_read(value, lambda: replacement.replace(other)):
+            with mutate_on_read(value, lambda: replacement.replace(other)):
                 self.assertEqual(provider.resolve("value"), "same-value")
             self.assertEqual(provider.resolve("other"), "new-other")
 
@@ -178,7 +168,7 @@ class SecretFileReadTests(TestCase):
                 path.write_bytes(b'{"credentials":{"value":"new"}}')
                 os.utime(path, ns=(1, 1))
 
-            with _after_first_read(path, rewrite):
+            with mutate_on_read(path, rewrite):
                 with self.assertRaisesRegex(ValueError, "^credential file changed while being read$"):
                     load_credential_file(path)
             self.assertEqual(load_credential_file(path).resolve("value"), "new")
@@ -192,7 +182,7 @@ class SecretFileReadTests(TestCase):
                 with path.open("ab") as handle:
                     handle.write(b"b" * 4096)
 
-            with _after_first_read(path, append) as reads:
+            with mutate_on_read(path, append) as reads:
                 with self.assertRaisesRegex(ValueError, "size limit"):
                     read_service_bearer_token(path)
             self.assertEqual(sum(reads), MAX_AUTH_TOKEN_BYTES + 1)

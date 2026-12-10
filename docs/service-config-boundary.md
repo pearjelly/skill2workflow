@@ -73,9 +73,8 @@ an exchange will succeed.
 
 ## Scope and exclusions
 
-This is a local startup-file boundary for the versioned
-`skill2workflow-service-0.2.0` document. It does not change the service HTTP
-body limits, credential-file reads, Workflow DSL compatibility, or the
-single-tenant deployment model. It does not provide encrypted configuration,
-secret management, remote configuration, DNS-rebinding protection, IP-range
-firewalling, or multi-tenant isolation.
+The versioned `skill2workflow-service-0.2.0` document names the private files and workspaces used at startup.
+Use `auth.access_file` for tenant roles and OIDC configuration, `runtime.adapters_file` for provider
+profiles, and `runtime.notifications_file` for outbound subscriptions. The PostgreSQL extra reads a DSN
+from `runtime.postgres_dsn_file`. Service Doctor checks the configured resources before startup.
+[Workspace configuration](service-bootstrap.md) · [Doctor](service-doctor.md)

@@ -13,6 +13,7 @@ from skill2workflow.schedules import RecurringScheduleDispatcher, RecurringSched
 from skill2workflow.service_client import (
     ServiceActionError, fetch_recurring_schedule_update_receipt, put_recurring_schedule_update,
 )
+from tests.support.schedules import configured_recurring_store
 from tests.test_approval_review import _invoke
 from tests.test_http_json_admission import _runtime
 from tests.test_recurring_schedules import _recurring_definition
@@ -39,11 +40,8 @@ def _guard(report):
 class RecurringScheduleUpdateReceiptTests(TestCase):
     def test_patch_repair_and_state_actions_share_receipts_after_confirmation_fails(self):
         for mode in ("patch", "repair", "enable", "disable"):
-            with self.subTest(mode=mode), TemporaryDirectory() as tmp:
-                config = _service_config(Path(tmp))
-                store = RecurringScheduleStore(config.state_dir)
-                store.add(_recurring_definition(extra_schedule={**FIELDS, "enabled": mode == "disable"},
-                                                input_value={"private": "retained"}))
+            initial_definition = _recurring_definition(extra_schedule={**FIELDS, 'enabled': mode == 'disable'}, input_value={'private': 'retained'})
+            with self.subTest(mode=mode), configured_recurring_store(_service_config, initial_definition) as (config, store):
                 if mode == "repair":
                     _seed_legacy_prefix(store)
                 before = store.get_edit_state(SCHEDULE)
@@ -53,7 +51,7 @@ class RecurringScheduleUpdateReceiptTests(TestCase):
                         "--operation-id", operation]
                 if mode in {"patch", "repair"}:
                     edit = {"interval_seconds": 120} if mode == "patch" else {"repair_key_prefix": "fixed-prefix"}
-                    edit_file = Path(tmp) / "patch.json"
+                    edit_file = config.auth_token_file.parent / "patch.json"
                     edit_file.write_text(json.dumps(edit), encoding="utf-8")
                     command = ["service-recurring-schedule-patch", SCHEDULE, str(edit_file)]
                     audit_method = "record_recurring_schedule_patched"
@@ -94,10 +92,7 @@ class RecurringScheduleUpdateReceiptTests(TestCase):
                     self.assertEqual(store.get(SCHEDULE), definition)
 
     def test_patch_and_state_receipts_require_both_guards_and_record_successful_noops(self):
-        with TemporaryDirectory() as tmp:
-            config = _service_config(Path(tmp))
-            store = RecurringScheduleStore(config.state_dir)
-            store.add(_definition("private-original"))
+        with configured_recurring_store(_service_config, _definition("private-original")) as (config, store):
             before = store.get_edit_state(SCHEDULE)
             with _runtime(config) as (host, port):
                 path = f"http://{host}:{port}/api/v1/recurring-schedules/{SCHEDULE}"
@@ -128,10 +123,7 @@ class RecurringScheduleUpdateReceiptTests(TestCase):
                 self.assertEqual(store.get_edit_state(SCHEDULE), before)
 
     def test_concurrent_noops_with_same_operation_id_record_one_outcome_across_methods(self):
-        with TemporaryDirectory() as tmp:
-            config = _service_config(Path(tmp))
-            store = RecurringScheduleStore(config.state_dir)
-            store.add(_definition("private-original"))
+        with configured_recurring_store(_service_config, _definition("private-original")) as (config, store):
             before = store.get_edit_state(SCHEDULE)
             body = {"operation_id": _operation(1), **_guard(before)}
             barrier = threading.Barrier(2)
@@ -154,10 +146,7 @@ class RecurringScheduleUpdateReceiptTests(TestCase):
                 self.assertEqual(receipt["revision"], before["revision"])
 
     def test_guarded_update_without_receipt_can_commit_and_return_unavailable(self):
-        with TemporaryDirectory() as tmp:
-            config = _service_config(Path(tmp))
-            store = RecurringScheduleStore(config.state_dir)
-            store.add(_definition("private-original"))
+        with configured_recurring_store(_service_config, _definition("private-original")) as (config, store):
             before = store.get_edit_state(SCHEDULE)
             replacement = _definition("private-replacement")
             with _runtime(config) as (host, port):
@@ -171,14 +160,11 @@ class RecurringScheduleUpdateReceiptTests(TestCase):
                 self.assertEqual(store.get(SCHEDULE)["trigger"]["input"], replacement["trigger"]["input"])
 
     def test_lookup_proves_private_update_after_audit_failure_and_later_edit(self):
-        with TemporaryDirectory() as tmp:
-            config = _service_config(Path(tmp))
-            store = RecurringScheduleStore(config.state_dir)
-            store.add(_definition("private-original"))
+        with configured_recurring_store(_service_config, _definition("private-original")) as (config, store):
             before = store.get_edit_state(SCHEDULE)
             operation = _operation(1)
             replacement = _definition("private-replacement")
-            update_file = Path(tmp) / "updated-definition.json"
+            update_file = config.auth_token_file.parent / "updated-definition.json"
             update_file.write_text(json.dumps(replacement), encoding="utf-8")
             with _runtime(config) as (host, port):
                 origin = f"http://{host}:{port}"
@@ -225,10 +211,7 @@ class RecurringScheduleUpdateReceiptTests(TestCase):
                 self.assertEqual(LocalControlPlane(config.state_dir, storage="sqlite").list_audit_events(), audit)
 
     def test_malformed_or_stale_write_never_creates_receipt(self):
-        with TemporaryDirectory() as tmp:
-            config = _service_config(Path(tmp))
-            store = RecurringScheduleStore(config.state_dir)
-            store.add(_definition("private-original"))
+        with configured_recurring_store(_service_config, _definition("private-original")) as (config, store):
             before = store.get_edit_state(SCHEDULE)
             with _runtime(config) as (host, port):
                 origin = f"http://{host}:{port}"
@@ -251,10 +234,7 @@ class RecurringScheduleUpdateReceiptTests(TestCase):
                 self.assertEqual(store.get_edit_state(SCHEDULE), before)
 
     def test_standby_reads_receipt_without_owning_or_releasing_the_lease(self):
-        with TemporaryDirectory() as tmp:
-            config = _service_config(Path(tmp))
-            store = RecurringScheduleStore(config.state_dir)
-            store.add(_definition("private-original"))
+        with configured_recurring_store(_service_config, _definition("private-original")) as (config, store):
             before = store.get_edit_state(SCHEDULE)
             operation = _operation(1)
             store.update_with_result(SCHEDULE, _definition("private-replacement"),

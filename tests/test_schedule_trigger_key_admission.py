@@ -9,6 +9,7 @@ from skill2workflow.schedules import LocalScheduleRunner, RecurringScheduleStore
 from skill2workflow.service_client import (
     post_recurring_schedule_create, post_recurring_schedule_state, put_recurring_schedule_update,
 )
+from tests.support.schedules import recurring_store
 from tests.test_http_json_admission import _runtime
 from tests.test_recurring_schedules import _recurring_definition, _workflow as recurring_workflow
 from tests.test_schedules import _schedule_definition, _workflow as one_shot_workflow
@@ -82,9 +83,7 @@ class ScheduleTriggerKeyAdmissionTests(TestCase):
             self.assertEqual(accepted['trigger']['idempotency_key_prefix'], 'a' * 102)
 
     def test_legacy_recurring_can_be_disabled_and_repaired_but_not_reenabled_with_bad_prefix(self):
-        with TemporaryDirectory() as tmp:
-            store = RecurringScheduleStore(Path(tmp))
-            store.add(_recurring_definition())
+        with recurring_store(_recurring_definition()) as store:
             original = _seed_legacy_prefix(store)
             cursor = original['schedule']['next_run_at']
             self.assertEqual(store.get(SCHEDULE), original)
@@ -178,9 +177,11 @@ class ScheduleTriggerKeyAdmissionTests(TestCase):
                 self.assertEqual(store.get(schedule_id)['trigger']['idempotency_key_prefix'], 'portable-prefix')
 
     def test_decoded_schedule_route_still_requires_one_safe_component(self):
-        from skill2workflow.service import _recurring_schedule_update
+        from skill2workflow.service_routes import resolve
 
         base = '/api/v1/recurring-schedules/'
-        self.assertEqual(_recurring_schedule_update(base + '%E6%8A%A5%E8%A1%A8'), '报表')
+        route, arguments = resolve('PUT', base + '%E6%8A%A5%E8%A1%A8')
+        self.assertEqual(route.name, 'recurring_schedule_update')
+        self.assertEqual(arguments, (('报表',), {}))
         for suffix in ('bad%2Fid', 'bad%00id', '%FF', 'bad%252Fid', 'bad%3Fid'):
-            self.assertEqual(_recurring_schedule_update(base + suffix), '')
+            self.assertEqual(resolve('PUT', base + suffix), (None, None))

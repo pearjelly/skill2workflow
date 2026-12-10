@@ -8,7 +8,7 @@ calls a connector, resolves a credential, writes state, or includes input
 values in its result.
 
 The default result is `skill2workflow-workflow-preflight-0.1.0`, documented by
-[`schemas/workflow-preflight-0.1.0.schema.json`](../schemas/workflow-preflight-0.1.0.schema.json).
+[`schemas/workflow-preflight-0.1.0.schema.json`](reference.md#standalone-json-schemas "workflow-preflight-0.1.0.schema.json").
 
 ## Check a Skill before saving a workflow
 
@@ -86,7 +86,7 @@ skill2workflow preflight workflow.json --input input.json \
 ```
 
 This uses the separate
-[`skill2workflow-workflow-preflight-0.2.0` report](../schemas/workflow-preflight-0.2.0.schema.json).
+[`skill2workflow-workflow-preflight-0.2.0` report](reference.md#standalone-json-schemas "workflow-preflight-0.2.0.schema.json").
 After the existing input contract and required-source checks pass, it examines
 built-in HTTP actions and assertions with input mappings. It detects non-scalar
 query values, incompatible body mapping parents (including a non-object root
@@ -257,7 +257,7 @@ The JSON body limit is 1 MiB measured in its outbound UTF-8 representation.
 The service also applies its configured origin policy. DNS, credentials and
 endpoint availability remain execution-time concerns.
 
-The [0.3.0 report](../schemas/workflow-preflight-0.3.0.schema.json) lists the
+The [0.3.0 report](reference.md#standalone-json-schemas "workflow-preflight-0.3.0.schema.json") lists the
 node ID and status in `http_requests`. Static request findings appear first
 even when input is invalid. Detailed mapping checks require valid input and
 the required mapping sources. The summary counts blocked nodes once, and up
@@ -270,12 +270,12 @@ review neither publishes a version nor starts a run.
 The same option works on `bundle-preflight` for a verified bundle and
 `service-workflow-preflight` for a published version. To check only mapped
 values, use `--http-mapping-checks` to select the
-[0.2.0 mapping report](../schemas/workflow-preflight-0.2.0.schema.json).
+[0.2.0 mapping report](reference.md#standalone-json-schemas "workflow-preflight-0.2.0.schema.json").
 
 For an unpublished candidate, `service-workflow-release-preflight`,
 `authoring-service-release-preflight` and `bundle-service-release-preflight`
 accept `--http-request-checks`, optional `--input` and `--format text`.
-The [candidate response](../schemas/workflow-release-preflight-0.2.0.schema.json)
+The [candidate response](reference.md#standalone-json-schemas "workflow-release-preflight-0.2.0.schema.json")
 binds the nested 0.3.0 report to a SHA-256 digest of the candidate as it would
 be published. The client verifies the digest and the submitted input against
 the findings.
@@ -326,7 +326,7 @@ skill2workflow preflight workflow.json --input input.json \
 ```
 
 This selects the
-[`skill2workflow-workflow-preflight-0.3.0` report](../schemas/workflow-preflight-0.3.0.schema.json).
+[`skill2workflow-workflow-preflight-0.3.0` report](reference.md#standalone-json-schemas "workflow-preflight-0.3.0.schema.json").
 The [installed editor's **Check HTTP requests** action](authoring.md) uses
 the same local report. The editor can also use the checked mapping index to
 select its failing field in the inspector without running the check again.

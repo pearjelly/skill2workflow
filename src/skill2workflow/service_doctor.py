@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import sqlite3
-from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Dict, List
 
-from .credentials import DirectoryCredentialProvider
 from .operational_readiness import _workspace_directory_identity
 from .service import (
     FileBearerTokenAuthenticator,
     ServiceConfig,
-    _http_server,
-    _require_private_directory,
+    _RuntimeListener,
+    _service_connector_runtime,
+    _service_directory_credentials,
     load_service_config,
     validate_service_state_environment,
 )
@@ -23,7 +22,6 @@ from .state_layout import EMPTY_STATE_LAYOUT
 SERVICE_DOCTOR_RESULT_SCHEMA_VERSION = (
     "skill2workflow-service-doctor-result-0.1.0"
 )
-_CHECK_IDS = ("config", "auth", "credentials", "state", "bind")
 _CHECK_LABELS = {
     "config": "Configuration",
     "auth": "Ingress token file",
@@ -31,6 +29,7 @@ _CHECK_LABELS = {
     "state": "SQLite state",
     "bind": "Loopback listener",
 }
+_RUNNING_BIND = {"id": "bind", "status": "skipped", "code": "running_service"}
 _FAILURE_GUIDANCE = {
     ("config", "invalid"): "Check the supplied configuration against the service configuration guide.",
     ("auth", "unavailable"): "Check that the configured ingress token file exists and is readable by the service user.",
@@ -68,18 +67,20 @@ def _diagnose_service_with_config(config_path: Path, *, check_bind: bool, bind_w
     except (OSError, ValueError):
         return _result(
             [_check("config", "failed", "invalid")]
-            + [_check(check_id, "skipped", "blocked_by_config") for check_id in _CHECK_IDS[1:]]
+            + [_check(check_id, "skipped", "blocked_by_config") for check_id in _CHECK_LABELS if check_id != "config"]
         ), None, None
 
     checks = [_check("config", "passed", "valid")]
-    checks.append(_auth_check(config))
-    checks.append(_credential_check(config))
+    auth, tenants = _auth_check(config)
+    checks.append(auth)
+    checks.append(_first_failure(_credential_check, [config, *tenants]))
     state, identity = _checked_state(config, bind_workspace=bind_workspace)
+    if tenants and state["status"] == "passed":
+        tenant_state = _first_failure(_state_check, tenants)
+        if tenant_state["status"] == "failed":
+            state, identity = tenant_state, None
     checks.append(state)
-    if check_bind:
-        checks.append(_bind_check(config))
-    else:
-        checks.append(_check("bind", "skipped", "running_service"))
+    checks.append(_bind_check(config) if check_bind else _RUNNING_BIND.copy())
     return _result(checks, allow_running_bind_skip=not check_bind), config, identity
 
 
@@ -98,21 +99,35 @@ def _checked_state(config: ServiceConfig, *, bind_workspace: bool):
     return _check("state", "failed", "invalid"), None
 
 
-def _auth_check(config: ServiceConfig) -> Dict[str, str]:
+def _first_failure(check, configs):
+    for config in configs:
+        result = check(config)
+        if result["status"] == "failed":
+            break
+    return result
+
+
+def _auth_check(config):
     try:
-        FileBearerTokenAuthenticator(config.auth_token_file)
-        return _check("auth", "passed", "ready")
+        authenticator = FileBearerTokenAuthenticator(config.auth_token_file)
+        tenants = []
+        if config.access_file:
+            from .api.auth import AccessRegistry
+            access = AccessRegistry.from_config(config, authenticator).config
+            tenants = [workspace.service_config(config, name) for name, workspace in access.workspaces.items()]
+        return _check("auth", "passed", "ready"), tenants
     except (OSError, ValueError) as error:
-        return _check("auth", "failed", _failure_code(error))
+        return _check("auth", "failed", _failure_code(error)), []
 
 
 def _credential_check(config: ServiceConfig) -> Dict[str, str]:
     try:
-        _require_private_directory(
-            config.credential_dir,
-            "service credential directory",
-        )
-        DirectoryCredentialProvider(config.credential_dir)
+        _service_directory_credentials(config)
+        if config.adapters_file:
+            _service_connector_runtime(config)
+        if config.notifications_file:
+            from .api.notifications import load_sinks
+            load_sinks(config.notifications_file, config.http_allowed_origins)
         return _check("credentials", "passed", "ready")
     except (OSError, ValueError) as error:
         return _check("credentials", "failed", _failure_code(error))
@@ -131,7 +146,7 @@ def _bind_check(config: ServiceConfig) -> Dict[str, str]:
     try:
         # Use the actual bind and listen behavior, including loopback alias
         # handling and socket reuse, without serving or creating runtime state.
-        with _http_server(config.host, config.port, BaseHTTPRequestHandler):
+        with _RuntimeListener(config.host, config.port).socket:
             pass
     except OSError:
         return _check("bind", "failed", "address_unavailable")
@@ -175,21 +190,9 @@ def _check(check_id: str, status: str, code: str) -> Dict[str, str]:
     return {"id": check_id, "status": status, "code": code}
 
 
-def _result(
-    checks: List[Dict[str, str]],
-    *,
-    allow_running_bind_skip: bool = False,
-) -> Dict[str, object]:
-    ready = all(
-        check["status"] == "passed"
-        or (
-            allow_running_bind_skip
-            and check["id"] == "bind"
-            and check["status"] == "skipped"
-            and check["code"] == "running_service"
-        )
-        for check in checks
-    )
+def _result(checks: List[Dict[str, str]], *, allow_running_bind_skip: bool = False) -> Dict[str, object]:
+    allowed_skip = _RUNNING_BIND if allow_running_bind_skip else None
+    ready = all(check["status"] == "passed" or check == allowed_skip for check in checks)
     return {
         "schema_version": SERVICE_DOCTOR_RESULT_SCHEMA_VERSION,
         "status": "ready" if ready else "not_ready",

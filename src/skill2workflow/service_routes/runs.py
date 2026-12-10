@@ -2,461 +2,166 @@
 
 from __future__ import annotations
 
+from functools import wraps
 from urllib.parse import parse_qsl
 
 from .. import service as service_module
+from ..domain import resources
+from ..domain.requests import APPROVAL_OUTCOME, EMPTY_OBJECT, LEGACY_RESUME, LOOKUP, RUN_DETAIL, RUN_EVENTS
+from ..api.transport import admitted, discovery, projection, read_contract, read_query
+
+
+def run_write(operation, contract, required, malformed):
+    """Admit a legacy run mutation before looking up the run or binding its execution guard."""
+    def decorate(apply):
+        @admitted(execution=True, audit=operation)
+        @wraps(apply)
+        def handle(resource, run_id, *, execution_guard):
+            try:
+                options = read_contract(resource, contract, required)
+                return resource._send_json(200, apply(resource, run_id, options, execution_guard))
+            except FileNotFoundError:
+                raise service_module.WebhookError("run not found", 404) from None
+            except (UnicodeDecodeError, service_module.json.JSONDecodeError):
+                raise service_module.WebhookError(malformed) from None
+            except service_module.SchedulerLeaseError:
+                raise service_module.WebhookError("service is not ready", 503) from None
+            except PermissionError:
+                if operation == "run_resume":
+                    raise service_module.WebhookError("actor is not an approver at this gate", 403) from None
+                raise
+            except ValueError as error:
+                if operation == "run_resume":
+                    if isinstance(error, service_module.WaitingAuditConflict):
+                        raise service_module.WebhookError("waiting run audit requires review", 409) from None
+                    if isinstance(error, service_module.ExecutionFencedError):
+                        # A replacement may fence a ticket after an admitted effect.
+                        try:
+                            execution_guard()
+                        except service_module.SchedulerLeaseError:
+                            raise service_module.WebhookError("service is not ready", 503) from None
+                        raise service_module.WebhookError("run is not waiting", 409) from None
+                    if str(error).startswith(f"run {run_id} "):
+                        raise service_module.WebhookError("run is not waiting", 409) from None
+                elif any(phrase in str(error) for phrase in ("already completed", "already failed", "already interrupted")):
+                    raise service_module.WebhookError(str(error), 409) from None
+                raise service_module.WebhookError(str(error)) from None
+        return handle
+    return decorate
 
 
 class RunRoutes:
+    @admitted(empty='run detail request must not include a body')
     def _handle_run_detail(self, run_id: str):
         """Serve a bounded status projection for one authenticated run."""
 
-        authenticated, reason = self.runtime_service.authenticator.authenticate(
-            self.headers.get("Authorization", "")
-        )
-        if not authenticated:
-            status_code = 503 if reason == "provider_unavailable" else 401
-            self._send_json(
-                status_code,
-                {
-                    "error": "authentication unavailable"
-                    if status_code == 503
-                    else "authentication required"
-                },
-                headers={"WWW-Authenticate": "Bearer"}
-                if status_code == 401
-                else None,
-            )
-            return
-        try:
-            content_length = service_module._content_length(self)
-        except service_module.WebhookError as error:
-            self._send_json(error.status_code, {"error": str(error)})
-            return
-        if content_length != 0:
-            self._send_json(
-                400,
-                {"error": "run detail request must not include a body"},
-            )
-            return
-        from ..run_event_page import EventCursorError, build_event_page, parse_event_query
+        from ..run_event_page import parse_event_query
         query = service_module.urlsplit(self.path).query
+        if not query:
+            return self._run_detail(run_id, "0.2.0")
         params = parse_qsl(query, keep_blank_values=True)
-        detail_version = "0.2.0"
         if any(key == "detail_version" for key, _ in params):
             if len(params) != 1 or params[0][1] not in ("0.1.0", "0.2.0"):
-                self._send_json(400, {"error": "invalid run detail version"})
-                return
-            detail_version = params[0][1]
-        try:
-            options = parse_event_query(query)
-        except ValueError:
-            self._send_json(400, {"error": "invalid run event page query"})
-            return
+                raise service_module.WebhookError("invalid run detail version")
+            return self._run_detail(run_id, params[0][1])
+        options = read_query(parse_event_query, query, "invalid run event page query")
         if options is not None:
-            try:
-                page = build_event_page(self.runtime_service.control_plane.executor.store, run_id, **options)
-            except FileNotFoundError:
-                self._send_json(404, {"error": "run not found"})
-            except EventCursorError:
-                self._send_json(409, {"error": "event cursor outside current run"})
-            except (ValueError, OSError, service_module.sqlite3.Error, RecursionError):
-                self._send_json(503, {"error": "run event page unavailable"})
-            else:
-                self._send_json(200, page, compact=True)
-            return
-        try:
-            sequence = service_module._approval_outcome_query(self.path)
-        except ValueError:
-            self._send_json(400, {"error": "approval outcome query is invalid"})
-            return
+            return self._run_events(run_id, options)
+        sequence = read_query(service_module._approval_outcome_query, self.path, "approval outcome query is invalid")
         if sequence is not None:
-            try:
-                approved = self.runtime_service.control_plane.read_recorded_approval(run_id, sequence)
-            except FileNotFoundError:
-                self._send_json(404, {"error": "run not found"})
-                return
-            except (ValueError, OSError, service_module.sqlite3.Error):
-                self._send_json(503, {"error": "approval outcome unavailable"})
-                return
-            self._send_json(200, service_module._approval_outcome_report(run_id, sequence, approved), compact=True)
-            return
-        try:
-            detail = service_module.build_run_detail_from_control(
-                self.runtime_service.control_plane,
-                run_id,
-                max_events=service_module.MAX_RUN_DETAIL_EVENTS,
-                detail_version=detail_version,
-            )
-            encoded = service_module.json.dumps(detail, ensure_ascii=False, indent=2).encode("utf-8")
-            if len(encoded) > service_module.MAX_RUN_DETAIL_RESPONSE_BYTES:
-                raise ValueError("run detail exceeds response limit")
-        except FileNotFoundError:
-            self._send_json(404, {"error": "run not found"})
-            return
-        except (ValueError, OSError, service_module.sqlite3.Error):
-            self._send_json(503, {"error": "run detail unavailable"})
-            return
-        self._send_json(200, detail)
+            return self._approval_outcome(run_id, sequence)
+        return self._run_detail(run_id, "0.2.0")
 
-    def _handle_run_list(self):
-        """Serve a bounded, redacted list for run discovery."""
+    @projection(RUN_EVENTS, missing_file="run not found", compact=True)
+    def _run_events(self, run_id, options):
+        from ..run_event_page import EventCursorError, build_event_page
+        try:
+            return build_event_page(self.runtime_service.control_plane.executor.store, run_id, **options)
+        except EventCursorError:
+            raise service_module.WebhookError("event cursor outside current run", status_code=409) from None
 
-        authenticated, reason = self.runtime_service.authenticator.authenticate(
-            self.headers.get("Authorization", "")
-        )
-        if not authenticated:
-            status_code = 503 if reason == "provider_unavailable" else 401
-            self._send_json(
-                status_code,
-                {
-                    "error": "authentication unavailable"
-                    if status_code == 503
-                    else "authentication required"
-                },
-                headers={"WWW-Authenticate": "Bearer"}
-                if status_code == 401
-                else None,
-            )
-            return
-        try:
-            content_length = service_module._content_length(self)
-        except service_module.WebhookError as error:
-            self._send_json(error.status_code, {"error": str(error)})
-            return
-        if content_length != 0:
-            self._send_json(400, {"error": "run list request must not include a body"})
-            return
-        try:
-            payload = service_module.build_run_list_from_control(
-                self.runtime_service.control_plane,
-                max_items=service_module.MAX_RUN_LIST_ITEMS,
-            )
-            encoded = service_module.json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-            if len(encoded) > service_module.MAX_RUN_LIST_RESPONSE_BYTES:
-                raise ValueError("run list exceeds response limit")
-        except (ValueError, OSError, service_module.sqlite3.Error):
-            self._send_json(503, {"error": "run list unavailable"})
-            return
-        self._send_json(200, payload)
+    @projection(APPROVAL_OUTCOME, missing_file="run not found", compact=True)
+    def _approval_outcome(self, run_id, sequence):
+        approved = self.runtime_service.control_plane.read_recorded_approval(run_id, sequence)
+        return service_module._approval_outcome_report(run_id, sequence, approved)
 
-    def _handle_run_page(self):
-        """Serve a filtered, cursor-paged redacted run projection."""
+    @projection(RUN_DETAIL, missing_file="run not found")
+    def _run_detail(self, run_id, detail_version):
+        return service_module.build_run_detail_from_control(self.runtime_service.control_plane, run_id,
+                                                           max_events=service_module.MAX_RUN_DETAIL_EVENTS, detail_version=detail_version)
 
-        authenticated, reason = self.runtime_service.authenticator.authenticate(
-            self.headers.get("Authorization", "")
-        )
-        if not authenticated:
-            status_code = 503 if reason == "provider_unavailable" else 401
-            self._send_json(
-                status_code,
-                {
-                    "error": "authentication unavailable"
-                    if status_code == 503
-                    else "authentication required"
-                },
-                headers={"WWW-Authenticate": "Bearer"}
-                if status_code == 401
-                else None,
-            )
-            return
-        try:
-            content_length = service_module._content_length(self)
-        except service_module.WebhookError as error:
-            self._send_json(error.status_code, {"error": str(error)})
-            return
-        if content_length != 0:
-            self._send_json(400, {"error": "run page request must not include a body"})
-            return
-        try:
-            query = service_module._run_page_query(self.path)
-            payload = service_module.build_run_page_from_control(
-                self.runtime_service.control_plane,
-                max_items=query["max_items"],
-                cursor=query["cursor"],
-                status=query["status"],
-                workflow_id=query["workflow_id"],
-            )
-            encoded = service_module.json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-            if len(encoded) > service_module.MAX_RUN_PAGE_RESPONSE_BYTES:
-                raise ValueError("run page exceeds response limit")
-        except ValueError as error:
-            self._send_json(400, {"error": str(error)})
-            return
-        except (OSError, service_module.sqlite3.Error):
-            self._send_json(503, {"error": "run page unavailable"})
-            return
-        self._send_json(200, payload)
+    _handle_run_list = discovery(resources.RUNS, lambda runtime: service_module.build_run_list_from_control(
+        runtime.control_plane, max_items=service_module.MAX_RUN_LIST_ITEMS,
+    ))
 
-    def _handle_webhook(self):
-        readiness_status, _ = self.runtime_service.readiness()
-        if readiness_status != 200:
-            self._send_json(503, {"error": "service is not ready"})
-            return
-        authenticated, reason = self.runtime_service.authenticator.authenticate(
-            self.headers.get("Authorization", "")
-        )
-        route = service_module._request_route(self.command, service_module.urlsplit(self.path).path)
-        if not authenticated:
-            self.runtime_service.control_plane.record_ingress_authentication(
-                False,
-                self.command,
-                route,
-                reason=reason,
-            )
-            status_code = 503 if reason == "provider_unavailable" else 401
-            error_message = (
-                "authentication unavailable"
-                if status_code == 503
-                else "authentication required"
-            )
-            self._send_json(
-                status_code,
-                {"error": error_message},
-                headers={"WWW-Authenticate": "Bearer"} if status_code == 401 else None,
-            )
-            return
-        self.runtime_service.control_plane.record_ingress_authentication(
-            True,
-            self.command,
-            route,
-        )
-        try:
-            body = service_module.read_request_body(self)
-            payload = service_module.handle_webhook_request(
-                self.runtime_service.control_plane,
-                self.command,
-                self.path,
-                body,
-            )
-            self._send_json(200, payload)
-        except service_module.WebhookError as error:
-            self._send_json(error.status_code, {"error": str(error)})
-        except service_module.TriggerIdempotencyError as error:
-            self._send_json(error.status_code, {"error": str(error)})
-        except ValueError as error:
-            self._send_json(400, {"error": str(error)})
+    _handle_run_page = discovery(resources.RUN_PAGE, lambda runtime, **page:
+        service_module.build_run_page_from_control(runtime.control_plane, **page), bad_request=True)
 
-    def _handle_cancel(self, run_id: str):
-        execution_guard = self.runtime_service.scheduler.capture_execution_guard()
-        readiness_status, _ = self.runtime_service.readiness()
-        if readiness_status != 200:
-            self._send_json(503, {"error": "service is not ready"})
-            return
-        authenticated, reason = self.runtime_service.authenticator.authenticate(
-            self.headers.get("Authorization", "")
-        )
-        if not authenticated:
-            self.runtime_service.control_plane.record_ingress_authentication(
-                False,
-                self.command,
-                "run_cancel",
-                reason=reason,
-            )
-            status_code = 503 if reason == "provider_unavailable" else 401
-            self._send_json(
-                status_code,
-                {
-                    "error": "authentication unavailable"
-                    if status_code == 503
-                    else "authentication required"
-                },
-                headers={"WWW-Authenticate": "Bearer"}
-                if status_code == 401
-                else None,
-            )
-            return
-        self.runtime_service.control_plane.record_ingress_authentication(
-            True,
-            self.command,
-            "run_cancel",
-        )
-        try:
-            body = service_module.read_request_body(self)
-            if not body:
-                raise ValueError("run cancellation body must be an empty JSON object")
-            payload = service_module.json.loads(body.decode("utf-8"), object_pairs_hook=service_module.request_json_object)
-            if payload != {}:
-                raise ValueError("run cancellation body must be an empty JSON object")
-            with self.runtime_service.control_plane.executor.bind_execution_guard(execution_guard):
-                execution_guard()
-                state = self.runtime_service.control_plane.cancel_published_run(run_id)
-                execution_guard()
-            self._send_json(
-                200,
-                {"run_id": run_id, "status": str(state["status"])},
-            )
-        except FileNotFoundError:
-            self._send_json(404, {"error": "run not found"})
-        except service_module.WebhookError as error:
-            self._send_json(error.status_code, {"error": str(error)})
-        except (UnicodeDecodeError, service_module.json.JSONDecodeError):
-            self._send_json(400, {"error": "run cancellation body must be valid JSON"})
-        except service_module.SchedulerLeaseError:
-            self._send_json(503, {"error": "service is not ready"})
-        except ValueError as error:
-            status_code = (
-                409
-                if any(
-                    phrase in str(error)
-                    for phrase in (
-                        "already completed",
-                        "already failed",
-                        "already interrupted",
-                    )
-                )
-                else 400
-            )
-            self._send_json(status_code, {"error": str(error)})
+    def _handle_webhook(self, route):
+        from ..webhooks import respond_to_webhook
+        if self.runtime_service.readiness()[0] != 200:
+            raise service_module.WebhookError("service is not ready", 503)
+        if denied := self._authentication_error(route):
+            return denied
+        return respond_to_webhook(self, self.runtime_service.control_plane,
+                                  service_module.handle_webhook_request, service_module.read_request_body)
 
-    def _handle_resume(self, run_id: str):
-        execution_guard = self.runtime_service.scheduler.capture_execution_guard()
-        readiness_status, _ = self.runtime_service.readiness()
-        if readiness_status != 200:
-            self._send_json(503, {"error": "service is not ready"})
-            return
-        authenticated, reason = self.runtime_service.authenticator.authenticate(
-            self.headers.get("Authorization", "")
-        )
-        if not authenticated:
-            self.runtime_service.control_plane.record_ingress_authentication(
-                False,
-                self.command,
-                "run_resume",
-                reason=reason,
-            )
-            status_code = 503 if reason == "provider_unavailable" else 401
-            self._send_json(
-                status_code,
-                {
-                    "error": "authentication unavailable"
-                    if status_code == 503
-                    else "authentication required"
-                },
-                headers={"WWW-Authenticate": "Bearer"}
-                if status_code == 401
-                else None,
-            )
-            return
-        self.runtime_service.control_plane.record_ingress_authentication(
-            True,
-            self.command,
-            "run_resume",
-        )
-        try:
-            body = service_module.read_request_body(self)
-            if not body:
-                raise ValueError("run resume body must contain approved boolean")
-            payload = service_module.json.loads(body.decode("utf-8"), object_pairs_hook=service_module.request_json_object)
-            if (
-                not isinstance(payload, dict)
-                or set(payload) not in ({"approved"}, {"approved", "expected_waiting_sequence"})
-                or not isinstance(payload["approved"], bool)
-            ):
-                raise ValueError("run resume body must contain approved boolean")
-            resume_options = {}
-            if 'expected_waiting_sequence' in payload:
-                try:
-                    resume_options['expected_waiting_sequence'] = service_module.normalize_expected_waiting_sequence(
-                        payload['expected_waiting_sequence'])
-                except ValueError:
-                    raise ValueError('run resume body must contain approved boolean') from None
-            with self.runtime_service.control_plane.executor.bind_execution_guard(execution_guard):
-                execution_guard()
-                state = self.runtime_service.control_plane.resume_published_run(
-                    run_id,
-                    approved=payload["approved"],
-                    **resume_options,
-                )
-                execution_guard()
-            # A legacy unbound call can return after repairing the previous
-            # gate's audit, without consuming the current gate. Never echo
-            # its requested choice as though that choice was recorded.
-            if service_module.last_recorded_approval(state) is not payload["approved"]:
-                self._send_json(409, {"error": "requested decision not recorded; review the current gate"})
-                return
-            self._send_json(
-                200,
-                {
-                    "run_id": run_id,
-                    "status": str(state["status"]),
-                    "approved": payload["approved"],
-                },
-            )
-        except FileNotFoundError:
-            self._send_json(404, {"error": "run not found"})
-        except service_module.WebhookError as error:
-            self._send_json(error.status_code, {"error": str(error)})
-        except (UnicodeDecodeError, service_module.json.JSONDecodeError):
-            self._send_json(
-                400,
-                {"error": "run resume body must contain approved boolean"},
-            )
-        except service_module.WaitingAuditConflict:
-            self._send_json(409, {"error": "waiting run audit requires review"})
-        except service_module.ExecutionFencedError:
-            # A replacement can fence a ticket after an admitted effect.
-            # Do not present that as only a stale waiting-gate conflict.
-            try:
-                execution_guard()
-            except service_module.SchedulerLeaseError:
-                self._send_json(503, {"error": "service is not ready"})
-            else:
-                self._send_json(409, {"error": "run is not waiting"})
-        except service_module.SchedulerLeaseError:
-            self._send_json(503, {"error": "service is not ready"})
-        except ValueError as error:
-            if str(error).startswith(f"run {run_id} "):
-                self._send_json(409, {"error": "run is not waiting"})
-            else:
-                self._send_json(400, {"error": str(error)})
+    @run_write("run_cancel", EMPTY_OBJECT, "run cancellation body must be an empty JSON object",
+               "run cancellation body must be valid JSON")
+    def _handle_cancel(self, run_id, options, execution_guard):
+        control = self.runtime_service.control_plane
+        with control.executor.bind_execution_guard(execution_guard):
+            execution_guard()
+            cancel_queued = getattr(self, "_cancel_queued", None)
+            if cancel_queued and cancel_queued(run_id):
+                return {"run_id": run_id, "status": "cancelled"}
+            state = control.cancel_published_run(run_id)
+            execution_guard()
+        return {"run_id": run_id, "status": str(state["status"])}
+
+    @run_write("run_resume", LEGACY_RESUME, "run resume body must contain approved boolean",
+               "run resume body must contain approved boolean")
+    def _handle_resume(self, run_id, options, execution_guard):
+        from ..api.identity import current_identity
+        actor = current_identity().get("actor_id")
+        if actor:
+            options["actor_id"] = actor
+        control = self.runtime_service.control_plane
+        with control.executor.bind_execution_guard(execution_guard):
+            execution_guard()
+            state = control.resume_published_run(run_id, **options)
+            execution_guard()
+        # A legacy repair may return without consuming this gate. Confirm the saved choice.
+        vote_recorded = actor and any(e.get("type") == "gate_vote_recorded" and e.get("actor_id") == actor
+                                      for e in state.get("events", [])[-1:])
+        if not vote_recorded and service_module.last_recorded_approval(state) is not options["approved"]:
+            raise service_module.WebhookError("requested decision not recorded; review the current gate", 409)
+        return {"run_id": run_id, "status": str(state["status"]), "approved": options["approved"]}
 
     def _handle_trigger_lookup(self, parts, *, find_run=False):
         """Find saved trigger evidence without admitting or replaying execution."""
         label = "trigger run evidence" if find_run else "trigger receipt"
-        authenticated, reason = self.runtime_service.authenticator.authenticate(self.headers.get("Authorization", ""))
-        if not authenticated:
-            if reason == "provider_unavailable":
-                self._send_json(503, {"error": "authentication unavailable"})
-            else:
-                self._send_json(401, {"error": "authentication required"}, headers={"WWW-Authenticate": "Bearer"})
-            return
+        if denied := self._authentication_error():
+            return denied
         target = service_module.urlsplit(self.path)
         if parts is None or target.query or target.fragment:
-            self._send_json(404, {"error": f"{label} not found"})
-            return
+            raise service_module.WebhookError(f"{label} not found", 404)
         if self.command != "POST":
-            self._send_json(405, {"error": f"{label} lookup requires POST"}, headers={"Allow": "POST"})
-            return
+            return self._send_json(405, {"error": f"{label} lookup requires POST"}, headers={"Allow": "POST"})
         try:
-            body = service_module.read_request_body(self)
-            payload = service_module.json.loads(body.decode("utf-8"), object_pairs_hook=service_module.request_json_object)
-            if not isinstance(payload, dict) or set(payload) != {"source", "idempotency_key", "input"}:
-                raise ValueError("invalid trigger lookup envelope")
-            source, key = payload["source"], payload["idempotency_key"]
-            if (not isinstance(source, str) or not 1 <= len(source) <= 128
-                    or any(ord(char) < 0x20 or ord(char) == 0x7F for char in source)
-                    or not isinstance(key, str) or not key or not isinstance(payload["input"], dict)):
-                raise ValueError("invalid trigger lookup envelope")
+            payload = read_contract(self, LOOKUP, "invalid trigger lookup envelope")
             payload.update(workflow_id=parts[0], version=parts[1])
             lookup = (self.runtime_service.control_plane.lookup_trigger_run if find_run
                       else self.runtime_service.control_plane.lookup_trigger_receipt)
             evidence = lookup(payload)
-        except service_module.WebhookError as error:
-            self._send_json(error.status_code, {"error": str(error)})
-            return
         except service_module.TriggerIdempotencyError:
-            self._send_json(409, {"error": f"{label} cannot be confirmed"})
-            return
+            raise service_module.WebhookError(f"{label} cannot be confirmed", 409) from None
         except (ValueError, TypeError, RecursionError, OverflowError):
-            self._send_json(400, {"error": f"{label} request rejected"})
-            return
+            raise service_module.WebhookError(f"{label} request rejected") from None
         except (OSError, service_module.sqlite3.Error):
-            self._send_json(503, {"error": f"{label} unavailable"})
-            return
+            raise service_module.WebhookError(f"{label} unavailable", 503) from None
         if evidence is None:
-            self._send_json(404, {"error": f"{label} not found"})
-            return
+            raise service_module.WebhookError(f"{label} not found", 404)
         # Use the same compact encoding as the bounded SQLite record so
         # a receipt at the byte limit still fits the service client limit.
-        self._send_json(200, evidence, compact=True)
+        return self._send_json(200, evidence, compact=True)

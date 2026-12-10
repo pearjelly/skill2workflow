@@ -2,23 +2,17 @@
 
 import json
 import os
-from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from unittest import TestCase
 
-from skill2workflow import cli
+from tests.support.authoring import AuthoringCommandCase
+from tests.support.cli import invoke_cli
 
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class AuthoringOutputTests(TestCase):
+class AuthoringOutputTests(AuthoringCommandCase):
     def setUp(self):
-        temp = TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
         self.skill = self.root / "SKILL.md"
         self.dsl = self.root / "workflow.json"
         self.graph = self.root / "graph.json"
@@ -31,36 +25,22 @@ class AuthoringOutputTests(TestCase):
             destination.write_bytes((ROOT / "examples" / source).read_bytes())
         self.run.write_text('{"status":"waiting","events":[]}', encoding="utf-8")
 
-    def invoke(self, *args):
-        out, err = StringIO(), StringIO()
-        with redirect_stdout(out), redirect_stderr(err):
-            code = cli.main([str(arg) for arg in args])
-        return code, out.getvalue(), err.getvalue()
-
     def sources(self):
         return {path.name: path.read_bytes() for path in (self.skill, self.dsl, self.graph, self.run)}
 
-    def conversion_inputs(self):
-        return (
-            (("compile", self.skill, "--review"), self.skill, "Skill source"),
-            (("visualize", self.dsl, "--run-state", self.run), self.dsl, "Workflow DSL input"),
-            (("visualize", self.dsl, "--run-state", self.run), self.run, "run-state input"),
-            (("write-back", self.dsl, self.graph), self.graph, "LiteGraph input"),
-        )
-
     def assert_refusal(self, args, output, label):
         before = self.sources()
-        self.assertEqual(self.invoke(*args, "-o", output),
+        self.assertEqual(invoke_cli(*args, "-o", output),
                          (1, "", f"output would overwrite the {label}; choose a different output file\n"))
         self.assertEqual(self.sources(), before)
 
     def test_direct_output_to_input_is_refused_without_printing_or_modifying_any_source(self):
-        for args, source, label in self.conversion_inputs():
+        for args, source, label in self.conversion_inputs("--review"):
             with self.subTest(source=source.name):
                 self.assert_refusal(args, source, label)
 
     def test_hardlinked_output_names_are_not_separate_files(self):
-        for args, source, label in self.conversion_inputs():
+        for args, source, label in self.conversion_inputs("--review"):
             with self.subTest(source=source.name):
                 alias = self.root / ("alias-" + source.name)
                 os.link(source, alias)
@@ -68,7 +48,7 @@ class AuthoringOutputTests(TestCase):
                 self.assertTrue(alias.samefile(source))
 
     def test_symlink_output_to_input_is_left_intact(self):
-        for args, source, label in self.conversion_inputs():
+        for args, source, label in self.conversion_inputs("--review"):
             with self.subTest(source=source.name):
                 alias = self.root / ("alias-" + source.name)
                 try:
@@ -83,12 +63,12 @@ class AuthoringOutputTests(TestCase):
         for args in (("compile", self.skill), ("visualize", self.dsl, "--run-state", self.run),
                      ("write-back", self.dsl, self.graph)):
             with self.subTest(command=args[0]):
-                code, text, error = self.invoke(*args)
+                code, text, error = invoke_cli(*args)
                 self.assertEqual((code, error), (0, ""))
                 expected = json.dumps(json.loads(text), ensure_ascii=False, indent=2)
                 output = self.root / "output.json"
                 output.write_text("." * (len(expected) + 20), encoding="utf-8")
-                self.assertEqual(self.invoke(*args, "-o", output), (0, "", ""))
+                self.assertEqual(invoke_cli(*args, "-o", output), (0, "", ""))
                 self.assertEqual(output.read_text(encoding="utf-8"), expected)
         self.assertEqual(self.sources(), before)
 
@@ -97,7 +77,7 @@ class AuthoringOutputTests(TestCase):
         graph["nodes"][0]["title"] = "Operator reviewed"
         self.graph.write_text(json.dumps(graph), encoding="utf-8")
         original = self.graph.read_bytes()
-        self.assertEqual(self.invoke("write-back", self.dsl, self.graph, "-o", self.dsl), (0, "", ""))
+        self.assertEqual(invoke_cli("write-back", self.dsl, self.graph, "-o", self.dsl), (0, "", ""))
         self.assertEqual(json.loads(self.dsl.read_bytes())["nodes"][0]["title"], "Operator reviewed")
         self.assertEqual(self.graph.read_bytes(), original)
-        self.assertEqual(self.invoke("validate", self.dsl), (0, "valid\n", ""))
+        self.assertEqual(invoke_cli("validate", self.dsl), (0, "valid\n", ""))

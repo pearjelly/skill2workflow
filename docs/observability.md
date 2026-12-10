@@ -1,6 +1,6 @@
 # Runtime Observability
 
-Loop 46 adds a dependency-free, machine-consumable observability boundary to the self-hosted service. Loop 108 adds live HTTP in-flight-request pressure, Loop 109 adds recurring scheduler-dispatch pressure, Loop 112 adds an importable Grafana dashboard, and Loop 179 adds the fixed preflight route label to that boundary. It exposes authenticated Prometheus text metrics and emits structured operational lifecycle/request events as NDJSON. Both surfaces are deliberately aggregate and low-cardinality: they do not export workflow IDs, versions, run IDs, schedule IDs, request paths, bodies, credentials, remote addresses, or connector payloads.
+The self-hosted service exposes authenticated metrics, redacted run-event streams and optional distributed traces. Loop 108 adds live HTTP in-flight-request pressure, Loop 109 adds recurring scheduler-dispatch pressure, Loop 112 adds an importable Grafana dashboard, and Loop 179 adds the fixed preflight route label to that boundary. It exposes authenticated Prometheus text metrics and emits structured operational lifecycle/request events as NDJSON. Both surfaces are deliberately aggregate and low-cardinality: they do not export workflow IDs, versions, run IDs, schedule IDs, request paths, bodies, credentials, remote addresses, or connector payloads.
 
 Workflow audit events remain the durable business evidence. Operational metrics and logs answer a narrower question: whether the service is healthy enough for an operator to detect and investigate runtime problems.
 
@@ -27,20 +27,16 @@ authentication or request bodies are processed, but `/metrics` remains a
 read-only diagnostic surface. Its `service_state` gauge therefore continues to
 expose the transition through `draining` until the listener stops.
 
-The live `skill2workflow_service_inflight_requests` gauge reports admitted
-non-metrics handlers that have not completed. It is process-local, has no
-labels, and is sampled from the same handler boundary as the fixed 16-request
-admission budget. Health/readiness probes are not budgeted and are not counted;
-the `/metrics` scrape is excluded so a scrape reports existing workload rather
-than counting itself. The value is intentionally omitted from the versioned
-support bundle 0.1.0, whose aggregate snapshot contract remains stable and
-whose durable run evidence is safer for incident handoff.
+The live `skill2workflow_service_inflight_requests` gauge counts in-progress
+business requests. Health, readiness and metrics requests are excluded.
+The ASGI service handles synchronous triggers and resumes in a separate
+execution lane, so run reads, cooperative cancellation and metrics can complete
+while connectors are busy. Tune concurrency alerts to the deployment's load.
 
-The `skill2workflow_scheduler_dispatch_inflight` gauge reports recurring
-dispatcher calls that passed the shutdown admission gate and have not returned.
-It is process-local, has no labels, and is `0` when the scheduler is polling
-without owning the lease. During drain, a value of `1` means an already-admitted
-dispatch may still be finishing; it does not mean a second dispatch can start.
+The `skill2workflow_scheduler_dispatch_inflight` gauge counts recurring dispatch
+calls and occurrence executions currently in flight in this process. Independent
+occurrences can contribute simultaneously. The gauge is zero on an idle standby.
+During drain, admitted occurrences may still be finishing.
 This gauge is also omitted from support-bundle 0.1.0.
 
 The response content type is:
@@ -69,7 +65,7 @@ text/plain; version=0.0.4; charset=utf-8
 | `skill2workflow_schedule_dispatches` | gauge | fixed `status` | Dispatch counts: `claimed`, `completed`, `failed`, `skipped`, `uncertain`, or `other` |
 | `skill2workflow_http_requests_total` | counter | fixed `route`, fixed `status_class` | Requests observed by this process; resets at restart |
 
-The only HTTP route labels are `health`, `readiness`, `metrics`, `control_snapshot`, `workflow_artifact_report`, `backup_readiness`, `backup_inventory`, `backup_inventory_page`, `backup_retention_plan`, `retention_readiness`, `operational_readiness`, `audit_integrity`, `runtime_info`, `workflow_inventory`, `workflow_explanation`, `workflow_preflight`, `recurring_schedule_list`, `recurring_schedule_edit_state`, `recurring_schedule_update_receipt`, `recurring_schedule_create`, `recurring_schedule_action`, `recurring_schedule_update`, `recurring_schedule_delete`, `recurring_schedule_dispatch_list`, `recurring_schedule_dispatch_page`, `recurring_schedule_dispatch_review`, `recurring_schedule_dispatch_run_review`, `audit_consistency`, `support_bundle`, `run_list`, `run_page`, `audit_event_list`, `run_detail`, `workflow_trigger`, `trigger_receipt`, `trigger_run_review`, `workflow_release`, `workflow_promotion`, `workflow_deprecation`, `workflow_diff`, `run_resume`, `run_cancel`, and `unknown`. The only response-class labels are `2xx`, `4xx`, and `5xx`. Unknown persisted statuses roll into `other`; user-controlled values never become label values. This fixed matrix intentionally favors safe alerting and bounded time-series count over per-workflow diagnosis.
+Every registered service API route has a fixed label. For example, `run_resume` counts approval requests, `run_signal` counts named signals, and `run_checkpoint` counts checkpoint restarts. `run_event_stream` remains in flight until the SSE response ends or its reader disconnects. The request counter, duration histogram, and JSON request log then record the completion once. Unrecognized routes use `unknown`. The response-class labels are `2xx`, `4xx`, and `5xx`. Run IDs, credentials, and user-supplied paths never become labels. See the [route registry](../src/skill2workflow/service_routes/__init__.py).
 
 Prometheus or another compatible scraper should connect through the same externally terminated TLS and private operator boundary documented in [`security-boundary.md`](security-boundary.md). Store the Bearer token in the scraper's secret facility and do not put it in repository configuration, command history, or scrape labels.
 
@@ -122,11 +118,12 @@ python3 scripts/observability_smoke.py \
 
 The drill starts the CLI service, proves unauthenticated denial, performs authenticated scrapes and a workflow trigger, verifies aggregate SQLite state and the fixed label vocabulary, terminates the process, and validates starting/ready/draining/stopped NDJSON events. Its evidence file contains booleans and counts only.
 
-## Deferred Boundary
+## Run event streams and distributed traces
 
-The in-flight gauge is a live pressure signal, not a queue, admission lease, or
-execution outcome. It may fall to zero while a connector's external outcome is
-still uncertain after a handler returns; use durable dispatch/run/audit evidence
-for recovery decisions.
+Open `GET /api/v1/runs/{run_id}/events/stream` with the same workspace credential used to read the run. Each `run_event` includes the persisted sequence, run ID and a redacted event projection. Reconnect with the last received sequence as `Last-Event-ID`. The service closes the stream after the final event and periodically rechecks the caller's credentials. The Prometheus histogram `skill2workflow_http_request_duration_seconds` groups duration by bounded route name.
 
-Loop 46 does not add tracing, per-node latency, exemplars, histograms, log rotation, remote metric storage, OpenTelemetry, or multi-process metric aggregation. Loop 111 adds only the operator-managed, dependency-free alert starter pack in [`prometheus-alerts.md`](prometheus-alerts.md), and Loop 112 adds the corresponding read-only Grafana dashboard in [`grafana-dashboard.md`](grafana-dashboard.md); neither adds an alert manager, notification routing, or automatic remediation. In-memory HTTP counters, in-flight requests, and uptime reset on restart. Durable workflow diagnosis continues to use the existing audit and run-state surfaces.
+Install the `otel` extra in the service environment to export request, worker and outbound HTTP spans. Set `OTEL_TRACES_EXPORTER=otlp` and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` to the collector's HTTP traces endpoint. The `console` exporter writes spans to stderr for local diagnosis. The default exporter setting is `none`. An embedding application can supply its own OpenTelemetry tracer provider.
+
+An incoming W3C `traceparent` follows the durable job through execution and into HTTP, model and MCP requests. Attributed audit events record the trace ID, actor ID and tenant ID. Request bodies, provider headers and exception text are excluded from span attributes. Process-local metrics reset at restart. Use the stored run history and hash-chain verification for durable evidence.
+
+Operators can configure signed lifecycle webhooks in the private file named by `runtime.notifications_file`. Each subscription specifies a stable `id`, fixed `url`, list of `events` and optional `signing_handle`. A new subscription starts at the current audit sequence. The target origin must appear in `runtime.http_allowed_origins`. The receiver gets the audit digest as `Idempotency-Key`. When configured, `X-Workflow-Signature` contains the HMAC-SHA256 over the exact JSON body. A rejected or unconfirmed delivery stops the cursor for operator review.

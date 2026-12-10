@@ -640,11 +640,18 @@ def main() -> int:
     image = f"skill2workflow:smoke-{suffix}"
     container = f"skill2workflow-smoke-{suffix}"
     try:
-        docker("build", "--tag", image, str(REPO_ROOT))
+        # CI can reuse its same-run Vite output. The wheel build checks both fingerprints.
+        prepared = ["--build-arg", "WORKSPACE=prepared"] if os.environ.get("S2W_PREPARED_WORKSPACE") == "1" else []
+        docker("build", *prepared, "--tag", image, str(REPO_ROOT))
         if docker("image", "inspect", "--format", "{{.Config.User}}", image) != "65532:65532":
             raise RuntimeError("Docker image must default to a non-root user")
         if docker("run", "--rm", "--network", "none", image, "--version") != "skill2workflow 0.1.0":
             raise RuntimeError("Docker image does not contain the installed CLI")
+        schema = docker("run", "--rm", "--network", "none", "--entrypoint", "python", image,
+                        "-I", "-m", "skill2workflow.api")
+        fingerprint = (REPO_ROOT / "schemas/openapi.sha256").read_text().strip()
+        if hashlib.sha256((schema + "\n").encode()).hexdigest() != fingerprint:
+            raise RuntimeError("Docker image exported a different OpenAPI contract")
         with tempfile.TemporaryDirectory(prefix="skill2workflow-docker-") as parent_string:
             parent = Path(parent_string).resolve()
             workspace = parent / "team-a"
@@ -752,7 +759,7 @@ def main() -> int:
                 "waiting_run_persistence", "restored_guarded_approval",
                 "offline_restore_run_audit_guard", "offline_restore_audit_gap_rejected",
                 "restored_dispatch_hold_confirmed", "held_due_schedule_unchanged",
-                "restored_dispatch_resumed_once", "edited_hold_requires_restart",
+                "restored_dispatch_resumed_once", "edited_hold_requires_restart", "offline_openapi",
             ]}))
     finally:
         docker.cleanup("rm", "--force", container)

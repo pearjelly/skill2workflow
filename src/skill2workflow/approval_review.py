@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
-import re
 import json
 import shlex
 import sqlite3
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from ._gate_evidence import TERMINAL_EVENTS, gate_decision
 from ._operator_text import operator_text
+from .models import RUN_STATES, is_local_run_id
 from .control_plane import normalize_expected_waiting_sequence
 from .dashboard import MAX_RUN_DETAIL_EVENTS, MAX_RUN_DETAIL_TEXT_CHARS
-from .storage import SqliteRunStore
+from .storage import existing_run_review
 
 
 APPROVAL_REVIEW_SCHEMA_VERSION = "skill2workflow-approval-review-0.1.0"
@@ -20,12 +21,8 @@ APPROVAL_EFFECTS_SCHEMA_VERSION = "skill2workflow-approval-review-0.2.0"
 APPROVAL_HTTP_CHECKS_SCHEMA_VERSION = "skill2workflow-approval-review-0.3.0"
 SERVICE_APPROVAL_REVIEW_SCHEMA_VERSION = "skill2workflow-service-approval-review-0.1.0"
 APPROVAL_OUTCOME_SCHEMA_VERSION = "skill2workflow-approval-outcome-0.1.0"
-_RUN_ID = re.compile(r"run_[A-Za-z0-9_-]{1,123}")
-_RUN_STATES = {"created", "running", "waiting", "completed", "failed", "cancelled", "interrupted"}
 _REVIEW_FIELDS = ("run_id", "workflow_id", "workflow_version", "status", "current_node")
-_SUPERSEDING_EVENTS = {
-    "human_gate_resumed", "run_completed", "run_failed", "run_cancelled", "run_interrupted",
-}
+_SUPERSEDING_EVENTS = {"human_gate_resumed", *TERMINAL_EVENTS}
 
 
 def local_run_inspection_argv(run_id: str, state_dir: str) -> List[str]:
@@ -42,27 +39,22 @@ def local_approval_decision_argv(run_id: str, state_dir: str, waiting_sequence: 
 def build_approval_review(state_dir: Path, run_id: str, *, show_effects: bool = False,
                           http_request_checks: bool = False, source_hints=None) -> Dict[str, object]:
     """Return commands for an observed gate, without initializing state or deciding."""
-    if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
+    if not is_local_run_id(run_id):
         raise ValueError("approval review requires a valid run ID")
     try:
         directory = Path(state_dir).absolute()
         path_arg = str(directory)
         if len(path_arg.encode("utf-8")) > 4096:
             raise ValueError("state path is too long")
-        reader = SqliteRunStore(directory, read_only=True)
     except (OSError, ValueError, sqlite3.Error):
         raise ValueError("approval review unavailable") from None
-    try:
+    with existing_run_review(directory, "approval review unavailable", malformed=(TypeError, KeyError, RecursionError)) as (reader, _):
         if http_request_checks or show_effects:
             snapshot = reader.get_approval_effects_projection(run_id, MAX_RUN_DETAIL_EVENTS,
                                                               include_input=http_request_checks)
         else:
             snapshot = reader.get_run_detail_projection(run_id, MAX_RUN_DETAIL_EVENTS)
         run = _review_run_fields(snapshot, run_id)
-    except FileNotFoundError:
-        raise FileNotFoundError("run not found") from None
-    except (OSError, ValueError, TypeError, KeyError, RecursionError, sqlite3.Error):
-        raise ValueError("approval review unavailable") from None
 
     sequence = _observed_waiting_sequence(snapshot)
     version = APPROVAL_EFFECTS_SCHEMA_VERSION if show_effects else APPROVAL_REVIEW_SCHEMA_VERSION
@@ -92,11 +84,11 @@ def _bound_effects_output(text: str) -> None:
         raise ValueError("approval effects unavailable; no decision commands generated")
 
 
-def build_service_approval_review(service_url: str, token_file: Path, run_id: str) -> Dict[str, object]:
+def build_service_approval_review(service_url: str, token_file: Path, run_id: str, *, form_file: Path = None) -> Dict[str, object]:
     """Fetch one authenticated detail and emit commands for its observed gate."""
-    from .service_client import fetch_run_detail, service_endpoint
+    from .client.operations import fetch_run_detail, service_endpoint
 
-    if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
+    if not is_local_run_id(run_id):
         raise ValueError("approval review requires a valid run ID")
     if (
         not isinstance(service_url, str)
@@ -130,17 +122,40 @@ def build_service_approval_review(service_url: str, token_file: Path, run_id: st
 
     target_args = [run_id, "--service-url", origin, "--auth-token-file", str(token_path)]
     inspect = ["skill2workflow", "service-show", *target_args]
+    gate = None
+    observed_visit = raw_run.get("approval_waiting_sequence", sequence)
+    if run["status"] == "waiting" and (form_file is not None or "approval_waiting_sequence" in raw_run):
+        from .client import WorkflowClient
+        gate = WorkflowClient(origin, token_path).approval(run_id).gate
+        if gate is None or gate.expected_waiting_sequence != observed_visit or sequence is not None and sequence != observed_visit:
+            sequence = None
+            gate = None
+        else:
+            sequence = gate.expected_waiting_sequence
     approve = (["skill2workflow", "service-resume", *target_args,
                 "--expected-waiting-sequence", str(sequence)] if sequence is not None else None)
-    report = _approval_report(SERVICE_APPROVAL_REVIEW_SCHEMA_VERSION, run, sequence, inspect, approve)
+    if gate is not None and approve is not None:
+        if gate.node.form_schema is not None:
+            path = str(form_file.absolute()) if form_file is not None else "approval-form.json"
+            if len(path.encode("utf-8")) > 4096 or operator_text(path) != path:
+                raise ValueError("approval form file path is invalid")
+            approve += ["--form-file", path]
+        else:
+            approve += ["--wait-ms", "30000"]
+    schema = "skill2workflow-service-approval-review-0.2.0" if gate is not None else SERVICE_APPROVAL_REVIEW_SCHEMA_VERSION
+    report = _approval_report(schema, run, sequence, inspect, approve)
     report["service_url"] = origin
+    if gate is not None:
+        from .domain.reviews import ServiceGateReview
+        report["gate"] = gate.model_dump(exclude_unset=True)
+        ServiceGateReview.model_validate(report)
     return report
 
 
 def fetch_service_approval_outcome(service_url: str, token_file: Path, run_id: str,
                                    waiting_sequence: int, *, approved: bool) -> Dict[str, object]:
     """Look up an exact observed decision, without issuing or repairing it."""
-    from .service_client import fetch_run_approval_evidence
+    from .client.operations import fetch_run_approval_evidence
 
     sequence = _approval_outcome_sequence(run_id, waiting_sequence, approved)
     detail = fetch_run_approval_evidence(service_url, token_file, run_id, sequence)
@@ -155,10 +170,8 @@ def fetch_service_approval_outcome(service_url: str, token_file: Path, run_id: s
             node = waiting.get("node_id")
             # The executor appends the decision immediately after its waiting
             # event. Never search forward by node ID: a later visit can reuse it.
-            if (waiting["type"] == "human_gate_waiting" and decision["type"] == "human_gate_resumed"
-                    and isinstance(node, str) and 0 < len(node) < MAX_RUN_DETAIL_TEXT_CHARS
-                    and decision.get("node_id") == node and isinstance(decision.get("approved"), bool)):
-                recorded = decision["approved"]
+            if isinstance(node, str) and 0 < len(node) < MAX_RUN_DETAIL_TEXT_CHARS:
+                recorded = gate_decision(waiting, decision, node)
     except (KeyError, TypeError, ValueError):
         raise ValueError("approval outcome unavailable") from None
     return _approval_outcome_report(run_id, sequence, recorded, requested=approved)
@@ -169,21 +182,13 @@ def read_local_approval_outcome(state_dir: Path, run_id: str, waiting_sequence: 
     """Check a recorded gate pair without a writer, scheduler lease or credentials."""
     sequence = _approval_outcome_sequence(run_id, waiting_sequence, approved)
     unavailable = "local approval outcome unavailable; check the existing SQLite state"
-    try:
-        reader = SqliteRunStore(state_dir, read_only=True)
-    except (OSError, ValueError, sqlite3.Error):
-        raise ValueError(unavailable) from None
-    try:
+    with existing_run_review(state_dir, unavailable) as (reader, _):
         recorded = reader.read_recorded_approval(run_id, sequence)
-    except FileNotFoundError:
-        raise FileNotFoundError("run not found") from None
-    except (OSError, ValueError, sqlite3.Error):
-        raise ValueError(unavailable) from None
     return _approval_outcome_report(run_id, sequence, recorded, requested=approved)
 
 
 def _approval_outcome_sequence(run_id: str, waiting_sequence: int, approved: bool) -> int:
-    if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
+    if not is_local_run_id(run_id):
         raise ValueError("approval outcome requires a valid run ID")
     if not isinstance(approved, bool):
         raise ValueError("approved must be a boolean")
@@ -222,7 +227,7 @@ def _service_detail_tail(detail: Dict[str, object], run_id: str):
 
 def _review_run_fields(snapshot: Dict[str, object], run_id: str) -> Dict[str, str]:
     run = {field: snapshot[field] for field in _REVIEW_FIELDS}
-    if run["run_id"] != run_id or run["status"] not in _RUN_STATES:
+    if run["run_id"] != run_id or run["status"] not in RUN_STATES:
         raise ValueError("invalid review identity")
     if any(not isinstance(value, str) or len(value) > MAX_RUN_DETAIL_TEXT_CHARS for value in run.values()):
         raise ValueError("invalid review metadata")
@@ -295,6 +300,14 @@ def render_approval_review_text(report: Dict[str, object], *, source_hints=None)
     ])
     if report["status"] == "ready_for_review":
         lines.extend(["", f"Observed waiting event: #{report['waiting_event_sequence']}"])
+        if gate := report.get("gate"):
+            node = gate["node"]
+            quorum = node.get("quorum", {})
+            lines.append(f"Approval gate {operator_text(node['id'])} · {gate['votes_recorded']}/{quorum.get('required', 1)} votes")
+            if node.get("form_schema") is not None:
+                form_path = commands["approve_run"][commands["approve_run"].index("--form-file") + 1]
+                lines.append("Save the form answers in " + shlex.quote(form_path) + " using this JSON schema:")
+                lines.append(json.dumps(node["form_schema"], ensure_ascii=True, sort_keys=True))
         if report.get("effects") is not None:
             from .gate_preview import render_gate_effect_lines
 
@@ -302,7 +315,8 @@ def render_approval_review_text(report: Dict[str, object], *, source_hints=None)
             lines.extend(render_gate_effect_lines(report["effects"], http_checks=report.get("http_request_checks", ()),
                                                  source_hints=source_hints))
             if "http_request_checks" in report:
-                if not report["http_request_checks"]:
+                references = any(branch.get("referenced_workflows") for branch in report["effects"].values())
+                if not report["http_request_checks"] and not references:
                     lines.append("\nNo reachable HTTP requests before the next gate or stop.")
                 lines.append("Checks use saved input and workflow policy only; deployment policy, credentials and "
                              "provider availability are unverified. To enforce these checks for your chosen branch, "

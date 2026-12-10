@@ -12,8 +12,13 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Dict, Optional, Tuple
 
+from .ops.bootstrap import write_new_file as _write_private_file
 from .connectors import normalize_http_allowed_origins
 from .credentials import validate_lark_tenant_access_token_config
+from .security.safe_io import (
+    directory_identity as _rotation_inode, file_identity as _rotation_file_identity, open_directory_fd,
+    regular_file_info, require_private_directory as _require_private_directory, staged_private_file,
+)
 from .service import MAX_AUTH_TOKEN_BYTES, SERVICE_SCHEMA_VERSION, read_service_bearer_token
 
 
@@ -200,7 +205,7 @@ def _pin_workspace(path: Path) -> Optional[int]:
         return None
     descriptor = None
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        descriptor = open_directory_fd(path)
         opened = os.fstat(descriptor)
         current = path.lstat()
         if not stat.S_ISDIR(opened.st_mode) or not stat.S_ISDIR(current.st_mode):
@@ -304,36 +309,11 @@ def _owner_only_directory(path: Path) -> None:
     os.chmod(path, 0o700)
 
 
-def _require_private_directory(path: Path, label: str) -> os.stat_result:
-    try:
-        details = Path(path).lstat()
-    except OSError as error:
-        raise ValueError(f"{label} must exist") from error
-    if stat.S_ISLNK(details.st_mode) or not stat.S_ISDIR(details.st_mode):
-        raise ValueError(f"{label} must be a non-symlink directory")
-    if stat.S_IMODE(details.st_mode) & 0o077:
-        raise ValueError(f"{label} must not be accessible by group or others")
-    return details
-
-
 def _require_private_token_file(name: str, directory_fd: int) -> os.stat_result:
     try:
-        details = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        return regular_file_info(name, "service auth token file", dir_fd=directory_fd, owner_only=True)
     except OSError as error:
         raise ValueError("service auth token file is unavailable") from error
-    if stat.S_ISLNK(details.st_mode) or not stat.S_ISREG(details.st_mode):
-        raise ValueError("service auth token file must be a regular non-symlink file")
-    if stat.S_IMODE(details.st_mode) & 0o077:
-        raise ValueError("service auth token file must not be accessible by group or others")
-    return details
-
-
-def _rotation_inode(info: os.stat_result) -> tuple:
-    return info.st_dev, info.st_ino, info.st_mode
-
-
-def _rotation_file_identity(info: os.stat_result) -> tuple:
-    return _rotation_inode(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def _require_rotation_directory(parent: Path, fd: int, identity: tuple) -> None:
@@ -355,7 +335,7 @@ def _locked_token_directory(parent: Path):
     if not _TOKEN_ROTATION_DIR_FD:
         raise ValueError(unavailable)
     identity = _rotation_inode(_require_private_directory(parent, "service auth token directory"))
-    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fd = open_directory_fd(parent)
     try:
         _require_rotation_directory(parent, fd, identity)
         try:
@@ -374,23 +354,13 @@ def _publish_rotated_token(
     path: Path, directory_fd: int, identity: tuple, original: os.stat_result, payload: bytes,
 ) -> None:
     temporary = f".{path.name}.rotate-{secrets.token_hex(8)}"
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory_fd)
-    published = False
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb", closefd=False) as staged:
-            staged.write(payload)
-        os.fsync(fd)
+    with staged_private_file(directory_fd, temporary, lambda staged: staged.write(payload)) as verify:
         _require_rotation_directory(path.parent, directory_fd, identity)
         current = os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
         if _rotation_file_identity(current) != _rotation_file_identity(original):
             raise ValueError("service auth token file changed while being rotated")
-        if _rotation_file_identity(os.stat(temporary, dir_fd=directory_fd, follow_symlinks=False)) != (
-            _rotation_file_identity(os.fstat(fd))
-        ):
-            raise ValueError("staged service auth token changed while being rotated")
+        verify("staged service auth token changed while being rotated")
         os.replace(temporary, path.name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
-        published = True
         try:
             os.fsync(directory_fd)
         except OSError:
@@ -403,29 +373,3 @@ def _publish_rotated_token(
             raise ValueError(
                 "service auth token was replaced in the original directory but its path changed; inspect before retrying"
             ) from None
-    finally:
-        try:
-            if not published:
-                current = os.stat(temporary, dir_fd=directory_fd, follow_symlinks=False)
-                if _rotation_inode(current)[:2] == _rotation_inode(os.fstat(fd))[:2]:
-                    os.unlink(temporary, dir_fd=directory_fd)
-        except OSError:
-            # Preserve the original failure. An unconfirmed temporary file
-            # remains private and is never used as the ingress token.
-            pass
-        finally:
-            os.close(fd)
-
-
-def _write_private_file(path: Path, value: str) -> None:
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            descriptor = -1
-            handle.write(value)
-            handle.flush()
-            os.fsync(handle.fileno())
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-    os.chmod(path, 0o600)

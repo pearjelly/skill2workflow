@@ -2,14 +2,15 @@
 """Qualify fixed static serving in an owned installed-wheel environment."""
 import argparse
 import json
-import os
 from pathlib import Path
+import sys
 import tempfile
 
-try:
-    from .draft_input_ui_smoke import request
-except ImportError:
-    from draft_input_ui_smoke import request
+if __package__:
+    from .workspace_smoke import command_environment, running_workspace, workspace_response
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from workspace_smoke import command_environment, running_workspace, workspace_response
 
 
 def qualify(executable):
@@ -17,23 +18,21 @@ def qualify(executable):
     root = executable.parent.parent / 'share/skill2workflow'
     if not (root / 'web/index.html').is_file():
         raise RuntimeError('installed UI asset root unavailable')
-    environment = dict(os.environ)
-    environment.pop('PYTHONPATH', None)
-    environment['PYTHONNOUSERSITE'] = '1'
-    command = [str(executable)]
+    command, environment = command_environment(executable)
     refusal = b'{"error":"UI asset is not available"}'
     with tempfile.TemporaryDirectory(prefix='s2w-static-check-') as cwd, \
-         tempfile.TemporaryDirectory(prefix='s2w-private-', dir=str(root / 'web')) as private:
+         tempfile.TemporaryDirectory(prefix='s2w-private-', dir=str(root / 'web')) as private, \
+         running_workspace(command, environment, cwd) as port:
         private_file = Path(private) / 'canary.json'
         private_file.write_text('synthetic-private-file-canary', encoding='utf-8')
         private_path = '/' + private_file.relative_to(root).as_posix()
         cases = [('/', 'GET', 307), ('/web/index.html', 'HEAD', 200),
-                 ('/web/control.html', 'GET', 200), ('/web/app.js?v=1', 'GET', 200),
+                 ('/web/control.html', 'GET', 200), ('/web/assets/workspace.js?v=1', 'GET', 200),
                  (private_path, 'GET', 404), (private_path, 'HEAD', 404),
                  ('/examples/', 'GET', 404), ('/web/%2e%2e/README.md', 'GET', 404),
-                 ('/web/../web/app.js', 'GET', 404), ('/api/v1/control-snapshot', 'HEAD', 404)]
+                 ('/web/../web/assets/workspace.js', 'GET', 404), ('/api/v1/control-snapshot', 'HEAD', 404)]
         for path, method, expected in cases:
-            status, headers, body = request(command, environment, Path(cwd), method, path)
+            status, headers, body = workspace_response(port, method, path)
             if (status != expected or headers.get('Cache-Control') != 'no-store'
                     or headers.get('X-Content-Type-Options') != 'nosniff'
                     or b'synthetic-private-file-canary' in body):

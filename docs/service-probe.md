@@ -59,7 +59,7 @@ prevents either from making a late response count as ready.
 ## Fixed contract
 
 The command first reads `GET /healthz`, then `GET /readyz`. Its JSON output is
-defined by [`schemas/service-probe-0.1.0.schema.json`](../schemas/service-probe-0.1.0.schema.json):
+defined by [`schemas/service-probe-0.1.0.schema.json`](reference.md#standalone-json-schemas "service-probe-0.1.0.schema.json"):
 
 ```json
 {
@@ -70,7 +70,8 @@ defined by [`schemas/service-probe-0.1.0.schema.json`](../schemas/service-probe-
 }
 ```
 
-`status` is `ready` only when both fixed payloads return HTTP 200. It is
+`status` is `ready` when both endpoints return HTTP 200 and match their published response types.
+The readiness payload accepts `sqlite` and `postgres` storage. The probe reports
 `not_ready` when health is valid and readiness returns the service's exact
 HTTP 503 `{"service":"skill2workflow","status":"not_ready"}` payload. Any
 network failure, redirect, unsafe response headers, invalid or duplicate-field
@@ -106,6 +107,6 @@ PYTHONWARNINGS=ignore::ResourceWarning PYTHONPATH=src python3 -m unittest \
   tests.test_service_client.ServiceClientTests.test_service_probe_distinguishes_not_ready_from_unavailable \
   tests.test_service_client.ServiceClientTests.test_service_wait_shares_real_transport_budget_and_does_not_contact_after_expiry \
   tests.test_service_client.ServiceClientTests.test_service_wait_refuses_late_ready_and_retains_the_last_complete_probe \
-  tests.test_cli.CliTests.test_service_probe_command_prints_contract_and_maps_ready_exit_code \
+  tests.test_cli.CliTests.test_service_probe_and_wait_return_status_and_options \
   -v
 ```

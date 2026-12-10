@@ -6,10 +6,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import socket
 import stat
-import subprocess
 import sys
 from pathlib import Path
 
@@ -21,6 +19,8 @@ if str(SRC_ROOT) not in sys.path:
 from skill2workflow.service_bootstrap import initialize_service_workspace
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.skill2workflow_testing.service import SmokeCLI, available_port
+from scripts.workspace_smoke import command_environment
 from scripts.skill2workflow_testing._smoke_workspace import run_smoke_workspace_cli
 
 
@@ -38,8 +38,9 @@ def main(argv=None) -> int:
 
 
 def _run_in_workspace(work_dir: Path) -> dict:
-    repo_root = REPO_ROOT
-    port = _available_port()
+    command, environment = command_environment()
+    cli = SmokeCLI(command, REPO_ROOT, environment)
+    port = available_port()
     workspace = work_dir / "runtime"
     initialized = initialize_service_workspace(workspace, port=port)
     config_file = Path(initialized["config_file"])
@@ -48,18 +49,18 @@ def _run_in_workspace(work_dir: Path) -> dict:
     token_value = token_file.read_text(encoding="utf-8").strip()
     before = _snapshot(workspace)
 
-    ready_process, ready = _run_doctor(repo_root, config_file)
+    ready_process, ready = _run_doctor(cli, config_file)
     after_ready = _snapshot(workspace)
 
     credential_dir.chmod(0o755)
-    permission_process, unsafe_permissions = _run_doctor(repo_root, config_file)
+    permission_process, unsafe_permissions = _run_doctor(cli, config_file)
     credential_dir.chmod(0o700)
 
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.bind(("127.0.0.1", port))
     listener.listen(1)
     try:
-        busy_process, busy = _run_doctor(repo_root, config_file)
+        busy_process, busy = _run_doctor(cli, config_file)
     finally:
         listener.close()
 
@@ -102,24 +103,8 @@ def _run_in_workspace(work_dir: Path) -> dict:
     }
 
 
-def _run_doctor(repo_root: Path, config_file: Path):
-    environment = dict(os.environ)
-    environment["PYTHONPATH"] = str(repo_root / "src")
-    process = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "skill2workflow.cli",
-            "service-doctor",
-            "--config",
-            str(config_file),
-        ],
-        cwd=repo_root,
-        env=environment,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
+def _run_doctor(cli: SmokeCLI, config_file: Path):
+    process = cli.run("service-doctor", "--config", config_file)
     if process.stderr:
         raise RuntimeError("service Doctor wrote unexpected stderr")
     return process, json.loads(process.stdout)
@@ -142,15 +127,6 @@ def _snapshot(root: Path):
             )
         )
     return result
-
-
-def _available_port() -> int:
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        listener.bind(("127.0.0.1", 0))
-        return int(listener.getsockname()[1])
-    finally:
-        listener.close()
 
 
 if __name__ == "__main__":

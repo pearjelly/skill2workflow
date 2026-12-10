@@ -1,8 +1,8 @@
 # State Upgrade And Migration
 
-Loop 45 adds an explicit upgrade boundary for the self-hosted SQLite runtime. Fresh state carries the owner-only `state-layout.json` marker defined by `skill2workflow-state-layout-marker-0.1.0`; the current layout is `skill2workflow-sqlite-layout-0.1.0`. Its `service_initialized` lifecycle flag distinguishes a first initialization that may safely create missing components from a previously complete service state where any missing database is treated as corruption. State created before this marker is treated as `skill2workflow-sqlite-layout-legacy-unversioned` when the released `v0.1.0` control and run databases, any later scheduler database, and referenced workflow artifacts pass structural and integrity validation.
+New SQLite workspaces store workflow revisions, run checkpoints, audit events, trigger receipts, and schedules in `state.sqlite3`. The owner-only `state-layout.json` marker identifies this layout as `skill2workflow-sqlite-layout-0.2.0`. Its `service_initialized` flag records that service initialization finished.
 
-The supported upgrade is offline and copy-on-write. It never edits the source state directory in place.
+The offline upgrade accepts the versioned three-database `0.1.0` layout and the older unversioned layout. It publishes a separate current-layout workspace and keeps a verified backup in the original layout.
 
 ## Preflight
 
@@ -21,8 +21,7 @@ symbolic-link or replacement races, and limits the marker to 16 KiB before
 UTF-8/JSON decoding. It also checks required SQLite `integrity_check` results,
 exact required columns, immutable workflow references and checksums, and the
 absence of an active scheduler lease when that database exists. It reports
-`upgrade_required` for a valid unversioned legacy state and `current` for the
-supported marked layout. Missing control/run state, overexposed-marker,
+`upgrade_required` for a valid split or unversioned state and `current` for unified state. Missing control/run state, overexposed-marker,
 corrupt, oversized, replaced, or future layout state fails closed.
 
 ## Upgrade
@@ -40,8 +39,14 @@ The command first creates and verifies an owner-only pre-upgrade backup. For
 released `v0.1.0` SQLite state that predates durable recurring scheduling, the
 backup records `scheduler_database_synthesized: true` and adds an empty
 scheduler database to the snapshot without changing the source. The command
-then restores the snapshot into private staging, writes the current marker,
-and verifies the upgraded copy through a second temporary backup.
+then restores the snapshot into private staging and upgrades its derived indexes. It copies the tables into the shipped schema in one transaction, preserves sequence values, checks foreign keys, and verifies the resulting workspace through a second backup. Service leases are cleared in snapshots.
+
+The upgrade also reads one-shot schedule definitions from `schedules/*.json` and the optional
+`connectors.json` inventory under the same offline database locks. It validates these documents and
+copies their original bytes into owner-only files in the upgraded directory. For a one-shot
+schedule linked to a regular file, the upgrade copies the target content into a new regular
+file. Later dispatches update that new file and leave the old target untouched. The independently
+verifiable `skill2workflow-state-backup-0.1.0` manifest covers databases, the layout marker and registered workflow artifacts.
 
 Only then does it publish the new state with one atomic rename that cannot
 replace an existing destination. If another process creates the destination
@@ -50,8 +55,6 @@ does not publish upgraded state, preserves the source byte-for-byte, and
 retains any successfully created pre-upgrade backup. Both output paths need
 the same local filesystem support as
 [backup and restore](backup-restore.md#create-and-verify).
-
-The initial migration only converts the known legacy-unversioned form to the current explicit layout identity. It does not rewrite Workflow DSL, run context, audit records, recurring definitions, dispatch records, or immutable workflow artifacts.
 
 ## Cutover
 
@@ -70,7 +73,7 @@ Rollback is a directory and binary switch, not a reverse migration:
 
 1. Stop the new service.
 2. Preserve the failed new directory for investigation.
-3. Start the old binary against the untouched old state directory, or restore the verified pre-upgrade backup and use the old binary.
+3. Start the old binary against the untouched old state directory. If restoring the verified pre-upgrade backup into a fresh directory instead, also restore any one-shot schedule documents and connector inventory from the retained offline source before starting the old binary.
 4. Confirm readiness and perform the same canary checks before returning traffic.
 
 Writes accepted after cutover exist only in the new state. Rolling back to the old directory loses those post-cutover writes unless an operator reconciles them separately. For that reason, keep the validation window short and control ingress during cutover.
@@ -95,3 +98,16 @@ and refuse a second concurrent invocation there.
 ## Deferred Boundaries
 
 Loop 45 does not provide online schema migration, in-place upgrades, automatic service orchestration, downgrade conversion, post-cutover data reconciliation, cross-filesystem atomic rename, multi-node coordination, arbitrary historical layout support, or application-version package management. Bounded telemetry is documented in [`observability.md`](observability.md), and offline terminal-data disposal in [`data-retention.md`](data-retention.md); broader fault injection and sustained operating evidence remain separate Production Baseline work.
+
+## JSON interchange
+
+Stop the service and mutating CLI processes before running either command.
+Export a unified SQLite workspace or import a historical directory with
+`runs/*.json`, `workflows/index.json`, one-shot schedules and its JSONL audit log.
+
+```bash
+skill2workflow state export-json --state-dir /var/lib/skill2workflow --output-dir /private/export
+skill2workflow state import-json --state-dir /private/export --output-dir /var/lib/skill2workflow-restored
+```
+
+The owner-only export contains workflow documents, run inputs and outputs, relational rows, audit history and receipts in a checksummed JSON-lines file. Local schedules and the connector inventory come from the same sealed offline snapshot as the database. Export requires regular schedule files. The [offline backup with workspace files](backup-restore.md#offline-backup-with-workspace-files) can also materialize a schedule link to a regular file. Protect the export like the source database. Import verifies the checksum, foreign keys, workflow artifacts and audit chain before publishing a fresh directory. Historical JSON audit records receive an integrity chain during import.

@@ -15,7 +15,7 @@ from .connectors import ConnectorRuntime
 from .control_plane import LocalControlPlane, _current_waiting_sequence
 from .example_skills import read_example_skill
 from .parser import parse_skill_text
-from .retry_policy import effective_retry_policy
+from .review_ir import NodeReview
 
 
 _STAGES = ("prepare", "commit")
@@ -37,11 +37,10 @@ def _bound_plan(name, origin, steps, *, retry_policies=None):
                 or nodes.get(current.get("on_failure"), {}).get("type") != "failure"):
             raise ValueError(invalid)
         if path:
-            binding = current["connector"]
-            request = binding.get("request") or {}
-            policy = effective_retry_policy(current.get("retry"), workflow.get("policies"))
+            review = NodeReview(current, workflow.get("policies"))
+            request, policy = review.request, review.retry()
             expected = (retry_policies or {}).get(path, {"max_attempts": 0})
-            if (binding["id"] != kind or request.get("method", "GET") != ("POST" if kind == "http" else "GET")
+            if (review.connector_id != kind or request.get("method", "GET") != ("POST" if kind == "http" else "GET")
                     or any(policy[key] != value for key, value in expected.items())
                     or request.get("url") != _PLACEHOLDER + path or request.get("allowed_origins") != [_PLACEHOLDER]):
                 raise ValueError(invalid)

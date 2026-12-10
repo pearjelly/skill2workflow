@@ -5,18 +5,15 @@ from __future__ import annotations
 import copy
 import http.client
 import json
-import socket
-import urllib.error
 import urllib.request
-from contextlib import closing
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Tuple, Protocol, Iterable, cast
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from typing import Any, Callable, Dict, List, Optional, Tuple, Iterable, cast
+from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit, urlunsplit
 
-from ._array_index import bounded_array_index
+from .domain.pointers import MISSING as _MISSING, mapping_value as _json_pointer_get, tokens as _json_pointer_tokens
 from .credentials import CredentialResolutionError
-from .http_assertions import _request_target_is_wire_safe, evaluate_http_assertions, validate_http_assertion_binding
-from .agent_protocol import AGENT_PROTOCOL_VERSION, agent_node_errors, agent_request
+from .http_assertions import _wire_safe_http_target, evaluate_http_assertions, validate_http_assertion_binding
+from .agent_protocol import AGENT_PROTOCOL_VERSION, MCP_PROTOCOL, agent_node_errors, agent_request
 from .input_schema import InputSchemaValidationError, validate_trigger_input
 
 
@@ -25,16 +22,6 @@ ConnectorResult = Dict[str, Any]
 ExternalConnectorExecutor = Callable[..., ConnectorResult]
 ExternalConnectorPreflight = Callable[..., ConnectorResult]
 
-
-class HTTPHeaders(Protocol):
-    def items(self) -> Iterable[Tuple[str, str]]: ...
-
-
-class HTTPResponse(Protocol):
-    @property
-    def headers(self) -> HTTPHeaders: ...
-
-    def read(self, amount: int = -1) -> bytes: ...
 
 CONNECTOR_MANIFEST_VERSION = "skill2workflow-connector-0.1.0"
 CONNECTOR_EXECUTION_CONTRACT_VERSION = "skill2workflow-connector-execution-0.1.0"
@@ -57,7 +44,7 @@ MAX_EXTERNAL_METADATA_ENUM_VALUES = 32
 MAX_EXTERNAL_METADATA_NAME_BYTES = 128
 
 
-def _metadata_identifier(value: object) -> str:
+def metadata_identifier(value: object) -> str:
     """Return one bounded identifier suitable for a manifest metadata policy."""
 
     if not isinstance(value, str) or not value:
@@ -76,191 +63,125 @@ def _metadata_identifier(value: object) -> str:
     return value
 
 
-def _validate_durable_metadata_policy(value: object, label: str) -> List[str]:
-    """Validate an optional value-free metadata vocabulary in a manifest."""
+_METADATA_SECTIONS = {"string_enums": dict, "booleans": list, "lists": list}
 
+
+def _validate_durable_metadata_policy(value: object, label: str) -> List[str]:
     if value is None:
         return []
     if not isinstance(value, dict):
         return [f"{label} must be an object"]
-    allowed_sections = {"string_enums", "booleans", "lists"}
     errors = []
-    unknown_sections = [key for key in value if key not in allowed_sections]
-    if unknown_sections:
+    if value.keys() - _METADATA_SECTIONS.keys():
         errors.append(f"{label} contains unsupported sections")
-
-    string_enums = value.get("string_enums", {})
-    if not isinstance(string_enums, dict):
-        errors.append(f"{label}.string_enums must be an object")
-        string_enums = {}
-    if len(string_enums) > MAX_EXTERNAL_METADATA_FIELDS:
-        errors.append(
-            f"{label}.string_enums exceeds {MAX_EXTERNAL_METADATA_FIELDS} fields"
-        )
-    declared_names = set()
-    for name, choices in string_enums.items():
-        normalized_name = _metadata_identifier(name)
-        if not normalized_name:
-            errors.append(f"{label}.string_enums contains an invalid field name")
+    declared: set[str] = set()
+    for section, container in _METADATA_SECTIONS.items():
+        members = value.get(section, container())
+        path = f"{label}.{section}"
+        if not isinstance(members, container):
+            expected = "an object" if container is dict else "a list"
+            errors.append(f"{path} must be {expected}")
             continue
-        if normalized_name in declared_names:
-            errors.append(f"{label} contains duplicate field names")
-        declared_names.add(normalized_name)
-        if (
-            not isinstance(choices, list)
-            or not choices
-            or len(choices) > MAX_EXTERNAL_METADATA_ENUM_VALUES
-        ):
-            errors.append(
-                f"{label}.string_enums.{normalized_name} must contain 1-"
-                f"{MAX_EXTERNAL_METADATA_ENUM_VALUES} values"
-            )
-            continue
-        normalized_choices = []
-        for choice in choices:
-            normalized_choice = _metadata_identifier(choice)
-            if not normalized_choice:
-                errors.append(
-                    f"{label}.string_enums.{normalized_name} contains an invalid value"
-                )
+        if len(members) > MAX_EXTERNAL_METADATA_FIELDS:
+            errors.append(f"{path} exceeds {MAX_EXTERNAL_METADATA_FIELDS} fields")
+        for name in members:
+            if not metadata_identifier(name):
+                errors.append(f"{path} contains an invalid field name")
                 continue
-            if normalized_choice in normalized_choices:
-                errors.append(
-                    f"{label}.string_enums.{normalized_name} contains duplicate values"
-                )
-            normalized_choices.append(normalized_choice)
-
-    for section in ("booleans", "lists"):
-        names = value.get(section, [])
-        if not isinstance(names, list):
-            errors.append(f"{label}.{section} must be a list")
-            continue
-        if len(names) > MAX_EXTERNAL_METADATA_FIELDS:
-            errors.append(
-                f"{label}.{section} exceeds {MAX_EXTERNAL_METADATA_FIELDS} fields"
-            )
-        for name in names:
-            normalized_name = _metadata_identifier(name)
-            if not normalized_name:
-                errors.append(f"{label}.{section} contains an invalid field name")
-                continue
-            if normalized_name in declared_names:
+            if name in declared:
                 errors.append(f"{label} contains duplicate field names")
-            declared_names.add(normalized_name)
+            declared.add(name)
+            if container is dict:
+                choices = members[name]
+                if not isinstance(choices, list) or not 1 <= len(choices) <= MAX_EXTERNAL_METADATA_ENUM_VALUES:
+                    errors.append(f"{path}.{name} must contain 1-{MAX_EXTERNAL_METADATA_ENUM_VALUES} values")
+                    continue
+                seen = []
+                for choice in choices:
+                    if not metadata_identifier(choice):
+                        errors.append(f"{path}.{name} contains an invalid value")
+                    elif choice in seen:
+                        errors.append(f"{path}.{name} contains duplicate values")
+                    else:
+                        seen.append(choice)
     return errors
 
 
 def durable_metadata_policy(manifest: object) -> Dict[str, Any]:
-    """Return a normalized manifest-declared durable metadata policy.
-
-    Validation happens when a manifest is registered. This helper remains
-    defensive because manifests can also be inspected as plain dictionaries.
-    """
-
-    if not isinstance(manifest, dict):
-        return {}
-    audit_contract = manifest.get("audit_contract")
-    if not isinstance(audit_contract, dict):
-        return {}
-    value = audit_contract.get("durable_metadata")
+    """Project a possibly unvalidated manifest into the durable metadata vocabulary."""
+    audit = manifest.get("audit_contract") if isinstance(manifest, dict) else None
+    value = audit.get("durable_metadata") if isinstance(audit, dict) else None
     if not isinstance(value, dict):
         return {}
-    result: Dict[str, Any] = {
-        "string_enums": {},
-        "booleans": set(),
-        "lists": set(),
-    }
-    string_enums = value.get("string_enums", {})
-    if isinstance(string_enums, dict):
-        result["string_enums"] = {
-            str(name): frozenset(str(choice) for choice in choices)
-            for name, choices in string_enums.items()
-            if _metadata_identifier(name) and isinstance(choices, list)
-        }
-    for section in ("booleans", "lists"):
-        names = value.get(section, [])
-        if isinstance(names, list):
-            result[section] = {
-                str(name) for name in names if _metadata_identifier(name)
-            }
+    result: Dict[str, Any] = {}
+    for section, container in _METADATA_SECTIONS.items():
+        members = value.get(section)
+        members = members if isinstance(members, container) else container()
+        if container is dict:
+            result[section] = {str(name): frozenset(map(str, choices)) for name, choices in members.items()
+                               if metadata_identifier(name) and isinstance(choices, list)}
+        else:
+            result[section] = {str(name) for name in members if metadata_identifier(name)}
     return result
 
 
+def _builtin_manifest(identifier, name, description, node_type, *, schema, entrypoint,
+                      receives, returns, targets, events):
+    return {
+        "manifest_version": CONNECTOR_MANIFEST_VERSION,
+        "id": identifier,
+        "name": name,
+        "kind": identifier,
+        "status": "active",
+        "node_types": [node_type],
+        "description": description,
+        "config_schema": schema,
+        "execution_contract": {
+            "contract_version": CONNECTOR_EXECUTION_CONTRACT_VERSION,
+            "mode": "built_in",
+            "entrypoint": entrypoint,
+            "receives": receives,
+            "returns": returns,
+        },
+        "credential_contract": {
+            "supports_handles": bool(targets),
+            "targets": targets,
+            "resolved_value_policy": "never_in_workflow_run_state_or_audit",
+        },
+        "audit_contract": {"value_policy": "compact_no_payload_values", "events": events},
+    }
+
+
+_HTTP_REQUEST_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "method": {"type": "string"},
+        "url": {"type": "string"},
+        "headers": {"type": "object"},
+        "body": {},
+        "input_mapping": {"type": "array"},
+        "allowed_origins": {"type": "array", "maxItems": MAX_HTTP_ALLOWED_ORIGINS, "items": {"type": "string"}},
+        "timeout_ms": {"type": "integer"},
+        "response_mode": {"type": "string", "enum": list(HTTP_RESPONSE_MODES)},
+    },
+    "required": ["url"],
+}
+
 DEFAULT_CONNECTORS: List[Dict[str, Any]] = [
-    {
-        "manifest_version": CONNECTOR_MANIFEST_VERSION,
-        "id": "manual",
-        "name": "Manual Human Gate",
-        "kind": "manual",
-        "status": "active",
-        "node_types": ["human_gate"],
-        "description": "Built-in connector for local human approval and manual review gates.",
-        "config_schema": {"type": "object", "additionalProperties": True},
-        "execution_contract": {
-            "contract_version": CONNECTOR_EXECUTION_CONTRACT_VERSION,
-            "mode": "built_in",
-            "entrypoint": "human_gate_run_state",
-            "receives": ["node.connector", "run_state"],
-            "returns": ["run_event", "node_result"],
-        },
-        "credential_contract": {
-            "supports_handles": False,
-            "targets": [],
-            "resolved_value_policy": "never_in_workflow_run_state_or_audit",
-        },
-        "audit_contract": {
-            "value_policy": "compact_no_payload_values",
-            "events": ["human_gate_waiting", "human_gate_resumed"],
-        },
-    },
-    {
-        "manifest_version": CONNECTOR_MANIFEST_VERSION,
-        "id": "http",
-        "name": "HTTP Connector",
-        "kind": "http",
-        "status": "active",
-        "node_types": ["tool_call"],
-        "description": "Built-in connector for bounded HTTP requests from tool-call nodes.",
-        "config_schema": {
-            "type": "object",
-            "properties": {
-                "request": {
-                    "type": "object",
-                    "properties": {
-                        "method": {"type": "string"},
-                        "url": {"type": "string"},
-                        "headers": {"type": "object"},
-                        "body": {},
-                        "input_mapping": {"type": "array"},
-                        "allowed_origins": {
-                            "type": "array",
-                            "maxItems": MAX_HTTP_ALLOWED_ORIGINS,
-                            "items": {"type": "string"},
-                        },
-                        "timeout_ms": {"type": "integer"},
-                        "response_mode": {"type": "string", "enum": list(HTTP_RESPONSE_MODES)},
-                    },
-                    "required": ["url"],
-                }
-            },
-        },
-        "execution_contract": {
-            "contract_version": CONNECTOR_EXECUTION_CONTRACT_VERSION,
-            "mode": "built_in",
-            "entrypoint": "skill2workflow.connectors:execute_connector",
-            "receives": ["node.connector", "run_context", "credential_provider"],
-            "returns": ["status", "connector", "output", "error", "input_mapping"],
-        },
-        "credential_contract": {
-            "supports_handles": True,
-            "targets": ["header"],
-            "resolved_value_policy": "never_in_workflow_run_state_or_audit",
-        },
-        "audit_contract": {
-            "value_policy": "compact_no_payload_values",
-            "events": ["connector_started", "connector_completed", "connector_failed"],
-        },
-    },
+    _builtin_manifest(
+        "manual", "Manual Human Gate", "Built-in connector for local human approval and manual review gates.", "human_gate",
+        schema={"type": "object", "additionalProperties": True}, entrypoint="human_gate_run_state",
+        receives=["node.connector", "run_state"], returns=["run_event", "node_result"],
+        targets=[], events=["human_gate_waiting", "human_gate_resumed"],
+    ),
+    _builtin_manifest(
+        "http", "HTTP Connector", "Built-in connector for bounded HTTP requests from tool-call nodes.", "tool_call",
+        schema={"type": "object", "properties": {"request": _HTTP_REQUEST_SCHEMA}},
+        entrypoint="skill2workflow.connectors:execute_connector",
+        receives=["node.connector", "run_context", "credential_provider"],
+        returns=["status", "connector", "output", "error", "input_mapping"],
+        targets=["header"], events=["connector_started", "connector_completed", "connector_failed"],
+    ),
 ]
 
 _assert_manifest = copy.deepcopy(DEFAULT_CONNECTORS[1])
@@ -282,27 +203,14 @@ class ConnectorExecutionError(Exception):
     """Raised when a connector binding cannot be executed."""
 
     mapping_index: Optional[int] = None  # Only failures inside a single HTTP mapping have an ordinal.
+    origin_policy_status: str  # Set by destination checks for the credential-free preflight report.
 
+    def __init__(self, *args, mapping_issue="http_mapping_invalid"):
+        super().__init__(*args)
+        self.mapping_issue = mapping_issue
 
-
-
-class _HTTPRedirectRejected(Exception):
-    """Internal signal raised when an HTTP response attempts a redirect."""
-
-    def __init__(self, code: int):
-        self.code = code
-        super().__init__(f"HTTP redirect {code}")
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Reject all HTTP redirects before urllib can replay a request."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        try:
-            fp.close()
-        except (AttributeError, OSError):
-            pass
-        raise _HTTPRedirectRejected(int(code))
+class ConnectorCancelled(ConnectorExecutionError):
+    """The local transport abandoned an attempt before it observed an outcome."""
 
 
 @dataclass(frozen=True)
@@ -314,6 +222,11 @@ class ExternalConnector:
     preflight: Optional[ExternalConnectorPreflight] = None
 
 
+@dataclass(frozen=True, kw_only=True)
+class _RegisteredConnector(ExternalConnector):
+    durable_policy: Dict[str, Any]
+
+
 class ConnectorRuntime:
     """Execute built-in connectors plus explicitly registered external fixtures."""
 
@@ -321,12 +234,20 @@ class ConnectorRuntime:
         self,
         external_connectors: Optional[List[ExternalConnector]] = None,
         http_allowed_origins: object = None,
+        profiles=None,
     ):
         self.http_allowed_origins = normalize_http_allowed_origins(
             http_allowed_origins,
             label="connector runtime http_allowed_origins",
         )
-        self._external_connectors: Dict[str, ExternalConnector] = {}
+        self.profiles = {}
+        if profiles:
+            from .adapters.native import Profile
+            for name, profile in profiles.items():
+                if name in BUILTIN_CONNECTOR_IDS or not isinstance(name, str) or not name:
+                    raise ValueError("invalid native adapter name")
+                self.profiles[name] = Profile.model_validate(profile)
+        self._external_connectors: Dict[str, _RegisteredConnector] = {}
         for connector in external_connectors or []:
             self.register_external_connector(connector)
 
@@ -341,12 +262,13 @@ class ConnectorRuntime:
         if not isinstance(execution_contract, dict) or execution_contract.get("mode") != "external":
             raise ValueError("external connector manifest must use execution_contract.mode external")
         connector_id = str(connector.manifest.get("id") or "")
-        if connector_id in BUILTIN_CONNECTOR_IDS:
+        if connector_id in BUILTIN_CONNECTOR_IDS or connector_id in self.profiles:
             raise ValueError(f"external connector id conflicts with built-in connector: {connector_id}")
         if not callable(connector.executor):
             raise ValueError("external connector executor must be callable")
-        self._external_connectors[connector_id] = ExternalConnector(
-            manifest=copy.deepcopy(connector.manifest),
+        manifest = copy.deepcopy(connector.manifest)
+        self._external_connectors[connector_id] = _RegisteredConnector(
+            manifest=manifest, durable_policy=durable_metadata_policy(manifest),
             executor=connector.executor,
             preflight=connector.preflight,
         )
@@ -354,6 +276,16 @@ class ConnectorRuntime:
     def list_connectors(self) -> List[Dict[str, Any]]:
         """Return built-in manifests plus explicitly registered external manifests."""
         manifests = default_connectors()
+        for connector_id, profile in self.profiles.items():
+            # The operator profile contains infrastructure and credential handles.
+            # Discovery exposes only the public binding and result protocol.
+            manifest = copy.deepcopy(DEFAULT_CONNECTORS[1])
+            manifest.update(id=connector_id, name=connector_id, kind="agent", description="Configured structured-output adapter",
+                            config_schema={"type": "object", "properties": {"kind": {"const": "agent"}}})
+            manifest["credential_contract"]["targets"] = ["provider"] if profile.credential_handle else []
+            manifest["execution_contract"].update(entrypoint="skill2workflow.adapters.native:execute",
+                                                 protocol=AGENT_PROTOCOL_VERSION, returns=["status", "connector", "output", "usage"])
+            manifests.append(manifest)
         manifests.extend(copy.deepcopy(item.manifest) for item in self._external_connectors.values())
         return manifests
 
@@ -361,11 +293,11 @@ class ConnectorRuntime:
         """Return one registered external connector's safe metadata vocabulary."""
 
         connector = self._external_connectors.get(str(connector_id or ""))
-        if connector is None:
-            return {}
-        return durable_metadata_policy(connector.manifest)
+        return {key: fields.copy() for key, fields in connector.durable_policy.items()} if connector else {}
 
     def is_agent_connector(self, connector_id: object) -> bool:
+        if str(connector_id) in self.profiles:
+            return True
         connector = self._external_connectors.get(str(connector_id or ""))
         return bool(connector and connector.manifest.get("kind") == "agent"
                     and connector.manifest.get("execution_contract", {}).get("protocol") == AGENT_PROTOCOL_VERSION)
@@ -374,6 +306,13 @@ class ConnectorRuntime:
         """Execute a connector through the built-in path or an explicit external fixture."""
         binding = node.get("connector")
         ref = connector_ref(binding)
+        profile = self.profiles.get(ref["id"])
+        if (ref["kind"] == "agent" and isinstance(binding, dict) and binding.get("protocol") == MCP_PROTOCOL
+                and (profile is None or not profile.provider.startswith("mcp_"))):
+            raise ConnectorExecutionError("MCP tool requires a configured MCP profile")
+        if profile is not None:
+            from .adapters.native import execute
+            return execute(profile, node, credential_provider, context or {}, self.http_allowed_origins)
         if ref["id"] in self._external_connectors:
             if ref["kind"] == "agent" or self.is_agent_connector(ref["id"]):
                 if ref["kind"] != "agent" or not self.is_agent_connector(ref["id"]):
@@ -426,12 +365,9 @@ def validate_connector_manifest(manifest: object) -> List[str]:
     errors = []
     if manifest.get("manifest_version") != CONNECTOR_MANIFEST_VERSION:
         errors.append(f"manifest_version must be {CONNECTOR_MANIFEST_VERSION}")
-    if not str(manifest.get("id") or ""):
-        errors.append("id is required")
-    if not str(manifest.get("kind") or ""):
-        errors.append("kind is required")
-    if not str(manifest.get("status") or ""):
-        errors.append("status is required")
+    for field in ("id", "kind", "status"):
+        if not str(manifest.get(field) or ""):
+            errors.append(f"{field} is required")
 
     node_types = manifest.get("node_types")
     if not isinstance(node_types, list) or not node_types or not all(isinstance(item, str) and item for item in node_types):
@@ -449,12 +385,10 @@ def validate_connector_manifest(manifest: object) -> List[str]:
             errors.append("execution_contract.mode must be built_in or external")
         if not str(execution_contract.get("entrypoint") or ""):
             errors.append("execution_contract.entrypoint is required")
-        receives = execution_contract.get("receives")
-        if not isinstance(receives, list) or not receives:
-            errors.append("execution_contract.receives must be a non-empty list")
-        returns = execution_contract.get("returns")
-        if not isinstance(returns, list) or not returns:
-            errors.append("execution_contract.returns must be a non-empty list")
+        for field in ("receives", "returns"):
+            members = execution_contract.get(field)
+            if not isinstance(members, list) or not members:
+                errors.append(f"execution_contract.{field} must be a non-empty list")
 
     credential_contract = manifest.get("credential_contract")
     if not isinstance(credential_contract, dict):
@@ -679,81 +613,57 @@ def _execute_http_connector(
     method = str(request_spec.get("method") or "GET").upper()
     response_mode = _http_response_mode(request_spec.get("response_mode"))
     headers = _string_map(request_spec.get("headers"))
-    _validate_http_request_metadata(url, method, headers)
-    if not _request_target_is_wire_safe(url, include_query=False):
+    parsed = _validate_http_request_metadata(url, method, headers)
+    if not _wire_safe_http_target(url, parsed=parsed, include_query=False):
         raise ConnectorExecutionError("http connector request metadata is invalid")
     request_host = _validated_http_request_host(url)
-    url, body, mapping_summary = _mapped_http_request(request_spec, context)
-    _validate_http_request_metadata(url, method, headers)
-    if not _request_target_is_wire_safe(url):
+    mapped_url, body, mapping_summary = _mapped_http_request(request_spec, context, target=(url, parsed))
+    # Mapping preserves the admitted origin. Its query encoder enforces the final URL byte limit.
+    destination = _wire_safe_http_target(mapped_url, parsed=parsed if mapped_url == url else None)
+    if destination is None:
         raise ConnectorExecutionError("http connector request metadata is invalid")
     _validate_http_destination(
-        url,
-        service_allowed_origins,
-        label="service runtime.http_allowed_origins",
-        mismatch_error="http connector request URL is not in service http_allowed_origins",
+        mapped_url, request_spec.get("allowed_origins"), service_origins=service_allowed_origins, parsed=destination,
     )
-    _validate_http_destination(url, request_spec.get("allowed_origins"))
     data = _encode_http_request_body(body)
     _apply_http_credentials(binding.get("credentials", []), headers, credential_provider, request_host=request_host)
-    _validate_http_request_metadata(url, method, headers)
     if data is not None and not any(key.lower() == "content-type" for key in headers):
         headers["Content-Type"] = "application/json"
-    _validate_http_request_metadata(url, method, headers)
+    _validate_http_headers(headers)
     if _http_wire_header_error(headers, request_host) is not None:
         raise ConnectorExecutionError("http connector request metadata is invalid")
 
-    timeout_ms = request_spec.get("timeout_ms", 5000)
-    timeout = _timeout_seconds(timeout_ms)
+    status, response_headers, raw = _open_http_request(
+        method=method, url=mapped_url.partition("#")[0], headers=_http_wire_headers(headers), body=data,
+        timeout=_timeout_seconds(request_spec.get("timeout_ms", 5000)),
+    )
+    if status in (301, 302, 303, 307, 308) and any(name.lower() == "location" for name in response_headers):
+        raise ConnectorExecutionError("http connector redirects are disabled")
     try:
-        request = urllib.request.Request(url, data=data, headers=headers, method=method)
-    except (TypeError, ValueError, UnicodeError) as error:
-        raise ConnectorExecutionError("http connector request metadata is invalid") from error
-
-    try:
-        with _open_http_request(request, timeout=timeout) as response:
-            payload = _read_http_payload(response, "response")
-            return {
-                "status": "completed",
-                "connector": {"id": "http", "kind": "http"},
-                "output": _http_response_output(response, int(response.status), payload, response_mode),
-                "input_mapping": mapping_summary,
-            }
-    except _HTTPRedirectRejected as error:
-        raise ConnectorExecutionError("http connector redirects are disabled") from error
-    except urllib.error.HTTPError as error:
-        with closing(error):
-            payload = _read_http_payload(error, "response")
-            return {
-                "status": "failed",
-                "connector": {"id": "http", "kind": "http"},
-                "output": _http_response_output(error, int(error.code), payload, response_mode),
-                "error": f"HTTP {error.code}",
-                "input_mapping": mapping_summary,
-            }
-    except (TimeoutError, socket.timeout) as error:
-        # Do not persist provider/network exception text: it may contain the
-        # configured URL, proxy details, or other request-specific values.
-        raise ConnectorExecutionError("http connector timed out") from error
-    except urllib.error.URLError as error:
-        if isinstance(error.reason, (TimeoutError, socket.timeout)):
-            raise ConnectorExecutionError("http connector timed out") from error
-        raise ConnectorExecutionError("http connector request failed") from error
-    except (http.client.InvalidURL, UnicodeError):
-        # Transport and hostname encoding errors can contain request values.
-        raise ConnectorExecutionError("http connector request metadata is invalid") from None
-    except http.client.HTTPException:
-        # Protocol errors can contain provider-controlled response text.
-        raise ConnectorExecutionError("http connector request failed") from None
-    except OSError as error:
-        # Some transports surface a raw socket/SSL error instead of URLError.
-        raise ConnectorExecutionError("http connector request failed") from error
+        payload = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ConnectorExecutionError("http connector response body must be valid UTF-8") from None
+    if response_mode == "metadata":
+        output = {"status_code": status, "header_count": len(response_headers),
+                  "body_bytes": len(raw), "body_discarded": True}
+    else:
+        output = {"status_code": status, "headers": response_headers, "body": payload}
+    result = {"status": "failed" if status >= 300 else "completed",
+              "connector": {"id": "http", "kind": "http"}, "output": output}
+    if status >= 300:
+        result["error"] = f"HTTP {status}"
+    result["input_mapping"] = mapping_summary
+    return result
 
 
 def _encode_http_request_body(body: object) -> Optional[bytes]:
     """Use the existing outbound JSON representation and byte limit."""
     if body is None:
         return None
+    if isinstance(body, _EncodedHttpBody):
+        if body.payload is None:
+            raise ConnectorExecutionError("http connector request.body must be JSON serializable")
+        return body.payload
     try:
         data = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (TypeError, ValueError, OverflowError, RecursionError):
@@ -764,14 +674,21 @@ def _encode_http_request_body(body: object) -> Optional[bytes]:
     return data
 
 
-def _open_http_request(request: urllib.request.Request, timeout: float):
-    """Open one direct HTTP request without proxy or redirect replay."""
+def _open_http_request(*, method, url, headers, body, timeout):
+    """Send through the bounded pool and expose only value-free transport diagnostics."""
+    import httpx
+    from .adapters.http import request_bytes, ResponseTooLarge
 
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        _NoRedirectHandler(),
-    )
-    return opener.open(request, timeout=timeout)
+    try:
+        return request_bytes(method, url, headers, body, timeout, MAX_HTTP_PAYLOAD_BYTES)
+    except ResponseTooLarge:
+        raise ConnectorExecutionError(f"http connector response body exceeds {MAX_HTTP_PAYLOAD_BYTES} bytes") from None
+    except (TimeoutError, httpx.TimeoutException):
+        raise ConnectorExecutionError("http connector timed out") from None
+    except (httpx.InvalidURL, httpx.LocalProtocolError, UnicodeError):
+        raise ConnectorExecutionError("http connector request metadata is invalid") from None
+    except (httpx.HTTPError, OSError):
+        raise ConnectorExecutionError("http connector request failed") from None
 
 
 def _http_response_mode(value: object) -> str:
@@ -786,30 +703,43 @@ def _http_response_mode(value: object) -> str:
     )
 
 
-def _validate_http_request_metadata(url: str, method: str, headers: Dict[str, str]) -> None:
-    """Reject oversized or malformed request metadata before credential/network use."""
-
+def _validate_http_url(url: str) -> SplitResult:
     try:
         url_bytes = url.encode("utf-8")
     except UnicodeError as error:
         raise ConnectorExecutionError("http connector request.url is invalid") from error
     if len(url_bytes) > MAX_HTTP_URL_BYTES:
-        raise ConnectorExecutionError(
-            f"http connector request URL exceeds {MAX_HTTP_URL_BYTES} bytes"
-        )
+        raise _http_url_too_large()
     if any(character in url for character in "\r\n\x00"):
         raise ConnectorExecutionError("http connector request.url is invalid")
-    try:
-        parsed_url = urlsplit(url)
-        hostname = parsed_url.hostname
-        _ = parsed_url.port
-    except ValueError as error:
-        raise ConnectorExecutionError("http connector request.url is invalid") from error
-    if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc or not hostname:
-        raise ConnectorExecutionError("http connector request.url is invalid")
-    if parsed_url.username is not None or parsed_url.password is not None:
-        raise ConnectorExecutionError("http connector request.url must not contain userinfo")
+    parsed, _, _ = _http_authority(url, "http connector request.url")
+    return parsed
 
+
+def _http_authority(value, label, *, parsed=None, bound_origin=False):
+    try:
+        if parsed is None:
+            parsed = urlsplit(value)
+        if bound_origin and len(f"{parsed.scheme}://{parsed.netloc}".encode("utf-8")) > MAX_HTTP_ORIGIN_BYTES:
+            raise ConnectorExecutionError(f"{label} origin exceeds {MAX_HTTP_ORIGIN_BYTES} bytes")
+        hostname, port = parsed.hostname, parsed.port
+    except (UnicodeError, ValueError) as error:
+        raise ConnectorExecutionError(f"{label} is invalid") from error
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not hostname:
+        raise ConnectorExecutionError(f"{label} is invalid")
+    if parsed.username is not None or parsed.password is not None:
+        raise ConnectorExecutionError(f"{label} must not contain userinfo")
+    return parsed, hostname, port
+
+
+def _validate_http_request_metadata(url: str, method: str, headers: Dict[str, str]) -> SplitResult:
+    """Reject oversized or malformed request metadata before credential/network use."""
+    parsed = _validate_http_url(url)
+    _validate_http_method_headers(method, headers)
+    return parsed
+
+
+def _validate_http_method_headers(method: str, headers: Dict[str, str]) -> None:
     try:
         method_bytes = method.encode("ascii")
     except UnicodeEncodeError as error:
@@ -817,6 +747,10 @@ def _validate_http_request_metadata(url: str, method: str, headers: Dict[str, st
     if not method_bytes or len(method_bytes) > MAX_HTTP_METHOD_BYTES or not _is_http_token(method):
         raise ConnectorExecutionError("http connector request.method is invalid")
 
+    _validate_http_headers(headers)
+
+
+def _validate_http_headers(headers):
     if len(headers) > MAX_HTTP_HEADER_COUNT:
         raise ConnectorExecutionError(
             f"http connector request headers exceed {MAX_HTTP_HEADER_COUNT} entries"
@@ -840,98 +774,63 @@ def _is_http_token(value: str) -> bool:
     return all(33 <= ord(character) <= 126 and character not in separators for character in value)
 
 
+def _origin_entries(value, label):
+    if not isinstance(value, (list, tuple)) or not value:
+        raise ConnectorExecutionError(f"{label} must be a non-empty list")
+    if len(value) > MAX_HTTP_ALLOWED_ORIGINS:
+        raise ConnectorExecutionError(f"{label} exceeds {MAX_HTTP_ALLOWED_ORIGINS} entries")
+    return (_normalize_http_origin(origin, f"{label}[{index}]", require_origin=True)
+            for index, origin in enumerate(value))
+
+
 def normalize_http_allowed_origins(
-    value: object,
-    *,
-    label: str = "http allowed_origins",
+    value: object, *, label: str = "http allowed_origins",
 ) -> Optional[Tuple[str, ...]]:
-    """Validate and normalize a service-level exact-origin HTTP allowlist.
-
-    Service configuration is parsed before a connector executes, so malformed
-    policy values use ``ValueError`` at that boundary.  The returned tuple is
-    immutable and canonicalizes default ports, host casing, and IPv6 spelling.
-    """
-
+    """Read service configuration as unique, canonical origins."""
     if value is None:
         return None
-    if not isinstance(value, (list, tuple)) or not value:
-        raise ValueError(f"{label} must be a non-empty list")
-    if len(value) > MAX_HTTP_ALLOWED_ORIGINS:
-        raise ValueError(
-            f"{label} exceeds {MAX_HTTP_ALLOWED_ORIGINS} entries"
-        )
     normalized = []
-    for index, origin in enumerate(value):
-        if not isinstance(origin, str):
-            raise ValueError(f"{label}[{index}] must be an origin string")
-        try:
-            canonical = _normalize_http_origin(
-                origin,
-                f"{label}[{index}]",
-                require_origin=True,
-            )
-        except ConnectorExecutionError as error:
-            raise ValueError(str(error)) from error
-        if canonical in normalized:
-            raise ValueError(f"{label} must not contain duplicate origins")
-        normalized.append(canonical)
+    try:
+        for origin in _origin_entries(value, label):
+            if origin in normalized:
+                raise ValueError(f"{label} must not contain duplicate origins")
+            normalized.append(origin)
+    except ConnectorExecutionError as error:
+        raise ValueError(str(error)) from error
     return tuple(normalized)
 
 
-def _validate_http_destination(
-    url: str,
-    allowed_origins: object,
-    *,
-    label: str = "http connector request.allowed_origins",
-    mismatch_error: str = "http connector request URL is not in allowed_origins",
-) -> None:
-    """Enforce an optional exact-origin egress allowlist before credentials/network."""
-
-    if allowed_origins is None:
-        return
-    if not isinstance(allowed_origins, (list, tuple)) or not allowed_origins:
-        raise ConnectorExecutionError(
-            f"{label} must be a non-empty list"
-        )
-    if len(allowed_origins) > MAX_HTTP_ALLOWED_ORIGINS:
-        raise ConnectorExecutionError(
-            f"{label} exceeds {MAX_HTTP_ALLOWED_ORIGINS} entries"
-        )
-    request_origin = _normalize_http_origin(url, "http connector request.url")
-    normalized = []
-    for index, origin in enumerate(allowed_origins):
-        if not isinstance(origin, str):
-            raise ConnectorExecutionError(
-                f"{label}[{index}] must be an origin string"
-            )
-        normalized.append(
-            _normalize_http_origin(
-                origin,
-                f"{label}[{index}]",
-                require_origin=True,
-            )
-        )
-    if request_origin not in normalized:
-        raise ConnectorExecutionError(mismatch_error)
+def _validate_http_destination(url, allowed_origins, *, service_origins=None, parsed=None):
+    """Enforce service then workflow policy on the same immutable authority."""
+    origin = None
+    for entries, scope, label, mismatch in (
+        (service_origins, "service_origin_blocked", "service runtime.http_allowed_origins", "service http_allowed_origins"),
+        (allowed_origins, "workflow_origin_blocked", "http connector request.allowed_origins", "allowed_origins"),
+    ):
+        if entries is None:
+            continue
+        try:
+            # Validate list bounds before the request origin and each raw entry
+            # before testing membership, even when the first entry matches.
+            entries = _origin_entries(entries, label)
+            if origin is None:
+                origin = _normalize_http_origin(url, "http connector request.url", parsed=parsed)
+            if origin not in tuple(entries):
+                raise ConnectorExecutionError(f"http connector request URL is not in {mismatch}")
+        except ConnectorExecutionError as error:
+            error.origin_policy_status = scope
+            raise
 
 
-def _normalize_http_origin(value: str, label: str, require_origin: bool = False) -> str:
+def _normalize_http_origin(value: str, label: str, require_origin: bool = False, *, parsed=None) -> str:
+    if require_origin and not isinstance(value, str):
+        raise ConnectorExecutionError(f"{label} must be an origin string")
     try:
         if require_origin and len(value.encode("utf-8")) > MAX_HTTP_ORIGIN_BYTES:
             raise ConnectorExecutionError(f"{label} exceeds {MAX_HTTP_ORIGIN_BYTES} bytes")
-        parsed = urlsplit(value)
-        # A request's path and query are not part of its origin. The complete
-        # URL has its own runtime byte bound, before and after input mapping.
-        if not require_origin and len(f"{parsed.scheme}://{parsed.netloc}".encode("utf-8")) > MAX_HTTP_ORIGIN_BYTES:
-            raise ConnectorExecutionError(f"{label} origin exceeds {MAX_HTTP_ORIGIN_BYTES} bytes")
-        hostname = parsed.hostname
-        port = parsed.port
-    except (UnicodeError, ValueError) as error:
+    except UnicodeError as error:
         raise ConnectorExecutionError(f"{label} is invalid") from error
-    if parsed.scheme not in ("http", "https") or not parsed.netloc or not hostname:
-        raise ConnectorExecutionError(f"{label} is invalid")
-    if parsed.username is not None or parsed.password is not None:
-        raise ConnectorExecutionError(f"{label} must not contain userinfo")
+    parsed, hostname, port = _http_authority(value, label, parsed=parsed, bound_origin=not require_origin)
     if require_origin and (parsed.path not in ("", "/") or parsed.query or parsed.fragment):
         raise ConnectorExecutionError(f"{label} must not contain a path, query, or fragment")
     default_port = 80 if parsed.scheme == "http" else 443
@@ -940,55 +839,6 @@ def _normalize_http_origin(value: str, label: str, require_origin: bool = False)
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
     return f"{parsed.scheme}://{host}{port_suffix}"
-
-
-def _http_response_output(response: HTTPResponse, status_code: int, payload: str, mode: str) -> Dict[str, Any]:
-    """Return a full or metadata-only response projection."""
-
-    if mode == "metadata":
-        return {
-            "status_code": status_code,
-            "header_count": len(dict(response.headers.items())),
-            "body_bytes": len(payload.encode("utf-8")),
-            "body_discarded": True,
-        }
-    return {
-        "status_code": status_code,
-        "headers": dict(response.headers.items()),
-        "body": payload,
-    }
-
-
-def _read_http_payload(response: HTTPResponse, kind: str) -> str:
-    """Read one bounded UTF-8 HTTP payload without retaining an oversized body."""
-
-    try:
-        raw = bytearray()
-        while len(raw) < MAX_HTTP_PAYLOAD_BYTES + 1:
-            chunk = response.read(MAX_HTTP_PAYLOAD_BYTES + 1 - len(raw))
-            if not chunk:
-                break
-            if not isinstance(chunk, (bytes, bytearray)):
-                raise ConnectorExecutionError(
-                    f"http connector {kind} body could not be read"
-                )
-            raw.extend(chunk)
-    except ConnectorExecutionError:
-        raise
-    except Exception as error:
-        raise ConnectorExecutionError(
-            f"http connector {kind} body could not be read"
-        ) from error
-    if len(raw) > MAX_HTTP_PAYLOAD_BYTES:
-        raise ConnectorExecutionError(
-            f"http connector {kind} body exceeds {MAX_HTTP_PAYLOAD_BYTES} bytes"
-        )
-    try:
-        return bytes(raw).decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise ConnectorExecutionError(
-            f"http connector {kind} body must be valid UTF-8"
-        ) from error
 
 
 def _string_map(value: object) -> Dict[str, str]:
@@ -1013,7 +863,7 @@ def _apply_http_credentials(
         headers[name] = f"{prefix}{value}"
 
 
-def _mapped_http_request(request_spec: Dict[str, Any], context: object):
+def _mapped_http_request(request_spec: Dict[str, Any], context: object, *, check_only=False, target=None):
     input_mapping = request_spec.get("input_mapping", [])
     if input_mapping in (None, []):
         return str(request_spec.get("url") or ""), request_spec.get("body"), {}
@@ -1026,7 +876,8 @@ def _mapped_http_request(request_spec: Dict[str, Any], context: object):
     if body_mapped:
         if original_body is not None and not isinstance(original_body, dict):
             raise ConnectorExecutionError(
-                "http connector request.body must be an object when body input_mapping is used"
+                "http connector request.body must be an object when body input_mapping is used",
+                mapping_issue="http_body_parent_invalid",
             )
         # JSON documents have no shared container identities. Direct Python
         # callers can supply aliases/cycles or non-JSON objects; retain their
@@ -1039,14 +890,13 @@ def _mapped_http_request(request_spec: Dict[str, Any], context: object):
             body = copy.deepcopy(original_body) if original_body is not None else {}
 
     url = str(request_spec.get("url") or "")
-    query_parts = None
     query_url = None
+    mapped_query: dict[str, str] = {}
     if any(mapping["target_kind"] == "query" for mapping in mappings):
         try:
-            query_url = urlsplit(url)
+            query_url = target[1] if target is not None and url == target[0] else urlsplit(url)
         except ValueError as error:
             raise ConnectorExecutionError("http connector request.url is invalid") from error
-        query_parts = parse_qsl(query_url.query, keep_blank_values=True)
 
     mapped_keys = []
     for index, mapping in enumerate(mappings):
@@ -1054,18 +904,19 @@ def _mapped_http_request(request_spec: Dict[str, Any], context: object):
             value = _json_pointer_get(context_root, mapping["from"])
             if value is _MISSING:
                 if mapping["required"]:
-                    raise ConnectorExecutionError(f"required input mapping value missing: {mapping['from']}")
+                    raise ConnectorExecutionError(f"required input mapping value missing: {mapping['from']}",
+                                                  mapping_issue="required_mapping_input_missing")
                 continue
             if mapping["target_kind"] == "body":
                 if not use_overlay:
                     _json_pointer_set_body(body, mapping["to"], copy.deepcopy(value))
                 elif not overlay.set(_json_pointer_tokens(mapping["to"])[1:], value):
-                    raise ConnectorExecutionError(
-                        f"input mapping target parent is not an object: /body/{overlay.invalid_token}"
-                    )
+                    raise _http_body_parent_invalid(overlay.invalid_token)
             else:
                 query_value = _query_string_value(value)
-                query_parts = _replace_query_parameter(query_parts or [], mapping["query_key"], query_value)
+                key = mapping["query_key"]
+                mapped_query.pop(key, None)
+                mapped_query[key] = query_value
         except ConnectorExecutionError as error:
             error.mapping_index = index
             raise
@@ -1073,26 +924,35 @@ def _mapped_http_request(request_spec: Dict[str, Any], context: object):
 
     mapped_keys = sorted({key for key in mapped_keys if key})
     if query_url is not None:
-        url = _bounded_query_url(query_url, query_parts or [])
+        # Keep the original order and duplicate values of untouched parameters.
+        query_parts = [(key, value) for key, value in parse_qsl(query_url.query, keep_blank_values=True)
+                       if key not in mapped_query]
+        query_parts.extend(mapped_query.items())
+        url = _bounded_query_url(query_url, query_parts)
     if body_mapped and use_overlay:
-        # Count the final body before copying repeated mapped values. A small
-        # input may otherwise expand into an arbitrarily large in-memory body
-        # long before the existing HTTP payload limit is checked.
-        try:
-            body_bytes = 0
-            for chunk in _body_overlay_json_chunks(overlay):
-                body_bytes += len(chunk.encode("utf-8"))
-                if body_bytes > MAX_HTTP_PAYLOAD_BYTES:
-                    raise _HttpRequestBodyTooLarge()
-        except (TypeError, ValueError, OverflowError, RecursionError, UnicodeError) as error:
-            raise ConnectorExecutionError("http connector request.body must be JSON serializable") from error
-        body = _materialize_body_overlay(overlay)
+        body = _encode_body_overlay(overlay, check_only=check_only)
     elif not body_mapped:
-        body = copy.deepcopy(original_body)
+        body = None if check_only else copy.deepcopy(original_body)
     return url, body, {
         "status": "applied" if mapped_keys else "skipped",
         "input_keys": mapped_keys,
     }
+
+
+def http_mapping_issues(mapping):
+    """Yield all field errors in DSL order. Connector dispatch reports the first."""
+    if not isinstance(mapping, dict):
+        yield "input_mapping_invalid", "", "must be an object"
+        return
+    source, target = mapping.get("from"), mapping.get("to")
+    if not isinstance(source, str) or not source.startswith("/input/") or source == "/input/":
+        yield "input_mapping_source_invalid", "from", "must start with /input/"
+    body = isinstance(target, str) and target.startswith("/body/") and target != "/body/"
+    query = isinstance(target, str) and target.startswith("/query/") and target != "/query/" and target.count("/") == 2
+    if not (body or query):
+        yield "input_mapping_target_invalid", "to", "must start with /body/ or be /query/<name>"
+    if not isinstance(mapping.get("required", True), bool):
+        yield "input_mapping_required_invalid", "required", "must be a boolean"
 
 
 def _normalize_input_mapping(input_mapping: object) -> List[Dict[str, Any]]:
@@ -1100,39 +960,19 @@ def _normalize_input_mapping(input_mapping: object) -> List[Dict[str, Any]]:
         raise ConnectorExecutionError("connector.request.input_mapping must be a list")
     normalized = []
     for index, mapping in enumerate(input_mapping):
-        if not isinstance(mapping, dict):
-            raise ConnectorExecutionError(f"connector.request.input_mapping[{index}] must be an object")
-        source = str(mapping.get("from") or "")
-        target = str(mapping.get("to") or "")
-        if source == "/input/" or not source.startswith("/input/"):
-            raise ConnectorExecutionError(f"connector.request.input_mapping[{index}].from must start with /input/")
-        if target.startswith("/body/") and target != "/body/":
-            target_kind = "body"
-            query_key = ""
-        elif target.startswith("/query/"):
-            query_tokens = _json_pointer_tokens(target)
-            if len(query_tokens) != 2 or not query_tokens[1]:
-                raise ConnectorExecutionError(
-                    f"connector.request.input_mapping[{index}].to must be /query/<name>"
-                )
-            target_kind = "query"
-            query_key = query_tokens[1]
-        else:
-            raise ConnectorExecutionError(
-                f"connector.request.input_mapping[{index}].to must start with /body/ or /query/"
-            )
-        required = mapping.get("required", True)
-        if not isinstance(required, bool):
-            raise ConnectorExecutionError(f"connector.request.input_mapping[{index}].required must be a boolean")
-        normalized.append(
-            {
-                "from": source,
-                "to": target,
-                "required": required,
-                "target_kind": target_kind,
-                "query_key": query_key,
-            }
-        )
+        issue = next(http_mapping_issues(mapping), None)
+        if issue:
+            _, field, reason = issue
+            if field == "to":
+                reason = ("must be /query/<name>" if str(mapping.get("to")).startswith("/query/")
+                          else "must start with /body/ or /query/")
+            location = f"connector.request.input_mapping[{index}]" + ("." + field if field else "")
+            raise ConnectorExecutionError(f"{location} {reason}")
+        target = mapping["to"]
+        query = target.startswith("/query/")
+        normalized.append({"from": mapping["from"], "to": target, "required": mapping.get("required", True),
+                           "target_kind": "query" if query else "body",
+                           "query_key": _json_pointer_tokens(target)[1] if query else ""})
     return normalized
 
 
@@ -1151,29 +991,14 @@ def _query_string_value(value: object) -> str:
         if encoded is not None:
             return encoded
     raise ConnectorExecutionError(
-        "http connector query input mapping value must be a string, number, or boolean"
+        "http connector query input mapping value must be a string, number, or boolean",
+        mapping_issue="http_query_value_invalid",
     )
 
 
-_MISSING = object()
-
-
-def _json_pointer_get(root: object, pointer: str):
-    current = root
-    for token in _json_pointer_tokens(pointer):
-        if isinstance(current, dict):
-            if token not in current:
-                return _MISSING
-            current = current[token]
-            continue
-        if isinstance(current, list):
-            index = bounded_array_index(token, len(current))
-            if index is None:
-                return _MISSING
-            current = current[index]
-            continue
-        return _MISSING
-    return current
+def _http_body_parent_invalid(token):
+    return ConnectorExecutionError(f"input mapping target parent is not an object: /body/{token}",
+                                   mapping_issue="http_body_parent_invalid")
 
 
 def _json_pointer_set_body(body: Dict[str, Any], pointer: str, value: object) -> None:
@@ -1187,13 +1012,9 @@ def _json_pointer_set_body(body: Dict[str, Any], pointer: str, value: object) ->
             existing = {}
             current[token] = existing
         if not isinstance(existing, dict):
-            raise ConnectorExecutionError(f"input mapping target parent is not an object: /body/{token}")
+            raise _http_body_parent_invalid(token)
         current = existing
     current[tokens[-1]] = value
-
-
-def _json_pointer_tokens(pointer: str) -> List[str]:
-    return [part.replace("~1", "/").replace("~0", "~") for part in pointer.split("/")[1:]]
 
 
 def _input_key(source: str) -> str:
@@ -1211,9 +1032,13 @@ def _timeout_seconds(value: object) -> float:
 
 class _HttpRequestBodyTooLarge(ConnectorExecutionError):
     def __init__(self):
-        super().__init__(f"http connector request body exceeds {MAX_HTTP_PAYLOAD_BYTES} bytes")
+        super().__init__(f"http connector request body exceeds {MAX_HTTP_PAYLOAD_BYTES} bytes",
+                         mapping_issue="http_body_too_large")
 
 
+def _http_url_too_large():
+    return ConnectorExecutionError(f"http connector request URL exceeds {MAX_HTTP_URL_BYTES} bytes",
+                                   mapping_issue="http_url_too_large")
 
 
 def _validated_http_request_host(url: str) -> str:
@@ -1232,23 +1057,26 @@ def _validated_http_request_host(url: str) -> str:
     return authority
 
 
+def _http_wire_headers(headers):
+    # A later spelling of the same header wins. Preserve explicit close semantics.
+    effective = {name.title(): value for name, value in headers.items()}
+    if "Connection" in effective:
+        effective["Connection"] = "close"
+    return effective
+
+
 def _http_wire_header_error(
     headers: Dict[str, str], request_host: str, pending_names: Iterable[str] = (),
 ) -> Optional[str]:
     """Return the failing field, deferring values supplied by unresolved handles."""
     pending = dict.fromkeys(pending_names)
     projected = {**headers, **pending} if pending else headers
-    # Credential writes replace exact keys first. urllib.Request then folds
-    # each name in order; a later differently cased key can still win.
-    effective = {name.capitalize(): value for name, value in projected.items()}
-    # The direct urllib handler inserts Host if absent, and always replaces
-    # Connection with a fixed ASCII value.
+    effective = _http_wire_headers(projected)
     if "Host" not in effective:
         try:
             request_host.encode("latin-1")
         except UnicodeEncodeError:
             return "url"
-    effective.pop("Connection", None)
     try:
         for value in effective.values():
             if value is not None:
@@ -1267,14 +1095,14 @@ def _bounded_query_url(parsed, parts):
         # Percent encoding never produces fewer bytes than source characters.
         # This avoids encoding a single arbitrarily large mapped value first.
         if len(key) > MAX_HTTP_URL_BYTES or len(value) > MAX_HTTP_URL_BYTES:
-            raise ConnectorExecutionError(f"http connector request URL exceeds {MAX_HTTP_URL_BYTES} bytes")
+            raise _http_url_too_large()
         try:
             encoded = urlencode([(key, value)], doseq=True)
         except UnicodeError:
             raise ConnectorExecutionError("http connector query input mapping must be valid UTF-8") from None
         size += len(encoded) + (1 if encoded_parts else 0)
         if size > MAX_HTTP_URL_BYTES:
-            raise ConnectorExecutionError(f"http connector request URL exceeds {MAX_HTTP_URL_BYTES} bytes")
+            raise _http_url_too_large()
         encoded_parts.append(encoded)
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, '&'.join(encoded_parts), parsed.fragment))
 
@@ -1301,7 +1129,7 @@ def _plain_unaliased_json_tree(value):
 
 
 class _BodyMappingOverlay:
-    """Copy-on-write view used to size a body before copying mapped values."""
+    """Copy-on-write view of a mapped request body."""
 
     def __init__(self, base):
         self.base = base
@@ -1334,8 +1162,8 @@ class _BodyMappingOverlay:
                 yield key, value
 
 
-def _body_overlay_json_chunks(overlay):
-    """Emit runtime-compatible JSON without materializing the mapped body."""
+def _body_overlay_json_chunks(overlay, *, allow_nan=False):
+    """Emit the same JSON as an ordinary request body."""
     stack = [[iter(overlay.items()), True]]
     yield '{'
     while stack:
@@ -1348,40 +1176,46 @@ def _body_overlay_json_chunks(overlay):
         if not stack[-1][1]:
             yield ', '
         stack[-1][1] = False
-        # json.dumps permits numeric, boolean and null keys by converting them
-        # to JSON strings. Keep direct Python connector calls compatible too.
-        yield (json.dumps(key, ensure_ascii=False) if isinstance(key, str)
-               else json.dumps({key: None}, ensure_ascii=False)[1:-7])
+        yield json.dumps(key, ensure_ascii=False)
         yield ': '
         if isinstance(value, _BodyMappingOverlay):
             yield '{'
             stack.append([iter(value.items()), True])
         else:
-            yield json.dumps(value, ensure_ascii=False)
+            yield json.dumps(value, ensure_ascii=False, allow_nan=allow_nan)
 
 
-def _materialize_body_overlay(overlay):
-    """Copy only final values after the bounded JSON size check succeeds."""
-    result: Dict[str, Any] = {}
-    stack = [(result, iter(overlay.items()))]
-    while stack:
-        target, items = stack[-1]
-        try:
-            key, value = next(items)
-        except StopIteration:
-            stack.pop()
-            continue
-        if isinstance(value, _BodyMappingOverlay):
-            child: Dict[str, Any] = {}
-            target[key] = child
-            stack.append((child, iter(value.items())))
-        else:
-            target[key] = copy.deepcopy(value)
-    return result
+@dataclass(frozen=True)
+class _EncodedHttpBody:
+    payload: Optional[bytes]
 
 
-def _replace_query_parameter(parts, key, value):
-    return [(name, existing) for name, existing in parts if name != key] + [(key, value)]
+def _encode_body_overlay(overlay, *, check_only):
+    try:
+        if not check_only:
+            try:
+                return _EncodedHttpBody(_bounded_overlay_bytes(overlay, keep=True))
+            except ValueError:
+                # Direct Python callers can supply nonfinite numbers. Size still
+                # precedes origin admission, while validity follows it.
+                pass
+        _bounded_overlay_bytes(overlay, keep=False)
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        raise ConnectorExecutionError("http connector request.body must be JSON serializable") from None
+    return None if check_only else _EncodedHttpBody(None)
+
+
+def _bounded_overlay_bytes(overlay, *, keep):
+    body = bytearray() if keep else None
+    total = 0
+    for chunk in _body_overlay_json_chunks(overlay, allow_nan=not keep):
+        data = chunk.encode("utf-8")
+        total += len(data)
+        if total > MAX_HTTP_PAYLOAD_BYTES:
+            raise _HttpRequestBodyTooLarge()
+        if body is not None:
+            body.extend(data)
+    return bytes(body) if body is not None else None
 
 
 def _normalize_http_credentials(credentials: object) -> List[Tuple[str, str, object]]:

@@ -219,14 +219,25 @@ configuration values. An older service that cannot confirm the mode is refused;
 the client never falls back to a workspace-only check. The option requires
 `--configured-instance`; both it and `--require-clean-run-audit` are read-only.
 
-The run-audit stage runs only after the protected operational report is ready
-and confirms the configured local workspace. It opens existing run and audit
-databases read-only and compares expected versus observed event counts in
-batches of up to 32 runs, up to 100 batches. It does not create state, acquire
-a lease, repair history, or use an unverified remote workspace. The local
-workspace identity is tied to the preceding check; an observed file replacement
-or run/audit commit during the scan invalidates its result. Scheduler lease
-renewals alone do not invalidate the two-database read.
+The run-audit stage requires a ready operational report for the configured
+workspace and storage backend. It compares run and audit event counts in up to
+100 batches of 32 runs. When a dispatch hold is required, the service must
+confirm the hold before the scan.
+
+SQLite reads the existing local run and audit databases. A file replacement or
+an observed run/audit commit invalidates the scan. Renewal of a lease in a
+separate scheduler database can proceed during the read.
+
+For PostgreSQL, the configured client uses a read-only transaction to hold a
+fresh advisory lock for the duration of the authenticated workspace request.
+The challenge and configured schema identity determine the lock key. On its
+own connection, the service checks the schema and verifies that the client's
+lock is visible in the same database. It calculates coverage in that same
+read-only, repeatable-read transaction. Concurrent commits appear on the next
+check. Connection aliases work when both sessions reach the same instance,
+database and namespace. A restart, failover or closed client transaction
+invalidates the proof. Older services must be upgraded before using required
+PostgreSQL audit coverage.
 
 JSON adds only `run_audit.status`, `checked_runs`, and `attention_runs`, with
 no IDs, paths, or continuation cursor. `clean` requires complete coverage and
@@ -238,21 +249,25 @@ passing report. Without the option, the command and report are unchanged.
 The same interruption behavior applies to `--require-recurring-dispatch-held`.
 
 The mode confirmation extends only the opt-in matched-workspace response to
-[`skill2workflow-workspace-readiness-0.2.0`](../schemas/workspace-readiness-0.2.0.schema.json).
+[`skill2workflow-workspace-readiness-0.2.0`](reference.md#standalone-json-schemas "workspace-readiness-0.2.0.schema.json").
 It retains the challenge, directory match and operational report, and adds the
 fixed loaded mode. Workspace-only requests retain their `0.1.0` response; the
-ordinary readiness GET is unchanged. Requests still fit the 256-byte bound
+ordinary readiness GET is unchanged. The opt-in PostgreSQL audit proof uses
+[workspace readiness 0.3.0](reference.md#standalone-json-schemas "workspace-readiness-0.3.0.schema.json")
+and includes the checked counts and loaded dispatch mode. Requests still fit the 256-byte bound
 and responses the 16 KiB bound. A successful observation does not freeze a
 process or its supervisor: recheck after every restart, and apply the hold to
 every standby. This check is for isolated recovery review, not a normal
 requirement for enabling production schedules.
 
-Keep traffic off on any refusal. For details or a workspace too large for
-the live check, use the [offline audit scan on a stopped copy](run-audit-consistency.md#scan-a-stopped-restored-copy)
-and retain its complete evidence before a separately reviewed cutover. Do
-not bypass a required policy, or infer that a provider action succeeded or
-should be replayed. The live scan is a point-in-time check, not a writer lock
-or a substitute for the [staged restore guard](backup-restore.md#require-a-clean-run-audit-before-publishing).
+Keep traffic off on any refusal. For a workspace larger than the live limit,
+investigate SQLite with the [offline audit scan on a stopped copy](run-audit-consistency.md#scan-a-stopped-restored-copy).
+For PostgreSQL, the [authenticated remote scan](api-reference.md#remote-audit-consistency--scan-a-bounded-range-automatically)
+can continue through additional pages. Keep the resulting evidence for a separately
+reviewed cutover. The required live check still reports `incomplete` above its limit.
+Its result describes a point in time. Confirm provider actions and replay decisions
+using separate evidence. For staged SQLite restores, use the
+[staged restore guard](backup-restore.md#require-a-clean-run-audit-before-publishing).
 
 ## 5. Review authenticated operational readiness
 

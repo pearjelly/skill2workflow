@@ -6,7 +6,7 @@ This repository is the `skill2workflow` open-source harness.
 
 - Product goal: compile standard Agent `SKILL.md` files into controlled, durable enterprise workflows.
 - Execution truth source: Workflow DSL, not the visual graph.
-- Current implementation language: Python 3.9 standard library for the bootstrap harness.
+- Current implementation language: Python 3.10+ with runtime dependencies locked in `requirements-runtime.txt`.
 - Long-term UI direction: LiteGraph-style visual editor, aligned with the approved spec.
 - Roadmap index: `ROADMAP.md`; approved product spec remains under `docs/superpowers/specs/`.
 - Contributor entry point: `CONTRIBUTING.md`.
@@ -29,6 +29,7 @@ This repository is the `skill2workflow` open-source harness.
 
 ## Local Commands
 
+- Checkout workspace assets: install the locked Python runtime dependencies and run `python3 scripts/workspace_assets.py` before the full test suite, `ui`, or a source package build. Pass `--offline` to use a populated npm cache.
 - Tests: `PYTHONPATH=src python3 -m unittest discover -s tests -v`
 - Compile: `PYTHONPATH=src python3 -m skill2workflow.cli compile examples/skills/approval-flow/SKILL.md -o /tmp/skill2workflow-workflow.json`
 - Structured validate: `PYTHONPATH=src python3 -m skill2workflow.cli validate /tmp/skill2workflow-workflow.json --format json`

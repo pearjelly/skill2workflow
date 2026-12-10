@@ -2,21 +2,18 @@
 
 import copy
 import json
-import threading
 import urllib.error
 import urllib.request
-from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from skill2workflow.cli import main
 from skill2workflow.compiler import validate_workflow_notices, validate_workflow_structured
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.preflight import build_workflow_preflight
-from skill2workflow.ui import serve_ui
+from tests.support.http import workspace_gateway
+from tests.support.cli import invoke_cli
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,7 +37,7 @@ MAIN_FIELDS = tuple(
         "entry_missing", "node_id_invalid", "node_type_invalid",
         "workflow_field_invalid", "workflow_field_invalid", "workflow_field_invalid",
         "connector_binding_invalid", "workflow_field_invalid", "workflow_field_invalid", "workflow_field_invalid",
-    ))
+    ), strict=False)
 )
 
 
@@ -147,20 +144,18 @@ class WorkflowStructureTests(TestCase):
                     source = Path(tmp) / "workflow.json"
                     original = json.dumps(workflow).encode("utf-8")
                     source.write_bytes(original)
-                    stdout, stderr = StringIO(), StringIO()
-                    with redirect_stdout(stdout), redirect_stderr(stderr):
-                        status = main(["validate", str(source), "--format", format_name])
+                    status, stdout, stderr = invoke_cli("validate", str(source), "--format", format_name)
                     self.assertEqual(status, 1)
                     if format_name == "json":
-                        self.assertEqual(json.loads(stdout.getvalue()), {
+                        self.assertEqual(json.loads(stdout), {
                             "valid": False, "schema_version": "0.1.0",
                             "errors": [finding(path, code, message)], "notices": validate_workflow_notices(workflow),
                         })
-                        self.assertEqual(stderr.getvalue(), "")
+                        self.assertEqual(stderr, "")
                     else:
-                        self.assertEqual(stdout.getvalue(), "")
-                        self.assertEqual(stderr.getvalue(), message + "\n")
-                    self.assertNotIn("private-graph-canary", stdout.getvalue() + stderr.getvalue())
+                        self.assertEqual(stdout, "")
+                        self.assertEqual(stderr, message + "\n")
+                    self.assertNotIn("private-graph-canary", stdout + stderr)
                     self.assertEqual(source.read_bytes(), original)
                     self.assertEqual(list(Path(tmp).iterdir()), [source])
 
@@ -197,21 +192,9 @@ class WorkflowStructureTests(TestCase):
         workflow = workflow_fixture()
         for path, _, _ in FIELDS:
             set_field(workflow, path, {"private-graph-canary": []})
-        observed, ready = {}, threading.Event()
-
-        def on_ready(server):
-            server.timeout = 3
-            observed["port"] = server.server_port
-            ready.set()
-
-        thread = threading.Thread(target=serve_ui, kwargs={
-            "host": "127.0.0.1", "port": 0, "once": True, "ready_callback": on_ready,
-        }, daemon=True)
-        thread.start()
-        try:
-            self.assertTrue(ready.wait(3), "local validation listener did not become ready")
+        with workspace_gateway() as port:
             request = urllib.request.Request(
-                "http://127.0.0.1:" + str(observed["port"]) + "/api/v1/workflow-validations",
+                "http://127.0.0.1:" + str(port) + "/api/v1/workflow-validations",
                 data=json.dumps({"workflow": workflow}).encode("utf-8"),
                 headers={"Content-Type": "application/json"}, method="POST",
             )
@@ -235,6 +218,3 @@ class WorkflowStructureTests(TestCase):
                 "valid": False, "error_count": len(expected), "errors": expected, "truncated": False,
             })
             self.assertNotIn(b"private-graph-canary", body)
-        finally:
-            thread.join(timeout=4)
-            self.assertFalse(thread.is_alive(), "local validation listener did not stop")

@@ -9,6 +9,7 @@ from unittest.mock import patch
 from skill2workflow.backup import create_state_backup, restore_state_backup
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.retention import apply_state_retention
+from skill2workflow.state_layout import runtime_database
 from skill2workflow.schedules import RecurringScheduleDispatcher, RecurringScheduleStore
 from skill2workflow.storage import SqliteControlStore
 from skill2workflow.service_client import ServiceActionError, fetch_recurring_dispatch_run_review
@@ -117,23 +118,26 @@ class RecurringDispatchRunRecoveryTests(TestCase):
                 self.assertEqual(_get_json(route, token='wrong')[0], 401)
                 with patch.object(LocalControlPlane, 'trigger_workflow', side_effect=AssertionError('write route')), \
                         patch.object(RecurringScheduleStore, 'get', side_effect=AssertionError('current definition')):
-                    for dispatch, run_id in zip(observed, (first_run, second_run)):
+                    for dispatch, run_id in zip(observed, (first_run, second_run), strict=True):
                         dispatch_id = dispatch['dispatch_id']
                         code, out, errors = _invoke(['service-recurring-dispatch-find-run', dispatch_id,
                             '--service-url', url, '--auth-token-file', str(config.auth_token_file)])
                         self.assertEqual((code, errors), (0, ''))
                         report = json.loads(out)
                         self.assertEqual(report['dispatch_id'], dispatch_id)
-                        self.assertEqual((report['run']['run_id'], report['run']['run_status']), (run_id, 'completed'))
+                        self.assertEqual((report['run']['run_id'], report['run']['run_status']),
+                                         (run_id, 'interrupted' if run_id == first_run else 'completed'))
                         for private in ('private-dispatch-input', 'new-value', 'fingerprint', AUTH_TOKEN):
                             self.assertNotIn(private, out)
                         code, text, errors = _invoke(['service-recurring-dispatch-find-run', dispatch_id,
                             '--service-url', url, '--auth-token-file', str(config.auth_token_file), '--format', 'text'])
                         self.assertEqual((code, errors), (0, ''))
-                        self.assertIn('Dispatch run found: completed', text)
+                        self.assertIn("Dispatch run found: " + report["run"]["run_status"], text)
                         self.assertIn('Dispatch: ' + dispatch_id, text)
                         self.assertIn('service-show ' + run_id, text)
-                        self.assertIn('Completion does not prove an external action succeeded.', text)
+                        explanation = ('The external outcome is unknown.' if run_id == first_run else
+                                       'Completion does not prove an external action succeeded.')
+                        self.assertIn(explanation, text)
                         self.assertIn('Finding a run does not resolve the dispatch.', text)
                         self.assertIn('This lookup did not write a review or start a run.', text)
                         for private in ('private-dispatch-input', 'new-value', 'fingerprint', AUTH_TOKEN, tmp):
@@ -168,7 +172,7 @@ class RecurringDispatchRunRecoveryTests(TestCase):
             self.assertEqual(result['deleted_terminal_dispatches'], 1)
             self.assertEqual(result['deleted_terminal_runs'], 0)
             self.assertIsNone(RecurringScheduleStore(retained).lookup_dispatch_trigger_binding(dispatch_id))
-            with closing(sqlite3.connect(retained / 'scheduler.sqlite3')) as connection:
+            with closing(sqlite3.connect(runtime_database(retained, 'scheduler.sqlite3'))) as connection:
                 self.assertEqual(connection.execute('select count(*) from dispatch_trigger_bindings').fetchone()[0], 0)
             self.assertEqual(store.lookup_dispatch_trigger_binding(dispatch_id), expected)
 

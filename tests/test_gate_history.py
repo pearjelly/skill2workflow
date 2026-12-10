@@ -39,8 +39,7 @@ class GateHistoryTests(TestCase):
             audit = control.list_audit_events(run_id=rid)
             with patch("skill2workflow.connectors._open_http_request", side_effect=AssertionError), \
                     patch("skill2workflow.cli._credential_provider", side_effect=AssertionError):
-                code, raw, err = _invoke(["show", rid, *data, "--list-gates"])
-                self.assertEqual((code, err), (0, ""))
+                raw = _invoke(["show", rid, *data, "--list-gates"]).checked_stdout(self)
                 page = json.loads(raw)
                 self.assertEqual((page["total_visits"], page["next_before_waiting_sequence"]), (2, None))
                 self.assertEqual([(r["waiting_event_sequence"], r["status"], r["decision_event_sequence"])
@@ -49,8 +48,7 @@ class GateHistoryTests(TestCase):
                     args = ["show", rid, *data, "--gate-trace", str(row["waiting_event_sequence"])]
                     trace = json.loads(_invoke(args)[1])
                     self.assertEqual((trace["gate_node"], trace["approved"]), (row["gate_node"], row["status"] == "approved"))
-                code, text, err = _invoke(["show", rid, *data, "--list-gates", "--format", "text"])
-                self.assertEqual((code, err), (0, ""))
+                text = _invoke(["show", rid, *data, "--list-gates", "--format", "text"]).checked_stdout(self)
                 self.assertIn(f"--gate-trace {first}", text)
                 self.assertIn(f"--gate-trace {second}", text)
                 self.assertNotIn("resume-published", text)
@@ -69,21 +67,18 @@ class GateHistoryTests(TestCase):
                 run = executor.run(_workflow(), context={"input": {"example": "private-input-canary"}})
                 args = ["show", run["run_id"], "--state-dir", directory, "--storage", backend, "--list-gates"]
                 for status in ("waiting", "stopped_without_decision"):
-                    code, raw, err = _invoke(args)
-                    self.assertEqual((code, err), (0, ""))
+                    raw = _invoke(args).checked_stdout(self)
                     row, = json.loads(raw)["visits"]
                     self.assertEqual((row["status"], row["decision_event_sequence"]), (status, None))
                     self.assertEqual(row["waiting_event_sequence"], len(run["events"]))
-                    code, text, err = _invoke([*args, "--format", "text"])
-                    self.assertEqual((code, err), (0, ""))
+                    text = _invoke([*args, "--format", "text"]).checked_stdout(self)
                     self.assertNotIn("private-input-canary", raw + text)
                     self.assertNotIn("--gate-trace ", text)
                     if status == "waiting":
                         executor.cancel(run["run_id"])
                 plain = executor.run(compile_ir_to_workflow(parse_skill_text(
                     "---\nname: no-gates\n---\n## Checklist\n1. Record the result\n")))
-                code, raw, err = _invoke(["show", plain["run_id"], *args[2:]])
-                self.assertEqual((code, err), (0, ""))
+                raw = _invoke(["show", plain["run_id"], *args[2:]]).checked_stdout(self)
                 self.assertEqual((json.loads(raw)["visits"], json.loads(raw)["total_visits"]), ([], 0))
 
     def test_paging_a_revisited_gate_never_coalesces_visits_or_shifts_after_append(self):

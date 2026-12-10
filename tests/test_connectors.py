@@ -1,16 +1,13 @@
 import json
-import http.client
-import importlib.util
+import httpx
 import os
 import random
-import threading
 import time
 import traceback
-import urllib.error
 from http.server import BaseHTTPRequestHandler
-from tests.http_fixtures import HTTPServer
-from io import BytesIO
-from pathlib import Path
+from tests.support.connector_runtime import load_echo_module, local_echo_binding
+from tests.support.http import ConnectorHandler, LoopbackServer, MalformedStatusHandler, send_json
+from tests.support.workflows import bearer_header
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -37,21 +34,42 @@ from skill2workflow.connectors import (
 from skill2workflow.credentials import StaticCredentialProvider
 
 
+UNUSED_URL = "http://127.0.0.1:1/not-called"
+
+
 class ConnectorTests(TestCase):
+    def assert_http_refused(self, node, diagnostic, **execution):
+        with patch("skill2workflow.connectors._open_http_request") as transport:
+            with self.assertRaisesRegex(ConnectorExecutionError, diagnostic) as refused:
+                execute_connector(node, **execution)
+        transport.assert_not_called()
+        return refused.exception
+
+    def assert_before_resolution(self, node, diagnostic, *, context=None, secret=None):
+        provider = Mock()
+        if secret is not None:
+            provider.resolve.return_value = secret
+        error = self.assert_http_refused(node, diagnostic, credential_provider=provider, context=context)
+        provider.resolve.assert_not_called()
+        return error
+
+    def check_request_metadata(self, cases):
+        for fields, diagnostic in cases:
+            with self.subTest(diagnostic=diagnostic):
+                binding = {"id": "http", "kind": "http", "request": {"url": UNUSED_URL, **fields}}
+                self.assert_http_refused({"id": "call_api", "type": "tool_call", "connector": binding}, diagnostic)
+
     def test_oversized_repeated_query_mappings_stop_before_full_url_encoding(self):
         from urllib.parse import urlencode as real_urlencode
         value = 'private-query-canary' + 'x' * 1000
         mappings = [{'from': '/input/v', 'to': '/query/k' + str(i)} for i in range(100)]
         node = _credential_http_node('http://127.0.0.1:9/path')
         node['connector']['request']['input_mapping'] = mappings
-        provider = Mock()
-        with patch('skill2workflow.connectors.urlencode', wraps=real_urlencode) as encoder, \
-                patch('skill2workflow.connectors._open_http_request') as transport:
-            with self.assertRaisesRegex(ConnectorExecutionError, 'http connector request URL exceeds') as error:
-                execute_connector(node, credential_provider=provider, context={'input': {'v': value}})
-            provider.resolve.assert_not_called()
-            transport.assert_not_called()
-            self.assertNotIn('private-query-canary', str(error.exception))
+        with patch('skill2workflow.connectors.urlencode', wraps=real_urlencode) as encoder:
+            error = self.assert_before_resolution(
+                node, 'http connector request URL exceeds',
+                context={'input': {'v': value}})
+            self.assertNotIn('private-query-canary', str(error))
         self.assertLess(sum(len(call.args[0]) for call in encoder.call_args_list), len(mappings))
 
     def test_query_mapping_url_limit_and_final_overwrite_match_runtime(self):
@@ -59,8 +77,7 @@ class ConnectorTests(TestCase):
         node = _http_node(base, input_mapping=[{'from': '/input/v', 'to': '/query/q'}])
         count = MAX_HTTP_URL_BYTES - len(base.encode('utf-8')) - len('?q=')
         for extra in (0, 1):
-            with self.subTest(extra=extra), patch('skill2workflow.connectors._open_http_request',
-                                                   return_value=_FakeHTTPResponse(200, b'{}')) as transport:
+            with self.subTest(extra=extra), _successful_transport() as transport:
                 if extra:
                     with self.assertRaisesRegex(ConnectorExecutionError, 'http connector request URL exceeds'):
                         execute_connector(node, context={'input': {'v': 'x' * (count + extra)}})
@@ -68,13 +85,13 @@ class ConnectorTests(TestCase):
                 else:
                     result = execute_connector(node, context={'input': {'v': 'x' * count}})
                     self.assertEqual(result['status'], 'completed')
-                    self.assertEqual(len(transport.call_args.args[0].full_url.encode('utf-8')), MAX_HTTP_URL_BYTES)
+                    self.assertEqual(len(transport.call_args.kwargs['url'].encode('utf-8')), MAX_HTTP_URL_BYTES)
         node['connector']['request']['input_mapping'] = [
             {'from': '/input/large', 'to': '/query/q'}, {'from': '/input/small', 'to': '/query/q'}]
-        with patch('skill2workflow.connectors._open_http_request', return_value=_FakeHTTPResponse(200, b'{}')) as transport:
+        with _successful_transport() as transport:
             result = execute_connector(node, context={'input': {'large': 'x' * 50000, 'small': 'ok'}})
         self.assertEqual(result['status'], 'completed')
-        self.assertEqual(transport.call_args.args[0].full_url, base + '?q=ok')
+        self.assertEqual(transport.call_args.kwargs['url'], base + '?q=ok')
 
     def test_bounded_query_encoding_matches_standard_library(self):
         from urllib.parse import urlencode, urlsplit, urlunsplit
@@ -94,16 +111,33 @@ class ConnectorTests(TestCase):
 
     def test_single_oversized_query_value_is_not_encoded(self):
         node = _http_node('http://127.0.0.1:9/', input_mapping=[{'from': '/input/v', 'to': '/query/q'}])
-        with patch('skill2workflow.connectors.urlencode') as encoder, \
-                patch('skill2workflow.connectors._open_http_request') as transport:
-            with self.assertRaisesRegex(ConnectorExecutionError, 'http connector request URL exceeds'):
-                execute_connector(node, context={'input': {'v': 'x' * (MAX_HTTP_URL_BYTES + 1)}})
+        with patch('skill2workflow.connectors.urlencode') as encoder:
+            self.assert_http_refused(
+                node, 'http connector request URL exceeds',
+                context={'input': {'v': 'x' * (MAX_HTTP_URL_BYTES + 1)}})
             encoder.assert_not_called()
-            transport.assert_not_called()
+
+    def assert_legacy_mapping(self, url, body, values, mappings):
+        import copy
+        from skill2workflow.connectors import _encode_http_request_body, _mapped_http_request, _json_pointer_set_body
+
+        request = {"url": url, "body": body, "input_mapping": mappings}
+        expected = copy.deepcopy(body)
+        try:
+            for mapping in mappings:
+                key = mapping["from"].split("/")[-1]
+                if key in values:
+                    _json_pointer_set_body(expected, mapping["to"], copy.deepcopy(values[key]))
+        except ConnectorExecutionError as expected_error:
+            with self.assertRaises(ConnectorExecutionError) as actual:
+                _mapped_http_request(request, {"input": values})
+            self.assertEqual(str(actual.exception), str(expected_error))
+        else:
+            _, actual_body, _ = _mapped_http_request(request, {"input": values})
+            self.assertEqual(_encode_http_request_body(actual_body), json.dumps(expected, ensure_ascii=False).encode())
 
     def test_json_body_mapping_matches_legacy_across_seeded_cases(self):
         import copy
-        from skill2workflow.connectors import _mapped_http_request, _json_pointer_set_body
         rng = random.Random(418)
         leaves = [None, False, 0, 1, 'x', [], [1], {}, {'a': 1}, {'b': {'a': 3}}, {'a': None}]
         for case in range(5000):
@@ -114,26 +148,12 @@ class ConnectorTests(TestCase):
                          'to': '/body/' + '/'.join(rng.choices(['a', 'b', 'c'], k=rng.randrange(1, 4)))}
                         for _ in range(rng.randrange(1, 8))]
             before = json.dumps({'body': static, 'input': values}, ensure_ascii=False)
-            expected = copy.deepcopy(static)
-            try:
-                for mapping in mappings:
-                    value = values[mapping['from'].split('/')[-1]]
-                    _json_pointer_set_body(expected, mapping['to'], copy.deepcopy(value))
-                legacy = ('ok', json.dumps(expected, ensure_ascii=False))
-            except ConnectorExecutionError as error:
-                legacy = ('error', str(error))
-            try:
-                _, actual, _ = _mapped_http_request(
-                    {'url': 'http://example.invalid/', 'body': static, 'input_mapping': mappings},
-                    {'input': values})
-                current = ('ok', json.dumps(actual, ensure_ascii=False))
-            except ConnectorExecutionError as error:
-                current = ('error', str(error))
-            self.assertEqual(current, legacy, f'case {case}')
+            with self.subTest(case=case):
+                self.assert_legacy_mapping("http://example.invalid/", static, values, mappings)
             self.assertEqual(json.dumps({'body': static, 'input': values}, ensure_ascii=False), before, f'case {case}')
 
     def test_mixed_body_and_query_mapping_reaches_loopback_unchanged(self):
-        server = _ConnectorTestServer()
+        server = _http_peer()
         supplied = {'record': {'owner': '测试'}, 'replacement': 42, 'query': 'a b'}
         node = _http_node(server.url('/collect?existing=1'), method='POST', body={'source': 'fixture'},
                           input_mapping=[{'from': '/input/record', 'to': '/body/result'},
@@ -163,10 +183,10 @@ class ConnectorTests(TestCase):
                 copied_values.append(True)
             return real_deepcopy(value, *args, **kwargs)
         with patch('skill2workflow.connectors.copy.deepcopy', side_effect=tracked), \
-                patch('skill2workflow.connectors._open_http_request', return_value=_FakeHTTPResponse(200, b'{}')) as transport:
+                _successful_transport() as transport:
             result = execute_connector(node, context={'input': {'large': values, 'small': 'ok'}})
         self.assertEqual(result['status'], 'completed')
-        self.assertEqual(json.loads(transport.call_args.args[0].data), {'k' + str(i): 'ok' for i in range(10)})
+        self.assertEqual(json.loads(transport.call_args.kwargs['body']), {'k' + str(i): 'ok' for i in range(10)})
         self.assertEqual(copied_values, [])
 
     def test_python_api_preserves_aliased_body_and_input_mapping_semantics(self):
@@ -191,7 +211,6 @@ class ConnectorTests(TestCase):
         node = _credential_http_node('http://127.0.0.1:9/not-called')
         node['connector']['request'].update({'method': 'POST', 'body': {}, 'input_mapping': [
             {'from': '/input/value', 'to': '/body/k' + str(index)} for index in range(10)]})
-        provider = Mock()
         import copy
         real_deepcopy = copy.deepcopy
         copied_values = []
@@ -199,12 +218,10 @@ class ConnectorTests(TestCase):
             if value is values:
                 copied_values.append(True)
             return real_deepcopy(value, *args, **kwargs)
-        with patch('skill2workflow.connectors.copy.deepcopy', side_effect=tracked), \
-                patch('skill2workflow.connectors._open_http_request') as transport:
-            with self.assertRaisesRegex(ConnectorExecutionError, 'http connector request body exceeds'):
-                execute_connector(node, credential_provider=provider, context={'input': {'value': values}})
-            provider.resolve.assert_not_called()
-            transport.assert_not_called()
+        with patch('skill2workflow.connectors.copy.deepcopy', side_effect=tracked):
+            self.assert_before_resolution(
+                node, 'http connector request body exceeds',
+                context={'input': {'value': values}})
         self.assertEqual(copied_values, [])
 
     def test_bounded_body_mapping_preserves_overwrites_and_input_ownership(self):
@@ -214,14 +231,52 @@ class ConnectorTests(TestCase):
                                          {'from': '/input/value', 'to': '/body/a/nested'},
                                          {'from': '/input/value', 'to': '/body/existing/right'}])
         supplied = {'data': {'nested': {'original': True}}, 'value': 7}
-        with patch('skill2workflow.connectors._open_http_request',
-                   return_value=_FakeHTTPResponse(200, b'{}')) as transport:
+        with _successful_transport() as transport:
             result = execute_connector(node, context={'input': supplied})
         self.assertEqual(result['status'], 'completed')
-        self.assertEqual(json.loads(transport.call_args.args[0].data), {
+        self.assertEqual(json.loads(transport.call_args.kwargs['body']), {
             'existing': {'left': 1, 'right': 7}, 'a': {'nested': 7},
             'b': {'nested': {'original': True}}})
         self.assertEqual(supplied, {'data': {'nested': {'original': True}}, 'value': 7})
+
+    def test_mapped_request_reuses_checked_wire_bytes_without_copying_input(self):
+        import copy
+        from skill2workflow.connectors import _open_http_request
+
+        supplied = {'record': {'display': '一行\n二行', 'flags': [False, None, 2]}}
+        expected = {'original': '值', 'mapped': supplied['record']}
+        wire = json.dumps(expected, ensure_ascii=False, allow_nan=False).encode('utf-8')
+        original_deepcopy = copy.deepcopy
+        copied_inputs = []
+
+        def track(value, *args, **kwargs):
+            if value is supplied['record']:
+                copied_inputs.append(value)
+            return original_deepcopy(value, *args, **kwargs)
+
+        with _http_peer() as server, \
+                patch('skill2workflow.connectors.copy.deepcopy', side_effect=track), \
+                patch('skill2workflow.connectors._open_http_request', wraps=_open_http_request) as request:
+            node = _http_node(server.url('/collect'), method='POST', body={'original': '值'},
+                              input_mapping=[{'from': '/input/record', 'to': '/body/mapped'}])
+            self.assertEqual(execute_connector(node, context={'input': supplied})['status'], 'completed')
+            self.assertEqual(server.requests[0]['body'], expected)
+            self.assertEqual(request.call_args.kwargs['body'], wire)
+        self.assertEqual(copied_inputs, [])
+
+    def test_nonfinite_mapped_body_preserves_origin_error_order_and_never_resolves_credentials(self):
+        node = _credential_http_node('http://127.0.0.1:9/path')
+        request = node['connector']['request']
+        request['input_mapping'] = [{'from': '/input/value', 'to': '/body/mapped'}]
+        for allowed, error in (
+            (['http://127.0.0.1:9'], 'request.body must be JSON serializable'),
+            (['http://127.0.0.1:10'], 'request URL is not in allowed_origins'),
+        ):
+            request['allowed_origins'] = allowed
+            with self.subTest(allowed=allowed):
+                self.assert_before_resolution(
+                    node, error,
+                    context={'input': {'value': [float('nan')]}})
 
     def test_mapped_body_accepts_exact_limit_and_rejects_one_more_byte(self):
         node = _http_node('http://127.0.0.1:9/', method='POST', body={},
@@ -229,8 +284,7 @@ class ConnectorTests(TestCase):
         overhead = len(json.dumps({'out': ''}, ensure_ascii=False).encode('utf-8'))
         for extra in (0, 1):
             value = 'x' * (MAX_HTTP_PAYLOAD_BYTES - overhead + extra)
-            with self.subTest(extra=extra), patch('skill2workflow.connectors._open_http_request',
-                                                   return_value=_FakeHTTPResponse(200, b'{}')) as transport:
+            with self.subTest(extra=extra), _successful_transport() as transport:
                 if extra:
                     with self.assertRaisesRegex(ConnectorExecutionError, 'http connector request body exceeds'):
                         execute_connector(node, context={'input': {'v': value}})
@@ -238,10 +292,9 @@ class ConnectorTests(TestCase):
                 else:
                     result = execute_connector(node, context={'input': {'v': value}})
                     self.assertEqual(result['status'], 'completed')
-                    self.assertEqual(len(transport.call_args.args[0].data), MAX_HTTP_PAYLOAD_BYTES)
+                    self.assertEqual(len(transport.call_args.kwargs['body']), MAX_HTTP_PAYLOAD_BYTES)
 
     def test_bounded_body_mapping_matches_legacy_output_and_error_order(self):
-        from skill2workflow.connectors import _mapped_http_request, _json_pointer_set_body
         cases = [
             ({'first': {'a': 1}, 'last': True}, {'v': {'k': '界\n'}, 'n': None}, [
                 {'from': '/input/v', 'to': '/body/first/new~1key'},
@@ -254,28 +307,9 @@ class ConnectorTests(TestCase):
                 {'from': '/input/missing', 'to': '/body/base/not-used', 'required': False},
                 {'from': '/input/v', 'to': '/body/base/key'}]),
         ]
-        import copy
         for static, values, mappings in cases:
-            expected = copy.deepcopy(static)
-            failure = None
-            for mapping in mappings:
-                name = mapping['from'].split('/')[-1]
-                if name not in values:
-                    continue
-                try:
-                    _json_pointer_set_body(expected, mapping['to'], copy.deepcopy(values[name]))
-                except ConnectorExecutionError as error:
-                    failure = str(error)
-                    break
-            request = {'url': 'http://127.0.0.1:9/', 'body': static, 'input_mapping': mappings}
             with self.subTest(mappings=mappings):
-                if failure:
-                    with self.assertRaises(ConnectorExecutionError) as actual:
-                        _mapped_http_request(request, {'input': values})
-                    self.assertEqual(str(actual.exception), failure)
-                else:
-                    _, actual, _ = _mapped_http_request(request, {'input': values})
-                    self.assertEqual(json.dumps(actual, ensure_ascii=False), json.dumps(expected, ensure_ascii=False))
+                self.assert_legacy_mapping("http://127.0.0.1:9/", static, values, mappings)
 
     def test_raw_tab_in_url_is_rejected_before_query_normalization_or_credentials(self):
         for target, mappings in [('/private-canary\tpath', []),
@@ -284,29 +318,24 @@ class ConnectorTests(TestCase):
                                  ('/path?q=private-canary\tvalue', [{'from': '/input/q', 'to': '/query/q'}])]:
             node = _credential_http_node('http://127.0.0.1:9' + target)
             node['connector']['request']['input_mapping'] = mappings
-            provider = Mock()
-            with self.subTest(target=repr(target), mapped=bool(mappings)), \
-                    patch('skill2workflow.connectors._open_http_request') as transport:
-                with self.assertRaisesRegex(ConnectorExecutionError, '^http connector request metadata is invalid$') as error:
-                    execute_connector(node, credential_provider=provider, context={'input': {'q': 'ok'}})
-                provider.resolve.assert_not_called()
-                transport.assert_not_called()
-                self.assertNotIn('private-canary', str(error.exception))
+            with self.subTest(target=repr(target), mapped=bool(mappings)):
+                error = self.assert_before_resolution(
+                    node, '^http connector request metadata is invalid$',
+                    context={'input': {'q': 'ok'}})
+                self.assertNotIn('private-canary', str(error))
 
     def test_tab_in_unsent_fragment_and_encoded_tab_query_remain_usable(self):
         node = _credential_http_node('http://127.0.0.1:9/path#not-sent\tfragment')
         node['connector']['request']['input_mapping'] = [{'from': '/input/q', 'to': '/query/q'}]
         provider = Mock()
         provider.resolve.return_value = 'token'
-        with patch('skill2workflow.connectors._open_http_request',
-                   return_value=_FakeHTTPResponse(200, b'{}')) as transport:
+        with _successful_transport() as transport:
             result = execute_connector(node, credential_provider=provider, context={'input': {'q': 'a\tb'}})
         self.assertEqual(result['status'], 'completed')
-        self.assertIn('q=a%09b', transport.call_args.args[0].full_url)
+        self.assertIn('q=a%09b', transport.call_args.kwargs['url'])
 
     def test_fragment_whitespace_is_not_sent_to_a_real_loopback_receiver(self):
-        server = _ConnectorTestServer()
-        try:
+        with _http_peer() as server:
             for fragment in ('review section', 'review\tsection', '未发送 片段'):
                 with self.subTest(fragment=fragment):
                     url = server.url('/fragment-check?kind=ok#' + fragment)
@@ -316,11 +345,9 @@ class ConnectorTests(TestCase):
                     self.assertEqual(server.requests[-1]['path'], '/fragment-check?kind=ok')
                     self.assertEqual(node['connector']['request']['url'], url)
             self.assertEqual(len(server.requests), 3)
-        finally:
-            server.close()
 
     def test_raw_tab_cannot_silently_change_a_real_loopback_destination(self):
-        server = _ConnectorTestServer()
+        server = _http_peer()
         provider = Mock()
         provider.resolve.return_value = 'secret'
         try:
@@ -335,41 +362,30 @@ class ConnectorTests(TestCase):
 
     def test_raw_tab_in_authority_is_refused_before_credentials(self):
         node = _credential_http_node('http://example.\tinvalid/path')
-        provider = Mock()
-        with patch('skill2workflow.connectors._open_http_request') as transport:
-            with self.assertRaisesRegex(ConnectorExecutionError, '^http connector request metadata is invalid$'):
-                execute_connector(node, credential_provider=provider)
-            provider.resolve.assert_not_called()
-            transport.assert_not_called()
+        self.assert_before_resolution(node, '^http connector request metadata is invalid$')
 
     def test_unescaped_request_target_fails_before_credential_resolution(self):
         for target in ('/private-canary path', '/private-canary/界', '/path?q=private-canary value',
                        '/path?q=private-canary界', '/private-canary\x7fpath'):
-            with self.subTest(target=repr(target)), \
-                    patch('skill2workflow.connectors._open_http_request') as transport:
-                provider = Mock()
+            with self.subTest(target=repr(target)):
                 node = _credential_http_node('http://127.0.0.1:9' + target)
-                with self.assertRaisesRegex(ConnectorExecutionError, '^http connector request metadata is invalid$') as error:
-                    execute_connector(node, credential_provider=provider)
-                provider.resolve.assert_not_called()
-                transport.assert_not_called()
-                self.assertNotIn('private-canary', str(error.exception))
+                error = self.assert_before_resolution(
+                    node, '^http connector request metadata is invalid$')
+                self.assertNotIn('private-canary', str(error))
 
     def test_query_mapping_encoding_and_percent_encoded_paths_remain_usable(self):
         node = _credential_http_node('http://127.0.0.1:9/a%20b?old=值 空#片段')
         node['connector']['request']['input_mapping'] = [{'from': '/input/q', 'to': '/query/q'}]
         provider = Mock()
         provider.resolve.return_value = 'token'
-        with patch('skill2workflow.connectors._open_http_request',
-                   return_value=_FakeHTTPResponse(200, b'{}')) as transport:
+        with _successful_transport() as transport:
             result = execute_connector(node, credential_provider=provider, context={'input': {'q': 'a b'}})
         self.assertEqual(result['status'], 'completed')
-        self.assertIn('/a%20b?old=%E5%80%BC+%E7%A9%BA&q=a+b', transport.call_args.args[0].full_url)
+        self.assertIn('/a%20b?old=%E5%80%BC+%E7%A9%BA&q=a+b', transport.call_args.kwargs['url'])
         provider.resolve.assert_called_once()
 
     def test_percent_encoded_target_reaches_real_loopback_server(self):
-        server = _ConnectorTestServer()
-        try:
+        with _http_peer() as server:
             node = _credential_http_node(server.url('/a%20b?old=值 空#片段'))
             node['connector']['request']['input_mapping'] = [{'from': '/input/q', 'to': '/query/q'}]
             result = execute_connector(node, credential_provider=StaticCredentialProvider({'demo_api_token': 'secret'}),
@@ -378,8 +394,6 @@ class ConnectorTests(TestCase):
             self.assertEqual(server.requests[0]['path'], '/a%20b?old=%E5%80%BC+%E7%A9%BA&q=a+b')
             self.assertEqual(server.requests[0]['headers']['Authorization'], 'Bearer secret')
             self.assertNotIn('secret', json.dumps(result))
-        finally:
-            server.close()
 
     def test_malformed_later_credential_is_rejected_before_any_resolution(self):
         invalid = [
@@ -393,15 +407,10 @@ class ConnectorTests(TestCase):
         for malformed, expected in invalid:
             node = _credential_http_node('http://127.0.0.1:9/not-called')
             node['connector']['credentials'].append(malformed)
-            provider = Mock()
-            provider.resolve.return_value = 'private-secret-canary'
-            with self.subTest(expected=expected), patch('skill2workflow.connectors._open_http_request') as transport:
-                with self.assertRaisesRegex(ConnectorExecutionError, expected) as error:
-                    execute_connector(node, credential_provider=provider)
-                provider.resolve.assert_not_called()
-                transport.assert_not_called()
-                self.assertNotIn('private-secret-canary', str(error.exception))
-                self.assertNotIn('private-name-canary', str(error.exception))
+            with self.subTest(expected=expected):
+                error = self.assert_before_resolution(node, expected, secret='private-secret-canary')
+                self.assertNotIn('private-secret-canary', str(error))
+                self.assertNotIn('private-name-canary', str(error))
 
     def test_valid_multiple_credentials_keep_resolution_order_and_overwrite_behavior(self):
         node = _credential_http_node('http://127.0.0.1:9/valid')
@@ -409,12 +418,11 @@ class ConnectorTests(TestCase):
             {'target': 'header', 'name': 'Authorization', 'handle': 'second', 'prefix': 'Token '})
         provider = Mock()
         provider.resolve.side_effect = ['first-secret', 'second-secret']
-        with patch('skill2workflow.connectors._open_http_request',
-                   return_value=_FakeHTTPResponse(200, b'{}')) as transport:
+        with _successful_transport() as transport:
             result = execute_connector(node, credential_provider=provider)
         self.assertEqual(result['status'], 'completed')
         self.assertEqual([call.args[0] for call in provider.resolve.call_args_list], ['demo_api_token', 'second'])
-        self.assertEqual(transport.call_args.args[0].get_header('Authorization'), 'Token second-secret')
+        self.assertEqual(transport.call_args.kwargs['headers']['Authorization'], 'Token second-secret')
         self.assertNotIn('second-secret', json.dumps(result))
 
     def test_invalid_http_body_does_not_resolve_credentials(self):
@@ -428,13 +436,10 @@ class ConnectorTests(TestCase):
             node = _credential_http_node('http://127.0.0.1:9/not-called')
             node['connector']['request'].update(options)
             with self.subTest(message=message), \
-                    patch('skill2workflow.connectors._apply_http_credentials') as credentials, \
-                    patch('skill2workflow.connectors._open_http_request') as transport:
-                with self.assertRaisesRegex(ConnectorExecutionError, message) as error:
-                    execute_connector(node, context=context)
+                    patch('skill2workflow.connectors._apply_http_credentials') as credentials:
+                error = self.assert_http_refused(node, message, context=context)
                 credentials.assert_not_called()
-                transport.assert_not_called()
-                self.assertNotIn('private-value-canary', str(error.exception))
+                self.assertNotIn('private-value-canary', str(error))
 
     def test_valid_http_body_keeps_credential_content_type_precedence(self):
         node = _credential_http_node('http://127.0.0.1:9/valid')
@@ -442,13 +447,12 @@ class ConnectorTests(TestCase):
         node['connector']['credentials'][0].update({'name': 'content-type', 'prefix': ''})
         provider = Mock()
         provider.resolve.return_value = 'application/custom'
-        with patch('skill2workflow.connectors._open_http_request',
-                   return_value=_FakeHTTPResponse(200, b'{}')) as transport:
+        with _successful_transport() as transport:
             result = execute_connector(node, credential_provider=provider)
         self.assertEqual(result['status'], 'completed')
         provider.resolve.assert_called_once_with('demo_api_token')
-        self.assertEqual(transport.call_args.args[0].get_header('Content-type'), 'application/custom')
-        self.assertEqual(json.loads(transport.call_args.args[0].data), {'ok': True})
+        self.assertEqual(transport.call_args.kwargs['headers']['Content-Type'], 'application/custom')
+        self.assertEqual(json.loads(transport.call_args.kwargs['body']), {'ok': True})
 
     def test_query_mapping_rejects_unencodable_text_without_network_or_disclosure(self):
         cases = [({'from': '/input/value', 'to': '/query/id'}, {'value': 'private-value-canary\ud800'}),
@@ -456,14 +460,12 @@ class ConnectorTests(TestCase):
         for mapping, supplied in cases:
             node = _http_node('http://127.0.0.1:9/', input_mapping=[mapping])
             with self.subTest(target=mapping['to'][:16]), \
-                    patch('skill2workflow.connectors._open_http_request') as transport, \
                     patch('skill2workflow.connectors._apply_http_credentials') as credentials:
-                with self.assertRaisesRegex(ConnectorExecutionError, '^http connector query input mapping must be valid UTF-8$') as raised:
-                    execute_connector(node, context={'input': supplied})
-                transport.assert_not_called()
+                raised = self.assert_http_refused(
+                    node, '^http connector query input mapping must be valid UTF-8$',
+                    context={'input': supplied})
                 credentials.assert_not_called()
-                formatted = ''.join(traceback.format_exception(type(raised.exception), raised.exception,
-                                                               raised.exception.__traceback__))
+                formatted = ''.join(traceback.format_exception(type(raised), raised, raised.__traceback__))
                 self.assertNotIn('private-value-canary', formatted)
                 self.assertNotIn('private-key-canary', formatted)
 
@@ -475,11 +477,11 @@ class ConnectorTests(TestCase):
                 {'from': '/input/items/' + token, 'to': '/body/item', 'required': True}])
             with self.subTest(token=token[:4], length=len(token)):
                 if present:
-                    response = _FakeHTTPResponse(200, b'{}')
+                    response = (200, {'Content-Type': 'application/octet-stream'}, b'{}')
                     with patch('skill2workflow.connectors._open_http_request', return_value=response) as transport:
                         result = execute_connector(node, context={'input': {'items': ['private-value', 'private-value']}})
                     self.assertEqual(result['status'], 'completed')
-                    self.assertEqual(json.loads(transport.call_args.args[0].data), {'item': 'private-value'})
+                    self.assertEqual(json.loads(transport.call_args.kwargs['body']), {'item': 'private-value'})
                 else:
                     with patch('skill2workflow.connectors._open_http_request') as transport:
                         with self.assertRaisesRegex(ConnectorExecutionError, 'required input mapping value missing') as raised:
@@ -489,13 +491,13 @@ class ConnectorTests(TestCase):
 
         mapping = {'from': '/input/items/²', 'to': '/body/item', 'required': True}
         node = _http_node('http://127.0.0.1:9/', method='POST', body={}, input_mapping=[mapping])
-        with patch('skill2workflow.connectors._open_http_request', return_value=_FakeHTTPResponse(200, b'{}')) as transport:
+        with _successful_transport() as transport:
             execute_connector(node, context={'input': {'items': {'²': 'private-value'}}})
-        self.assertEqual(json.loads(transport.call_args.args[0].data), {'item': 'private-value'})
+        self.assertEqual(json.loads(transport.call_args.kwargs['body']), {'item': 'private-value'})
         mapping['required'] = False
-        with patch('skill2workflow.connectors._open_http_request', return_value=_FakeHTTPResponse(200, b'{}')) as transport:
+        with _successful_transport() as transport:
             execute_connector(node, context={'input': {'items': ['private-value']}})
-        self.assertEqual(json.loads(transport.call_args.args[0].data), {})
+        self.assertEqual(json.loads(transport.call_args.kwargs['body']), {})
 
     def test_default_connector_manifests_follow_extension_contract(self):
         for manifest in default_connectors():
@@ -533,7 +535,7 @@ class ConnectorTests(TestCase):
 
         self.assertEqual([manifest["id"] for manifest in runtime.list_connectors()], ["manual", "http", "http_assert"])
 
-        fixture = _load_local_echo_fixture()
+        fixture = load_echo_module()
         self.assertEqual(validate_connector_manifest(fixture.MANIFEST), [])
         external_runtime = ConnectorRuntime([ExternalConnector(fixture.MANIFEST, fixture.execute)])
 
@@ -544,7 +546,7 @@ class ConnectorTests(TestCase):
         self.assertEqual([manifest["id"] for manifest in default_connectors()], ["manual", "http", "http_assert"])
 
     def test_manifest_declared_metadata_policy_is_bounded_and_exposed(self):
-        fixture = _load_local_echo_fixture()
+        fixture = load_echo_module()
         manifest = json.loads(json.dumps(fixture.MANIFEST))
         manifest["audit_contract"]["durable_metadata"] = {
             "string_enums": {"region": ["cn", "us"]},
@@ -559,8 +561,32 @@ class ConnectorTests(TestCase):
         self.assertEqual(policy["booleans"], {"request_id_present"})
         self.assertEqual(policy["lists"], {"safe_keys"})
 
+    def test_registered_metadata_policy_isolated_from_callers_and_replaced_with_manifest(self):
+        fixture = load_echo_module()
+        manifest = json.loads(json.dumps(fixture.MANIFEST))
+        fields = {"string_enums": {"region": ["eu"]}, "booleans": ["present"], "lists": ["keys"]}
+        manifest["audit_contract"]["durable_metadata"] = fields
+        extension = ExternalConnector(manifest, fixture.execute)
+        runtime = ConnectorRuntime([extension])
+        with patch("skill2workflow.connectors.durable_metadata_policy", side_effect=AssertionError("policy rescanned")):
+            original = runtime.external_durable_metadata_policy("local_echo")
+        original["string_enums"].clear()
+        original["booleans"].clear()
+        original["lists"].clear()
+        fields["string_enums"]["region"] = ["us"]
+        with patch("skill2workflow.connectors.durable_metadata_policy", side_effect=AssertionError("policy rescanned")):
+            self.assertEqual(runtime.external_durable_metadata_policy("local_echo"),
+                             {"string_enums": {"region": frozenset({"eu"})}, "booleans": {"present"}, "lists": {"keys"}})
+        fields["lists"].append("present")
+        with self.assertRaisesRegex(ValueError, "contains duplicate field names"):
+            runtime.register_external_connector(extension)
+        self.assertEqual(runtime.external_durable_metadata_policy("local_echo")["string_enums"]["region"], {"eu"})
+        fields["lists"].pop()
+        runtime.register_external_connector(extension)
+        self.assertEqual(runtime.external_durable_metadata_policy("local_echo")["string_enums"]["region"], {"us"})
+
     def test_manifest_declared_metadata_policy_rejects_unsafe_shape(self):
-        fixture = _load_local_echo_fixture()
+        fixture = load_echo_module()
         manifest = json.loads(json.dumps(fixture.MANIFEST))
         manifest["audit_contract"]["durable_metadata"] = {
             "string_enums": {"bad field": ["ok"]},
@@ -576,7 +602,7 @@ class ConnectorTests(TestCase):
         self.assertTrue(any("duplicate field names" in error for error in errors))
 
     def test_explicit_external_connector_executes_normalized_result_without_secret(self):
-        fixture = _load_local_echo_fixture()
+        fixture = load_echo_module()
         runtime = ConnectorRuntime([ExternalConnector(fixture.MANIFEST, fixture.execute)])
 
         result = runtime.execute_connector(
@@ -594,7 +620,7 @@ class ConnectorTests(TestCase):
         self.assertNotIn("customer_123", json.dumps(result))
 
     def test_external_connector_missing_credential_fails_before_completion(self):
-        fixture = _load_local_echo_fixture()
+        fixture = load_echo_module()
         runtime = ConnectorRuntime([ExternalConnector(fixture.MANIFEST, fixture.execute)])
 
         with self.assertRaisesRegex(ConnectorExecutionError, "credential handle not found: missing_token"):
@@ -604,43 +630,16 @@ class ConnectorTests(TestCase):
             )
 
     def test_external_connector_rejects_oversized_normalized_result(self):
-        fixture = _load_local_echo_fixture()
-
-        def execute(_binding, credential_provider=None, context=None):
-            return {
-                "status": "completed",
-                "connector": {"id": "local_echo", "kind": "local_echo"},
-                "output": {"payload": "x" * MAX_EXTERNAL_CONNECTOR_RESULT_BYTES},
-            }
-
-        runtime = ConnectorRuntime([ExternalConnector(fixture.MANIFEST, execute)])
-
-        with self.assertRaisesRegex(
-            ConnectorExecutionError,
-            f"external connector result exceeds {MAX_EXTERNAL_CONNECTOR_RESULT_BYTES} bytes",
-        ):
-            runtime.execute_connector(_local_echo_node())
+        diagnostic = f"external connector result exceeds {MAX_EXTERNAL_CONNECTOR_RESULT_BYTES} bytes"
+        with self.assertRaisesRegex(ConnectorExecutionError, diagnostic):
+            _echo_reply({"payload": "x" * MAX_EXTERNAL_CONNECTOR_RESULT_BYTES})
 
     def test_external_connector_rejects_non_json_normalized_result(self):
-        fixture = _load_local_echo_fixture()
-
-        def execute(_binding, credential_provider=None, context=None):
-            return {
-                "status": "completed",
-                "connector": {"id": "local_echo", "kind": "local_echo"},
-                "output": {"not_json": object()},
-            }
-
-        runtime = ConnectorRuntime([ExternalConnector(fixture.MANIFEST, execute)])
-
-        with self.assertRaisesRegex(
-            ConnectorExecutionError,
-            "external connector result must be JSON serializable",
-        ):
-            runtime.execute_connector(_local_echo_node())
+        with self.assertRaisesRegex(ConnectorExecutionError, "external connector result must be JSON serializable"):
+            _echo_reply({"not_json": object()})
 
     def test_external_connector_normalizes_unexpected_executor_failures(self):
-        fixture = _load_local_echo_fixture()
+        fixture = load_echo_module()
         private_marker = "private-provider-detail-should-not-leak"
 
         def execute(_binding, credential_provider=None, context=None):
@@ -656,46 +655,18 @@ class ConnectorTests(TestCase):
         self.assertNotIn(private_marker, str(raised.exception))
 
     def test_external_connector_direct_failed_result_keeps_immediate_contract(self):
-        fixture = _load_local_echo_fixture()
         private_marker = "provider-detail-visible-to-direct-caller"
-
-        def execute(_binding, credential_provider=None, context=None):
-            return {
-                "status": "failed",
-                "connector": {"id": "local_echo", "kind": "local_echo"},
-                "error": private_marker,
-                "output": {},
-            }
-
-        runtime = ConnectorRuntime([ExternalConnector(fixture.MANIFEST, execute)])
-        result = runtime.execute_connector(_local_echo_node())
+        result = _echo_reply({}, status="failed", error=private_marker)
 
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["error"], private_marker)
         self.assertNotEqual(EXTERNAL_CONNECTOR_DURABLE_FAILURE, result["error"])
 
     def test_external_connector_direct_metadata_keeps_immediate_contract(self):
-        fixture = _load_local_echo_fixture()
         private_marker = "provider-payload-visible-to-direct-caller"
-
-        def execute(_binding, credential_provider=None, context=None):
-            return {
-                "status": "completed",
-                "connector": {"id": "local_echo", "kind": "local_echo"},
-                "output": {"provider_message": private_marker},
-                "audit": {"raw_provider_message": private_marker},
-                "input_mapping": {
-                    "status": "applied",
-                    "input_keys": [private_marker],
-                },
-                "credentials": {
-                    "status": "resolved",
-                    "handles": [private_marker],
-                },
-            }
-
-        runtime = ConnectorRuntime([ExternalConnector(fixture.MANIFEST, execute)])
-        result = runtime.execute_connector(_local_echo_node())
+        result = _echo_reply({"provider_message": private_marker}, audit={"raw_provider_message": private_marker},
+                             input_mapping={"status": "applied", "input_keys": [private_marker]},
+                             credentials={"status": "resolved", "handles": [private_marker]})
 
         self.assertEqual(result["output"]["provider_message"], private_marker)
         self.assertEqual(result["audit"]["raw_provider_message"], private_marker)
@@ -703,9 +674,7 @@ class ConnectorTests(TestCase):
         self.assertEqual(result["credentials"]["handles"], [private_marker])
 
     def test_http_connector_sends_method_headers_json_body_and_normalizes_response(self):
-        server = _ConnectorTestServer()
-
-        try:
+        with _http_peer() as server:
             result = execute_connector(
                 _http_node(
                     server.url("/success"),
@@ -715,8 +684,6 @@ class ConnectorTests(TestCase):
                     timeout_ms=1200,
                 )
             )
-        finally:
-            server.close()
 
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["connector"], {"id": "http", "kind": "http"})
@@ -732,14 +699,10 @@ class ConnectorTests(TestCase):
         self.assertEqual(request["headers"]["Content-Type"], "application/json")
 
     def test_http_connector_metadata_response_discards_body_and_headers(self):
-        server = _ConnectorTestServer()
-
-        try:
+        with _http_peer() as server:
             result = execute_connector(
                 _http_node(server.url("/success"), response_mode="metadata")
             )
-        finally:
-            server.close()
 
         self.assertEqual(result["status"], "completed")
         self.assertEqual(
@@ -754,14 +717,10 @@ class ConnectorTests(TestCase):
         self.assertNotIn("ok", json.dumps(result))
 
     def test_http_connector_metadata_response_preserves_error_status_without_body(self):
-        server = _ConnectorTestServer()
-
-        try:
+        with _http_peer() as server:
             result = execute_connector(
                 _http_node(server.url("/fail"), response_mode="metadata")
             )
-        finally:
-            server.close()
 
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["error"], "HTTP 503")
@@ -770,196 +729,82 @@ class ConnectorTests(TestCase):
         self.assertNotIn("unavailable", json.dumps(result))
 
     def test_http_connector_rejects_unknown_response_mode_before_network_call(self):
-        with patch("skill2workflow.connectors._open_http_request") as urlopen:
-            with self.assertRaisesRegex(
-                ConnectorExecutionError,
-                "request.response_mode must be full or metadata",
-            ):
-                execute_connector(
-                    _http_node(
-                        "http://127.0.0.1:1/not-called",
-                        response_mode="raw",
-                    )
-                )
-        urlopen.assert_not_called()
+        node = _http_node(UNUSED_URL, response_mode="raw")
+        self.assert_http_refused(node, "request.response_mode must be full or metadata")
 
     def test_http_connector_maps_context_input_into_body_without_mutating_binding(self):
-        server = _ConnectorTestServer()
-        node = _http_node(
-            server.url("/success"),
-            method="POST",
-            body={"source": "static"},
-            input_mapping=[
-                {"from": "/input/customer_id", "to": "/body/customer_id", "required": True},
-                {"from": "/input/account/tier", "to": "/body/account/tier", "required": True},
-            ],
-        )
-
-        try:
-            result = execute_connector(
-                node,
-                context={
-                    "input": {
-                        "customer_id": "customer_123",
-                        "account": {"tier": "gold"},
-                    }
-                },
-            )
-        finally:
-            server.close()
+        with _http_peer() as server:
+            fields = {"customer_id": "customer_123", "account": {"tier": "gold"}}
+            mappings = [_mapping(name, "/body/" + name) for name in ("customer_id", "account/tier")]
+            node = _http_node(server.url("/success"), method="POST", body={"source": "static"}, input_mapping=mappings)
+            result = execute_connector(node, context={"input": fields})
 
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(
-            server.requests[0]["body"],
-            {
-                "source": "static",
-                "customer_id": "customer_123",
-                "account": {"tier": "gold"},
-            },
-        )
+        self.assertEqual(server.requests[0]["body"],
+                         {"source": "static", "customer_id": "customer_123", "account": {"tier": "gold"}})
         self.assertEqual(result["input_mapping"], {"status": "applied", "input_keys": ["account", "customer_id"]})
         self.assertEqual(node["connector"]["request"]["body"], {"source": "static"})
 
     def test_http_connector_maps_scalar_context_input_into_query_without_mutating_binding(self):
-        server = _ConnectorTestServer()
-        node = _http_node(
-            server.url("/success?existing=1"),
-            method="GET",
-            input_mapping=[
-                {"from": "/input/existing", "to": "/query/existing", "required": True},
-                {"from": "/input/customer_id", "to": "/query/customer_id", "required": True},
-                {"from": "/input/page", "to": "/query/page", "required": True},
-                {"from": "/input/active", "to": "/query/active", "required": True},
-            ],
-        )
-
-        try:
-            result = execute_connector(
-                node,
-                context={
-                    "input": {
-                        "existing": 2,
-                        "customer_id": "customer 123",
-                        "page": 2,
-                        "active": True,
-                    }
-                },
-            )
-        finally:
-            server.close()
+        with _http_peer() as server:
+            path = "/success?existing=1"
+            fields = {"existing": 2, "customer_id": "customer 123", "page": 2, "active": True}
+            mappings = [_mapping(name, "/query/" + name) for name in fields]
+            node = _http_node(server.url(path), method="GET", input_mapping=mappings)
+            result = execute_connector(node, context={"input": fields})
 
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(
-            server.requests[0]["path"],
-            "/success?existing=2&customer_id=customer+123&page=2&active=true",
-        )
-        self.assertEqual(
-            result["input_mapping"],
-            {"status": "applied", "input_keys": ["active", "customer_id", "existing", "page"]},
-        )
-        self.assertEqual(node["connector"]["request"]["url"], server.url("/success?existing=1"))
+        self.assertEqual(server.requests[0]["path"], "/success?existing=2&customer_id=customer+123&page=2&active=true")
+        self.assertEqual(result["input_mapping"],
+                         {"status": "applied", "input_keys": ["active", "customer_id", "existing", "page"]})
+        self.assertEqual(node["connector"]["request"]["url"], server.url(path))
+
+    def test_query_mapping_reorders_only_replaced_keys_on_the_wire(self):
+        path = "/success?swap=old&keep=1&swap=again&keep=&unchanged=present"
+        values = {"first": "early", "nested": {"x/y": False}, "last": "終"}
+        mappings = [_mapping("first", "/query/swap"), _mapping("nested/x~1y", "/query/encoded~1key"),
+                    dict(_mapping("absent", "/query/unchanged"), required=False), _mapping("last", "/query/swap")]
+        with _http_peer() as server:
+            result = execute_connector(_http_node(server.url(path), input_mapping=mappings), context={"input": values})
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["input_mapping"], {"status": "applied", "input_keys": ["first", "last", "nested"]})
+        self.assertEqual(server.requests[0]["path"],
+                         "/success?keep=1&keep=&unchanged=present&encoded%2Fkey=false&swap=%E7%B5%82")
 
     def test_http_connector_rejects_non_scalar_query_mapping_value_before_network_call(self):
-        server = _ConnectorTestServer()
-        try:
-            with self.assertRaisesRegex(
-                ConnectorExecutionError,
-                "query input mapping value must be a string, number, or boolean",
-            ):
-                execute_connector(
-                    _http_node(
-                        server.url("/success"),
-                        input_mapping=[
-                            {"from": "/input/filter", "to": "/query/filter", "required": True}
-                        ],
-                    ),
-                    context={"input": {"filter": {"status": "open"}}},
-                )
-        finally:
-            server.close()
-
+        with _http_peer() as server:
+            node = _http_node(server.url("/success"), input_mapping=[_mapping("filter", "/query/filter")])
+            diagnostic = "query input mapping value must be a string, number, or boolean"
+            with self.assertRaisesRegex(ConnectorExecutionError, diagnostic):
+                execute_connector(node, context={"input": {"filter": {"status": "open"}}})
         self.assertEqual(server.requests, [])
 
     def test_http_connector_rejects_nested_query_mapping_target(self):
-        with self.assertRaisesRegex(
-            ConnectorExecutionError,
-            "to must be /query/<name>",
-        ):
-            execute_connector(
-                _http_node(
-                    "http://127.0.0.1:1/not-called",
-                    input_mapping=[
-                        {"from": "/input/customer_id", "to": "/query/filter/customer_id", "required": True}
-                    ],
-                ),
-                context={"input": {"customer_id": "customer_123"}},
-            )
+        node = _http_node(UNUSED_URL, input_mapping=[_mapping("customer_id", "/query/filter/customer_id")])
+        self.assert_http_refused(node, "to must be /query/<name>", context={"input": {"customer_id": "customer_123"}})
 
     def test_http_connector_rejects_malformed_query_mapping_url(self):
-        with self.assertRaisesRegex(
-            ConnectorExecutionError,
-            "http connector request.url is invalid",
-        ):
-            execute_connector(
-                _http_node(
-                    "http://[invalid",
-                    input_mapping=[
-                        {"from": "/input/page", "to": "/query/page", "required": True}
-                    ],
-                ),
-                context={"input": {"page": 2}},
-            )
+        node = _http_node("http://[invalid", input_mapping=[_mapping("page", "/query/page")])
+        self.assert_http_refused(node, "http connector request.url is invalid", context={"input": {"page": 2}})
 
     def test_http_connector_missing_required_input_mapping_fails_before_network_call(self):
-        server = _ConnectorTestServer()
-
-        try:
+        with _http_peer() as server:
             with self.assertRaisesRegex(ConnectorExecutionError, "required input mapping value missing: /input/customer_id"):
-                execute_connector(
-                    _http_node(
-                        server.url("/success"),
-                        method="POST",
-                        body={"source": "static"},
-                        input_mapping=[
-                            {"from": "/input/customer_id", "to": "/body/customer_id", "required": True}
-                        ],
-                    ),
-                    context={"input": {}},
-                )
-        finally:
-            server.close()
+                execute_connector(_customer_body(server, required=True), context={"input": {}})
 
         self.assertEqual(server.requests, [])
 
     def test_http_connector_optional_missing_input_mapping_keeps_static_body(self):
-        server = _ConnectorTestServer()
-
-        try:
-            result = execute_connector(
-                _http_node(
-                    server.url("/success"),
-                    method="POST",
-                    body={"source": "static"},
-                    input_mapping=[
-                        {"from": "/input/customer_id", "to": "/body/customer_id", "required": False}
-                    ],
-                ),
-                context={"input": {}},
-            )
-        finally:
-            server.close()
+        with _http_peer() as server:
+            result = execute_connector(_customer_body(server, required=False), context={"input": {}})
 
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["input_mapping"], {"status": "skipped", "input_keys": []})
         self.assertEqual(server.requests[0]["body"], {"source": "static"})
 
     def test_http_connector_returns_failed_result_for_http_error_response(self):
-        server = _ConnectorTestServer()
-
-        try:
+        with _http_peer() as server:
             result = execute_connector(_http_node(server.url("/fail"), method="POST", body={"ok": False}))
-        finally:
-            server.close()
 
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["connector"], {"id": "http", "kind": "http"})
@@ -967,26 +812,41 @@ class ConnectorTests(TestCase):
         self.assertEqual(json.loads(result["output"]["body"]), {"error": "unavailable"})
         self.assertEqual(result["error"], "HTTP 503")
 
-    def test_http_connector_closes_http_error_response(self):
-        response_body = BytesIO(b'{"error":"unavailable"}')
-        error = urllib.error.HTTPError(
-            "https://example.test/fail",
-            503,
-            "Service Unavailable",
-            {"Content-Type": "application/json"},
-            response_body,
-        )
+    def test_http_connector_closes_bounded_streams_for_success_and_error_statuses(self):
+        class Chunks(httpx.AsyncByteStream):
+            def __init__(self, chunks):
+                self.chunks = chunks
+                self.closed = False
 
-        with patch(
-            "skill2workflow.connectors._open_http_request",
-            side_effect=error,
-        ):
-            result = execute_connector(
-                _http_node("https://example.test/fail", method="POST")
-            )
+            async def __aiter__(self):
+                for chunk in self.chunks:
+                    yield chunk
 
-        self.assertEqual(result["status"], "failed")
-        self.assertTrue(response_body.closed)
+            async def aclose(self):
+                self.closed = True
+
+        encoded = "界界ok".encode()
+        for status in (200, 404, 503):
+            for mode in ("full", "metadata"):
+                for body, diagnostic in ((encoded, None), (encoded + b"x", "body exceeds 8 bytes"),
+                                         (b"\xff", "body must be valid UTF-8")):
+                    with self.subTest(status=status, mode=mode, diagnostic=diagnostic):
+                        stream = Chunks([body[:3], body[3:]])
+                        reply = httpx.Response(status, headers={"X-Case": "test"}, stream=stream)
+                        node = _http_node("https://example.test/stream", response_mode=mode)
+                        with patch("httpx.AsyncClient.send", return_value=reply), patch(
+                                "skill2workflow.connectors.MAX_HTTP_PAYLOAD_BYTES", 8):
+                            if diagnostic:
+                                with self.assertRaisesRegex(ConnectorExecutionError, diagnostic):
+                                    execute_connector(node)
+                            else:
+                                result = execute_connector(node)
+                                self.assertEqual(result["status"], "completed" if status == 200 else "failed")
+                                self.assertEqual(result.get("error"), None if status == 200 else f"HTTP {status}")
+                                expected = ({"body": body.decode(), "headers": {"X-Case": "test"}} if mode == "full"
+                                            else {"body_bytes": len(body), "body_discarded": True, "header_count": 1})
+                                self.assertEqual(result["output"], {"status_code": status, **expected})
+                        self.assertTrue(stream.closed)
 
     def test_http_connector_rejects_missing_request_and_invalid_url_before_network_call(self):
         cases = [
@@ -1013,20 +873,7 @@ class ConnectorTests(TestCase):
             ({"method": "bad method"}, "request.method is invalid"),
         ]
 
-        for overrides, pattern in cases:
-            request = {"url": "http://127.0.0.1:1/not-called"}
-            request.update(overrides)
-            with self.subTest(overrides=overrides):
-                with patch("skill2workflow.connectors._open_http_request") as opener:
-                    with self.assertRaisesRegex(ConnectorExecutionError, pattern):
-                        execute_connector(
-                            {
-                                "id": "call_api",
-                                "type": "tool_call",
-                                "connector": {"id": "http", "kind": "http", "request": request},
-                            }
-                        )
-                opener.assert_not_called()
+        self.check_request_metadata(cases)
 
     def test_http_connector_rejects_oversized_request_metadata_before_network_call(self):
         cases = [
@@ -1044,20 +891,7 @@ class ConnectorTests(TestCase):
             ),
         ]
 
-        for overrides, pattern in cases:
-            request = {"url": "http://127.0.0.1:1/not-called"}
-            request.update(overrides)
-            with self.subTest(pattern=pattern):
-                with patch("skill2workflow.connectors._open_http_request") as opener:
-                    with self.assertRaisesRegex(ConnectorExecutionError, pattern):
-                        execute_connector(
-                            {
-                                "id": "call_api",
-                                "type": "tool_call",
-                                "connector": {"id": "http", "kind": "http", "request": request},
-                            }
-                        )
-                opener.assert_not_called()
+        self.check_request_metadata(cases)
 
     def test_wire_invalid_static_host_and_header_fail_before_credentials_and_transport(self):
         cases = (
@@ -1088,8 +922,7 @@ class ConnectorTests(TestCase):
                 self.assertNotIn("private-", detail)
 
     def test_wire_header_check_preserves_replacements_casing_order_and_latin1(self):
-        server = _ConnectorTestServer()
-        try:
+        with _http_peer() as server:
             for name in ("Authorization", "authorization"):
                 with self.subTest(name=name):
                     node = _credential_http_node(server.url("/success"))
@@ -1107,8 +940,6 @@ class ConnectorTests(TestCase):
                     self.assertEqual(sent["X-Fold"], "effective")
                     self.assertEqual(sent["Connection"], "close")
                     provider.resolve.assert_called_once_with("demo_api_token")
-        finally:
-            server.close()
 
     def test_wire_invalid_resolved_header_is_redacted_and_not_sent(self):
         node = _credential_http_node("http://127.0.0.1:9/")
@@ -1124,112 +955,30 @@ class ConnectorTests(TestCase):
         self.assertNotIn("private-token-canary", detail)
 
     def test_http_connector_rejects_non_json_body_before_network_call(self):
-        with self.assertRaisesRegex(
-            ConnectorExecutionError,
-            "^http connector request.body must be JSON serializable$",
-        ):
-            execute_connector(
-                _http_node(
-                    "http://127.0.0.1:1/not-called",
-                    method="POST",
-                    body={"not_json": object()},
-                )
-            )
-
-        # An unpaired surrogate fails while encoding the JSON string, after
-        # json.dumps has already accepted the value.  It must use the same
-        # fixed message rather than exposing the encoding exception.
-        with self.assertRaisesRegex(
-            ConnectorExecutionError,
-            "^http connector request.body must be JSON serializable$",
-        ):
-            execute_connector(
-                _http_node(
-                    "http://127.0.0.1:1/not-called",
-                    method="POST",
-                    body={"private": "\ud800"},
-                )
-            )
+        # JSON encoding rejects the object immediately and the surrogate when encoding its string.
+        for body in ({"not_json": object()}, {"private": "\ud800"}):
+            with self.subTest(field=next(iter(body))):
+                self.assert_http_refused(_http_node(UNUSED_URL, method="POST", body=body),
+                                         "^http connector request.body must be JSON serializable$")
 
     def test_http_connector_rejects_oversized_request_body_before_network_call(self):
-        oversized_body = {"payload": "x" * MAX_HTTP_PAYLOAD_BYTES}
-
-        with self.assertRaisesRegex(
-            ConnectorExecutionError,
-            f"http connector request body exceeds {MAX_HTTP_PAYLOAD_BYTES} bytes",
-        ):
-            execute_connector(
-                _http_node(
-                    "http://127.0.0.1:1/not-called",
-                    method="POST",
-                    body=oversized_body,
-                )
-            )
-
-    def test_http_connector_rejects_oversized_success_response_before_persisting_it(self):
-        response = _FakeHTTPResponse(200, b"x" * (MAX_HTTP_PAYLOAD_BYTES + 1))
-
-        with patch("skill2workflow.connectors._open_http_request", return_value=response):
-            with self.assertRaisesRegex(
-                ConnectorExecutionError,
-                f"http connector response body exceeds {MAX_HTTP_PAYLOAD_BYTES} bytes",
-            ):
-                execute_connector(_http_node("https://example.test/large"))
-
-        self.assertTrue(response.closed)
-
-    def test_http_connector_rejects_oversized_error_response_before_persisting_it(self):
-        response_body = BytesIO(b"x" * (MAX_HTTP_PAYLOAD_BYTES + 1))
-        error = urllib.error.HTTPError(
-            "https://example.test/large-error",
-            503,
-            "Service Unavailable",
-            {"Content-Type": "text/plain"},
-            response_body,
-        )
-
-        with patch(
-            "skill2workflow.connectors._open_http_request",
-            side_effect=error,
-        ):
-            with self.assertRaisesRegex(
-                ConnectorExecutionError,
-                f"http connector response body exceeds {MAX_HTTP_PAYLOAD_BYTES} bytes",
-            ):
-                execute_connector(_http_node("https://example.test/large-error"))
-
-        self.assertTrue(response_body.closed)
-
-    def test_http_connector_normalizes_invalid_utf8_response(self):
-        response = _FakeHTTPResponse(200, b"\xff\xfe")
-
-        with patch("skill2workflow.connectors._open_http_request", return_value=response):
-            with self.assertRaisesRegex(
-                ConnectorExecutionError,
-                "http connector response body must be valid UTF-8",
-            ):
-                execute_connector(_http_node("https://example.test/invalid"))
-
-        self.assertTrue(response.closed)
+        node = _http_node(UNUSED_URL, method="POST", body={"payload": "x" * MAX_HTTP_PAYLOAD_BYTES})
+        self.assert_http_refused(node, f"http connector request body exceeds {MAX_HTTP_PAYLOAD_BYTES} bytes")
 
     def test_http_connector_resolves_header_credentials_without_returning_secret(self):
-        server = _ConnectorTestServer()
-
-        try:
+        with _http_peer() as server:
             result = execute_connector(
                 _credential_http_node(server.url("/success")),
                 credential_provider=StaticCredentialProvider({"demo_api_token": "secret-token"}),
             )
-        finally:
-            server.close()
 
         self.assertEqual(result["status"], "completed")
         self.assertEqual(server.requests[0]["headers"]["Authorization"], "Bearer secret-token")
         self.assertNotIn("secret-token", json.dumps(result))
 
     def test_http_connector_rejects_redirect_before_replaying_credentials(self):
-        target = _ConnectorTestServer()
-        redirect = _RedirectConnectorTestServer(target.url("/success"))
+        target = _http_peer()
+        redirect = LoopbackServer(_RedirectConnectorRequestHandler, target_url=target.url("/success"))
 
         try:
             with self.assertRaisesRegex(
@@ -1237,7 +986,7 @@ class ConnectorTests(TestCase):
                 "http connector redirects are disabled",
             ):
                 execute_connector(
-                    _credential_http_node(redirect.url()),
+                    _credential_http_node(redirect.url("/redirect")),
                     credential_provider=StaticCredentialProvider({"demo_api_token": "secret-token"}),
                 )
         finally:
@@ -1247,8 +996,8 @@ class ConnectorTests(TestCase):
         self.assertEqual(target.requests, [])
 
     def test_http_connector_ignores_ambient_proxy_for_credentialed_request(self):
-        target = _ConnectorTestServer()
-        proxy = _ProxyConnectorTestServer()
+        target = _http_peer()
+        proxy = LoopbackServer(_ProxyConnectorRequestHandler)
         proxy_url = proxy.url()
         proxy_environment = {
             "http_proxy": proxy_url,
@@ -1277,28 +1026,12 @@ class ConnectorTests(TestCase):
         self.assertEqual(proxy.requests, [])
 
     def test_http_connector_enforces_exact_origin_allowlist_before_credentials(self):
-        server = _ConnectorTestServer()
-
-        try:
+        with _http_peer() as server:
             result = execute_connector(
-                _credential_http_node(server.url("/success")) | {
-                    "connector": {
-                        "id": "http",
-                        "kind": "http",
-                        "request": {
-                            "url": server.url("/success"),
-                            "allowed_origins": [server.origin()],
-                        },
-                        "credentials": [
-                            {
-                                "target": "header",
-                                "name": "Authorization",
-                                "handle": "demo_api_token",
-                                "prefix": "Bearer ",
-                            }
-                        ],
-                    }
-                },
+                {"id": "call_api", "type": "tool_call", "connector": {
+                    "id": "http", "kind": "http", "request": {"url": server.url("/success"), "allowed_origins": [server.url()]},
+                    "credentials": [bearer_header("demo_api_token")],
+                }},
                 credential_provider=StaticCredentialProvider({"demo_api_token": "secret-token"}),
             )
             self.assertEqual(result["status"], "completed")
@@ -1321,16 +1054,14 @@ class ConnectorTests(TestCase):
 
             oversized = _http_node(server.url("/success"))
             oversized["connector"]["request"]["allowed_origins"] = [
-                server.origin()
+                server.url()
             ] * (MAX_HTTP_ALLOWED_ORIGINS + 1)
             with self.assertRaisesRegex(ConnectorExecutionError, "allowed_origins exceeds"):
                 execute_connector(oversized)
-        finally:
-            server.close()
 
     def test_connector_runtime_enforces_service_origin_upper_bound_before_credentials(self):
-        server = _ConnectorTestServer()
-        runtime = ConnectorRuntime(http_allowed_origins=[server.origin()])
+        server = _http_peer()
+        runtime = ConnectorRuntime(http_allowed_origins=[server.url()])
 
         try:
             result = runtime.execute_connector(
@@ -1364,10 +1095,68 @@ class ConnectorTests(TestCase):
         finally:
             server.close()
 
+    def test_mapped_destination_shares_review_and_execution_origin_checks(self):
+        from urllib.parse import urlsplit
+        from skill2workflow.preflight import _http_request_status
+        with _http_peer() as server:
+            origin = server.url()
+            runtime = ConnectorRuntime(http_allowed_origins=[origin])
+            self.assertIs(type(runtime.http_allowed_origins), tuple)
+            url = server.url("/read")
+            node = _http_node(url)
+            request = node["connector"]["request"]
+            request.update(
+                allowed_origins=[origin + "/"],
+                input_mapping=[{"from": "/input/v", "to": "/query/q"}],
+            )
+            calls = []
+
+            def parse(value, *args, **kwargs):
+                calls.append(value)
+                return urlsplit(value, *args, **kwargs)
+
+            with patch("skill2workflow.connectors.urlsplit", side_effect=parse), \
+                    patch("skill2workflow.http_assertions.urlsplit", side_effect=parse):
+                self.assertEqual(_http_request_status(node["connector"], runtime.http_allowed_origins), "configured")
+                result = runtime.execute_connector(node, context={"input": {"v": "example"}})
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual([r["path"] for r in server.requests], ["/read?q=example"])
+            self.assertEqual(calls.count(origin), 2, "both entry points must validate the raw service policy")
+            self.assertEqual(calls.count(origin + "/"), 2, "both entry points must validate the raw workflow policy")
+            self.assertEqual(calls.count(url), 2, "each entry point should parse the fixed target once")
+            self.assertEqual(calls.count(url + "?q=example"), 1, "execution should check the final mapped target once")
+
+            for bad_policy, expected in (
+                ([origin, origin + "/config"], "http connector request.allowed_origins[1] must not contain a path, query, or fragment"),
+                (["http://localhost"], "http connector request URL is not in allowed_origins"),
+            ):
+                with self.subTest(policy=bad_policy):
+                    request["allowed_origins"] = bad_policy
+                    self.assertEqual(_http_request_status(node["connector"], runtime.http_allowed_origins), "workflow_origin_blocked")
+                    with self.assertRaises(ConnectorExecutionError) as raised:
+                        runtime.execute_connector(node, context={"input": {"v": "example"}})
+                    self.assertEqual(str(raised.exception), expected)
+            # Replacing the operator policy through the SDK still validates raw
+            # tuples completely and takes precedence over the invalid workflow policy.
+            runtime.http_allowed_origins = (origin, origin + "/config")
+            self.assertEqual(_http_request_status(node["connector"], runtime.http_allowed_origins), "service_origin_blocked")
+            with self.assertRaises(ConnectorExecutionError) as raised:
+                runtime.execute_connector(node, context={"input": {"v": "example"}})
+            self.assertEqual(str(raised.exception), "service runtime.http_allowed_origins[1] must not contain a path, query, or fragment")
+            self.assertEqual(len(server.requests), 1)
+
+    def test_runtime_preserves_use_time_limit_for_expanding_canonical_origin(self):
+        # A configuration entry fits the input limit but Unicode lowercase
+        # expands its canonical spelling. Report the original use-site error.
+        origin = "http://" + "İ" * ((MAX_HTTP_ORIGIN_BYTES - 7) // 2)
+        runtime = ConnectorRuntime(http_allowed_origins=[origin])
+        with self.assertRaises(ConnectorExecutionError) as raised:
+            runtime.execute_connector(_http_node("http://127.0.0.1/read"))
+        self.assertEqual(str(raised.exception), f"service runtime.http_allowed_origins[0] exceeds {MAX_HTTP_ORIGIN_BYTES} bytes")
+
     def test_origin_allowlists_admit_long_targets_without_relaxing_either_boundary(self):
-        server = _ConnectorTestServer()
-        try:
-            origin = server.origin()
+        with _http_peer() as server:
+            origin = server.url()
             runtime = ConnectorRuntime(http_allowed_origins=[origin])
             static_path = '/read/' + 'x' * (MAX_HTTP_ORIGIN_BYTES + 100)
             static = _http_node(server.url(static_path))
@@ -1408,8 +1197,6 @@ class ConnectorTests(TestCase):
                 transport.assert_not_called()
             provider.resolve.assert_not_called()
             self.assertEqual(len(server.requests), 2)
-        finally:
-            server.close()
 
     def test_service_origin_policy_normalizes_and_rejects_ambiguous_values(self):
         self.assertEqual(
@@ -1435,14 +1222,14 @@ class ConnectorTests(TestCase):
     def test_http_connector_normalizes_transport_failures_without_leaking_details(self):
         private_marker = "private-target-detail-should-not-leak"
         failures = [
-            (urllib.error.URLError(f"connection failed for {private_marker}"), "http connector request failed"),
+            (httpx.ConnectError(f"connection failed for {private_marker}"), "http connector request failed"),
             (OSError(f"socket failed for {private_marker}"), "http connector request failed"),
             (TimeoutError(f"timeout while contacting {private_marker}"), "http connector timed out"),
-            (urllib.error.URLError(TimeoutError(f"timeout while contacting {private_marker}")), "http connector timed out"),
+            (httpx.ReadTimeout(f"timeout while contacting {private_marker}"), "http connector timed out"),
         ]
         for failure, expected in failures:
             with self.subTest(expected=expected, failure=type(failure).__name__):
-                with patch("skill2workflow.connectors._open_http_request", side_effect=failure):
+                with patch("skill2workflow.adapters.http.request_bytes", side_effect=failure):
                     with self.assertRaisesRegex(ConnectorExecutionError, f"^{expected}$") as raised:
                         execute_connector(_http_node("https://provider.example.test/private"))
                 self.assertNotIn(private_marker, str(raised.exception))
@@ -1457,36 +1244,20 @@ class ConnectorTests(TestCase):
         self.assertNotIn(private_marker, str(raised.exception))
         self.assertNotIn(private_marker, ''.join(traceback.format_exception(type(raised.exception), raised.exception,
                                                                            raised.exception.__traceback__)))
-        with patch('skill2workflow.connectors._open_http_request',
-                   side_effect=http.client.BadStatusLine('private-provider-canary')):
+        with patch('skill2workflow.adapters.http.request_bytes',
+                   side_effect=httpx.RemoteProtocolError('private-provider-canary')):
             with self.assertRaisesRegex(ConnectorExecutionError, '^http connector request failed$') as raised:
                 execute_connector(_http_node('http://127.0.0.1:9/'))
         self.assertNotIn('private-provider-canary', str(raised.exception))
 
     def test_malformed_provider_status_is_a_value_free_connector_failure(self):
-        class MalformedHandler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.connection.sendall(b'private-provider-canary\r\n\r\n')
-                self.close_connection = True
-
-            def log_message(self, *args):
-                pass
-
-        server = HTTPServer(('127.0.0.1', 0), MalformedHandler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            url = 'http://127.0.0.1:' + str(server.server_address[1]) + '/'
+        with LoopbackServer(MalformedStatusHandler, methods=("GET",), recover=False) as server:
+            url = server.url("/")
             with self.assertRaisesRegex(ConnectorExecutionError, '^http connector request failed$') as raised:
                 execute_connector(_http_node(url))
             details = ''.join(traceback.format_exception(type(raised.exception), raised.exception,
                                                          raised.exception.__traceback__))
             self.assertNotIn('private-provider-canary', details)
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=2)
-        self.assertFalse(thread.is_alive())
 
     def test_hostname_encoding_error_is_a_value_free_failure(self):
         private_marker = 'private-host-canary'
@@ -1499,13 +1270,9 @@ class ConnectorTests(TestCase):
         self.assertNotIn(private_marker, details)
 
     def test_http_connector_timeout_becomes_connector_execution_error(self):
-        server = _ConnectorTestServer()
-
-        try:
+        with _http_peer() as server:
             with self.assertRaisesRegex(ConnectorExecutionError, "timed out|timeout"):
                 execute_connector(_http_node(server.url("/slow"), timeout_ms=20))
-        finally:
-            server.close()
 
     def test_timeout_seconds_converts_positive_milliseconds_and_defaults_invalid_values(self):
         self.assertEqual(_timeout_seconds(2500), 2.5)
@@ -1513,6 +1280,11 @@ class ConnectorTests(TestCase):
         self.assertEqual(_timeout_seconds(0), 5.0)
         self.assertEqual(_timeout_seconds(-100), 5.0)
         self.assertEqual(_timeout_seconds("2000"), 5.0)
+
+
+def _successful_transport():
+    return patch("skill2workflow.connectors._open_http_request",
+                 return_value=(200, {"Content-Type": "application/octet-stream"}, b"{}"))
 
 
 def _http_node(
@@ -1543,124 +1315,52 @@ def _http_node(
     }
 
 
+def _mapping(name, destination, *, required=True):
+    return {"from": "/input/" + name, "to": destination, "required": required}
+
+
+def _customer_body(server, *, required):
+    return _http_node(server.url("/success"), method="POST", body={"source": "static"},
+                      input_mapping=[_mapping("customer_id", "/body/customer_id", required=required)])
+
+
 def _credential_http_node(url, handle="demo_api_token"):
     node = _http_node(url)
-    node["connector"]["credentials"] = [
-        {
-            "target": "header",
-            "name": "Authorization",
-            "handle": handle,
-            "prefix": "Bearer ",
-        }
-    ]
+    node["connector"]["credentials"] = [bearer_header(handle)]
     return node
 
 
 def _local_echo_node(handle="demo_api_token"):
-    return {
-        "id": "call_echo",
-        "type": "tool_call",
-        "connector": {
-            "id": "local_echo",
-            "kind": "local_echo",
-            "request": {
-                "body": {"source": "connector-test"},
-                "input_mapping": [
-                    {"from": "/input/customer_id", "to": "/body/customer_id", "required": True},
-                ],
-            },
-            "credentials": [
-                {
-                    "target": "header",
-                    "name": "Authorization",
-                    "handle": handle,
-                    "prefix": "Bearer ",
-                }
-            ],
-        },
-    }
+    return {"id": "call_echo", "type": "tool_call", "connector": local_echo_binding("connector-test", handle)}
 
 
-def _load_local_echo_fixture():
-    path = Path(__file__).resolve().parents[1] / "examples" / "connectors" / "local_echo_connector.py"
-    spec = importlib.util.spec_from_file_location("local_echo_connector", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def _echo_reply(output, *, status="completed", **fields):
+    """Exercise result normalization through a registered extension using the real fixture manifest."""
+    fixture = load_echo_module()
+
+    def execute(_binding, credential_provider=None, context=None):
+        return {"status": status, "connector": {"id": "local_echo", "kind": "local_echo"}, "output": output, **fields}
+
+    runtime = ConnectorRuntime([ExternalConnector(fixture.MANIFEST, execute)])
+    return runtime.execute_connector(_local_echo_node())
 
 
-class _ConnectorRequestHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self._handle()
+def _http_peer():
+    return LoopbackServer(_ConnectorRequestHandler, methods=("GET", "POST", "PUT"))
 
-    def do_POST(self):
-        self._handle()
 
-    def do_PUT(self):
-        self._handle()
+class _ConnectorRequestHandler(ConnectorHandler):
+    do_PUT = ConnectorHandler.do_POST
 
-    def _handle(self):
-        length = int(self.headers.get("Content-Length", "0"))
-        raw_body = self.rfile.read(length).decode("utf-8")
-        body = json.loads(raw_body) if raw_body else None
-        self.server.requests.append(
-            {
-                "method": self.command,
-                "path": self.path,
-                "headers": dict(self.headers.items()),
-                "body": body,
-            }
-        )
-
+    def reply(self):
         if self.path == "/slow":
             time.sleep(0.25)
-            self._send_json(200, {"ok": True})
-            return
-
-        if self.path == "/fail":
-            self._send_json(503, {"error": "unavailable"})
-            return
-
-        self._send_json(201, {"ok": True})
-
-    def _send_json(self, status_code, payload):
-        raw = json.dumps(payload).encode("utf-8")
-        self.send_response(status_code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        try:
-            self.wfile.write(raw)
-        except (BrokenPipeError, ConnectionResetError):
-            return
-
-    def log_message(self, format, *args):
-        return
-
-
-class _ConnectorTestServer:
-    def __init__(self):
-        self._server = HTTPServer(("127.0.0.1", 0), _ConnectorRequestHandler)
-        self._server.requests = []
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
-
-    def url(self, path):
-        host, port = self._server.server_address
-        return f"http://{host}:{port}{path}"
-
-    def origin(self):
-        host, port = self._server.server_address
-        return f"http://{host}:{port}"
-
-    @property
-    def requests(self):
-        return self._server.requests
-
-    def close(self):
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=2)
+            status, body = 200, {"ok": True}
+        elif self.path == "/fail":
+            status, body = 503, {"error": "unavailable"}
+        else:
+            status, body = 201, {"ok": True}
+        send_json(self, status, body, headers={"Cache-Control": None})
 
 
 class _RedirectConnectorRequestHandler(BaseHTTPRequestHandler):
@@ -1671,23 +1371,6 @@ class _RedirectConnectorRequestHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format, *args):
         return
-
-
-class _RedirectConnectorTestServer:
-    def __init__(self, target_url):
-        self._server = HTTPServer(("127.0.0.1", 0), _RedirectConnectorRequestHandler)
-        self._server.target_url = target_url
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
-
-    def url(self):
-        host, port = self._server.server_address
-        return f"http://{host}:{port}/redirect"
-
-    def close(self):
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=2)
 
 
 class _ProxyConnectorRequestHandler(BaseHTTPRequestHandler):
@@ -1702,49 +1385,3 @@ class _ProxyConnectorRequestHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format, *args):
         return
-
-
-class _ProxyConnectorTestServer:
-    def __init__(self):
-        self._server = HTTPServer(("127.0.0.1", 0), _ProxyConnectorRequestHandler)
-        self._server.requests = []
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
-
-    def url(self):
-        host, port = self._server.server_address
-        return f"http://{host}:{port}"
-
-    @property
-    def requests(self):
-        return self._server.requests
-
-    def close(self):
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=2)
-
-
-class _FakeHTTPResponse:
-    def __init__(self, status, payload):
-        self.status = status
-        self.headers = {"Content-Type": "application/octet-stream"}
-        self._payload = payload
-        self._offset = 0
-        self.closed = False
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_value, traceback):
-        self.close()
-
-    def read(self, amount=-1):
-        if amount is None or amount < 0:
-            amount = len(self._payload) - self._offset
-        start = self._offset
-        self._offset += amount
-        return self._payload[start:self._offset]
-
-    def close(self):
-        self.closed = True

@@ -7,7 +7,7 @@ from unittest.mock import patch
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.preflight import build_workflow_preflight
 from skill2workflow.service_client import (
-    ServiceActionError, fetch_workflow_preflight, post_workflow_release, post_workflow_trigger,
+    ServiceActionError, fetch_workflow_preflight, preflight_workflow, post_workflow_release, post_workflow_trigger,
 )
 from skill2workflow.triggers import MAX_TRIGGER_INPUT_BYTES
 from tests.test_approval_review import _invoke
@@ -152,7 +152,7 @@ class GuardedServiceTriggerTests(TestCase):
 
             def replace_input_after_check(*positional, **keywords):
                 self.assertTrue(keywords.get("http_request_checks"))
-                report = fetch_workflow_preflight(*positional, **keywords)
+                report = preflight_workflow(*positional, **keywords)
                 input_path.write_text('{"term":"not-checked"}', encoding="utf-8")
                 return report
 
@@ -175,7 +175,7 @@ class GuardedServiceTriggerTests(TestCase):
 
                 good = _arguments(url, config.auth_token_file, input_path, fixed_version,
                                   mode="--require-ready-http-request")
-                with patch("skill2workflow.service_client.fetch_workflow_preflight",
+                with patch("skill2workflow.service_client.preflight_workflow",
                            side_effect=replace_input_after_check):
                     code, out, errors = _invoke(good)
                 self.assertEqual((code, errors), (0, ""))
@@ -261,11 +261,11 @@ class GuardedServiceTriggerTests(TestCase):
                 input_path.write_text('{"term":"checked-value"}', encoding="utf-8")
 
                 def replace_input_after_check(*positional, **keywords):
-                    report = fetch_workflow_preflight(*positional, **keywords)
+                    report = preflight_workflow(*positional, **keywords)
                     input_path.write_text('{"term":"not-checked"}', encoding="utf-8")
                     return report
 
-                with patch("skill2workflow.service_client.fetch_workflow_preflight",
+                with patch("skill2workflow.service_client.preflight_workflow",
                            side_effect=replace_input_after_check):
                     code, out, errors = _invoke(args)
                 self.assertEqual((code, errors), (0, ""))
@@ -321,14 +321,14 @@ class GuardedServiceTriggerTests(TestCase):
             input_path.write_text("{}", encoding="utf-8")
 
             def deprecate_after_check(*positional, **keywords):
-                report = fetch_workflow_preflight(*positional, **keywords)
-                self.assertTrue(report["ready"])
-                self.assertEqual(report["workflow"]["status"], "published")
+                report = preflight_workflow(*positional, **keywords)
+                self.assertTrue(report.ready)
+                self.assertEqual(report.workflow.status, "published")
                 control.deprecate_workflow(WORKFLOW_ID, VERSION)
                 return report
 
             with _runtime(config) as (host, port), \
-                    patch("skill2workflow.service_client.fetch_workflow_preflight",
+                    patch("skill2workflow.service_client.preflight_workflow",
                           side_effect=deprecate_after_check):
                 code, out, errors = _invoke(_arguments(f"http://{host}:{port}", config.auth_token_file, input_path))
             self.assertEqual((code, out), (1, ""))
@@ -338,7 +338,7 @@ class GuardedServiceTriggerTests(TestCase):
 
     def test_trigger_body_budget_is_checked_before_preflight_or_network(self):
         trigger_input = {"term": "x" * (MAX_TRIGGER_INPUT_BYTES - len('{"term":""}'))}
-        with patch("skill2workflow.service_client.fetch_workflow_preflight") as preflight, \
+        with patch("skill2workflow.service_client.preflight_workflow") as preflight, \
                 patch("skill2workflow.service_client._request_json") as request:
             with self.assertRaises(ServiceActionError) as caught:
                 post_workflow_trigger("https://service.example", Path("/unused/token"),

@@ -1,16 +1,62 @@
 import os
-import subprocess
-import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from textwrap import dedent
-from unittest import TestCase
 from unittest.mock import patch
 
 from skill2workflow.parser import MAX_SKILL_FILE_BYTES, parse_skill_file, parse_skill_text
+from tests.support.file_races import BoundedReadChecks, fifo_child
+from tests.support.state import StateWorkspaceTestCase
 
 
-class ParserTests(TestCase):
+def _parse_document(source):
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "SKILL.md"
+        path.write_text(dedent(source), encoding="utf-8")
+        return parse_skill_file(path)
+
+
+class ParserTests(BoundedReadChecks, StateWorkspaceTestCase):
+    size_error = f"SKILL.md exceeds {MAX_SKILL_FILE_BYTES} bytes"
+
+    def test_adjacent_multiline_comments_keep_their_context_and_latest_source_line(self):
+        from skill2workflow.frontmatter import SkillCommentError
+
+        for prefix, description in (
+            ("", "SKILL.md standalone comment must not share a line with visible text or declarations"),
+            ("- ", "SKILL.md list comment closing line must not contain visible text"),
+            ("- Prepare ", "SKILL.md inline comment closing line must not contain visible text or declarations"),
+        ):
+            with self.subTest(prefix=prefix):
+                source = "## Checklist\n" + prefix + "<!-- first\n--> <!-- second\n"
+                for tail, code, line, message in (
+                    ("", "unclosed_html_comment", 3, "Unclosed SKILL.md HTML comment"),
+                    ("--> visible\n", "ambiguous_html_comment", 4, description),
+                ):
+                    with self.assertRaises(SkillCommentError) as error:
+                        parse_skill_text(source + tail)
+                    problem = error.exception
+                    self.assertEqual((problem.code, problem.line, str(problem)), (code, line, message))
+
+    def test_commonmark_setext_process_and_indented_code_preserve_source_lines(self):
+        source = ("---\nname: review\n---\nSteps\n-----\n"
+                  "1. Review <!-- skill2workflow: human_gate -->\n2. Complete\n")
+        ir = parse_skill_text(source, require_ordered_steps=True)
+        self.assertEqual([(s["line"], s["title"]) for s in ir["ordered_step_details"]], [(6, "Review"), (7, "Complete")])
+        sample = ("## Checklist\n\n    1. Example <!-- skill2workflow: human_gate -->\n"
+                  "    2. Run private command\n\n1. Record result\n")
+        ir = parse_skill_text(sample, require_ordered_steps=True)
+        self.assertEqual(ir["ordered_steps"], ["Record result"])
+        self.assertEqual(ir["human_gates"], [])
+        self.assertEqual(ir["tool_hints"], [])
+
+    def test_literal_html_example_is_inert_while_explicit_steps_below_it_still_compile(self):
+        source = ("## Checklist\n<pre>\n1. Run private example <!-- skill2workflow: human_gate -->\n"
+                  "</pre>\n\n1. Review the actual request\n")
+        ir = parse_skill_text(source, require_ordered_steps=True)
+        self.assertEqual(ir["ordered_steps"], ["Review the actual request"])
+        self.assertNotIn("private example", str(ir["human_gates"] + ir["tool_hints"]))
+
     def test_utf8_signature_preserves_workflow_identity_and_source_lines(self):
         from skill2workflow.compiler import compile_ir_to_workflow
         from skill2workflow.parser import read_skill_text
@@ -224,37 +270,10 @@ class ParserTests(TestCase):
     def test_skill_path_swapped_to_fifo_does_not_block_reader(self):
         if not hasattr(os, 'mkfifo') or not hasattr(os, 'O_NONBLOCK'):
             self.skipTest('requires POSIX FIFO and nonblocking open')
-        import skill2workflow.parser as parser_module
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / 'SKILL.md'
             path.write_text('# Original Skill\n', encoding='utf-8')
-            package_root = str(Path(parser_module.__file__).resolve().parent.parent)
-            script = '''
-import os, sys
-from pathlib import Path
-from unittest.mock import patch
-sys.path.insert(0, sys.argv[1])
-from skill2workflow.parser import parse_skill_file
-path = Path(sys.argv[2])
-real_open = os.open
-def replace_with_fifo(candidate, flags, *args, **kwargs):
-    if Path(candidate) == path:
-        path.unlink()
-        os.mkfifo(path, 0o600)
-    return real_open(candidate, flags, *args, **kwargs)
-with patch('skill2workflow.parser.os.open', side_effect=replace_with_fifo):
-    try:
-        parse_skill_file(path)
-    except ValueError as error:
-        print(str(error))
-    else:
-        raise SystemExit(2)
-'''
-            try:
-                result = subprocess.run([sys.executable, '-I', '-c', script, package_root, str(path)],
-                                        capture_output=True, text=True, timeout=5)
-            except subprocess.TimeoutExpired:
-                self.fail('Skill reader blocked after the checked file was replaced with a FIFO')
+            result = fifo_child(self, path, swap='before-open', timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('SKILL.md changed while being read', result.stdout)
             self.assertNotIn(tmp, result.stdout + result.stderr)
@@ -262,42 +281,15 @@ with patch('skill2workflow.parser.os.open', side_effect=replace_with_fifo):
     def test_skill_cli_entries_reject_a_swapped_fifo_without_output_or_workspace(self):
         if not hasattr(os, 'mkfifo') or not hasattr(os, 'O_NONBLOCK'):
             self.skipTest('requires POSIX FIFO and nonblocking open')
-        import skill2workflow.parser as parser_module
-        package_root = str(Path(parser_module.__file__).resolve().parent.parent)
-        script = '''
-import os, sys
-from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
-from pathlib import Path
-from unittest.mock import patch
-sys.path.insert(0, sys.argv[1])
-from skill2workflow.cli import main
-path, workspace, command = Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]
-real_open = os.open
-def replace_with_fifo(candidate, flags, *args, **kwargs):
-    if Path(candidate) == path:
-        path.unlink()
-        os.mkfifo(path, 0o600)
-    return real_open(candidate, flags, *args, **kwargs)
-args = ([command, str(path)] if command in ('parse', 'compile') else
-        ['quickstart', '--root', str(workspace), '--skill', str(path), '--dry-run'])
-out, err = StringIO(), StringIO()
-with patch('skill2workflow.parser.os.open', side_effect=replace_with_fifo), redirect_stdout(out), redirect_stderr(err):
-    status = main(args)
-if status != 1 or out.getvalue() or err.getvalue() != 'SKILL.md changed while being read\\n' or workspace.exists():
-    raise SystemExit(2)
-'''
         for command in ('parse', 'compile', 'quickstart'):
             with self.subTest(command=command), TemporaryDirectory() as tmp:
                 path, workspace = Path(tmp) / 'SKILL.md', Path(tmp) / 'workspace'
                 path.write_text('# Original Skill\n', encoding='utf-8')
-                try:
-                    result = subprocess.run([sys.executable, '-I', '-c', script, package_root, str(path),
-                                             str(workspace), command], capture_output=True, text=True, timeout=5)
-                except subprocess.TimeoutExpired:
-                    self.fail(command + ' blocked on a swapped FIFO')
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout, '')
+                args = ([command, str(path)] if command in ('parse', 'compile') else
+                        ['quickstart', '--root', str(workspace), '--skill', str(path), '--dry-run'])
+                result = fifo_child(self, path, args, swap='before-open', timeout=5)
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (1, '', 'SKILL.md changed while being read\n'))
                 self.assertFalse(workspace.exists())
 
     def test_parse_bounded_skill_text_uses_an_explicit_non_path_source(self):
@@ -319,90 +311,35 @@ if status != 1 or out.getvalue() or err.getvalue() != 'SKILL.md changed while be
             parse_skill_text("x" * (MAX_SKILL_FILE_BYTES + 1))
 
     def test_parse_rejects_oversized_skill_before_opening(self):
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "SKILL.md"
-            path.write_bytes(b"# skill\n" + b"x" * MAX_SKILL_FILE_BYTES)
-
-            with patch("skill2workflow.parser.os.open") as open_file:
-                with self.assertRaisesRegex(
-                    ValueError,
-                    f"SKILL.md exceeds {MAX_SKILL_FILE_BYTES} bytes",
-                ):
-                    parse_skill_file(path)
-
-            open_file.assert_not_called()
+        self.assert_oversize_refused(self.root / "SKILL.md", parse_skill_file,
+                                     b"# skill\n" + b"x" * MAX_SKILL_FILE_BYTES, self.size_error)
 
     def test_parse_rejects_symlink_and_path_replacement(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            path = root / "SKILL.md"
-            outside = root / "outside.md"
-            outside.write_text("# outside", encoding="utf-8")
-            path.symlink_to(outside)
-
-            with self.assertRaisesRegex(ValueError, "regular non-symlink"):
-                parse_skill_file(path)
-
-            path.unlink()
-            path.write_text("# first", encoding="utf-8")
-            replacement = root / "replacement.md"
-            replacement.write_text("# replacement", encoding="utf-8")
-            real_open = os.open
-            replaced = False
-
-            def replace_before_open(open_path, flags, *args, **kwargs):
-                nonlocal replaced
-                if Path(open_path) == path and not replaced:
-                    replaced = True
-                    replacement.replace(path)
-                return real_open(open_path, flags, *args, **kwargs)
-
-            with patch("skill2workflow.parser.os.open", side_effect=replace_before_open):
-                with self.assertRaisesRegex(ValueError, "changed while being read"):
-                    parse_skill_file(path)
+        contents = ("# outside", "# first", "# replacement")
+        self.assert_substitution_refused(self.root / "SKILL.md", parse_skill_file, contents, "changed while being read")
 
     def test_parse_rejects_read_growth_past_bound(self):
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "SKILL.md"
-            path.write_text("# skill", encoding="utf-8")
-
-            with patch(
-                "skill2workflow.parser.os.read",
-                return_value=b"x" * (MAX_SKILL_FILE_BYTES + 1),
-            ):
-                with self.assertRaisesRegex(
-                    ValueError,
-                    f"SKILL.md exceeds {MAX_SKILL_FILE_BYTES} bytes",
-                ):
-                    parse_skill_file(path)
+        self.assert_growth_refused(self.root / "SKILL.md", parse_skill_file, '# skill',
+                                   MAX_SKILL_FILE_BYTES, self.size_error)
 
     def test_parse_standard_skill_into_ir(self):
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "SKILL.md"
-            path.write_text(
-                dedent(
-                    """\
-                    ---
-                    name: approval-flow
-                    description: Convert approval work into a controlled workflow.
-                    ---
+        ir = _parse_document("""\
+            ---
+            name: approval-flow
+            description: Convert approval work into a controlled workflow.
+            ---
 
-                    <HARD-GATE>
-                    Do NOT publish until the user approves the draft.
-                    </HARD-GATE>
+            <HARD-GATE>
+            Do NOT publish until the user approves the draft.
+            </HARD-GATE>
 
-                    ## Checklist
+            ## Checklist
 
-                    1. Explore project context
-                    2. Draft workflow
-                    3. Ask user for approval
-                    4. Publish workflow
-                    """
-                ),
-                encoding="utf-8",
-            )
-
-            ir = parse_skill_file(path)
+            1. Explore project context
+            2. Draft workflow
+            3. Ask user for approval
+            4. Publish workflow
+            """)
 
         self.assertEqual(ir["metadata"]["name"], "approval-flow")
         self.assertEqual(
@@ -434,28 +371,34 @@ if status != 1 or out.getvalue() or err.getvalue() != 'SKILL.md changed while be
         self.assertNotIn("## Checklist", ir["verification_rules"])
         self.assertNotIn("# Approval Flow Skill", ir["human_gates"])
 
+    def test_repeated_checklists_keep_source_order_and_guidance_scopes(self):
+        text = (
+            "## Checklist\n1. Draft the report\n"
+            "## Verification\n- Verify completion and ask user for approval\n"
+            "## Release checklist\n- Request manual approval\n"
+            "## Checklist\n3. Use HTTP to publish\n"
+            "## Workflow\n1. Unused numbered fallback\n"
+        )
+        ir = parse_skill_text(text, require_ordered_steps=True)
+        self.assertEqual([(step["line"], step["section"]) for step in ir["ordered_step_details"]],
+                         [(2, "Checklist"), (6, "Release checklist"), (8, "Checklist")])
+        self.assertEqual(ir["sections"]["Checklist"], "1. Draft the report\n3. Use HTTP to publish")
+        self.assertEqual(ir["human_gates"], ["- Request manual approval"])
+        self.assertEqual(ir["verification_rules"], ["- Verify completion and ask user for approval"])
+
     def test_parse_checkbox_checklist_without_checkbox_marker(self):
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "SKILL.md"
-            path.write_text(
-                dedent(
-                    """\
-                    ---
-                    name: tdd
-                    description: Test-first workflow.
-                    ---
+        ir = _parse_document("""\
+            ---
+            name: tdd
+            description: Test-first workflow.
+            ---
 
-                    ## Verification Checklist
+            ## Verification Checklist
 
-                    - [ ] Every new function has a test
-                    - [x] Watched each test fail before implementing
-                    - [ ] All tests pass
-                    """
-                ),
-                encoding="utf-8",
-            )
-
-            ir = parse_skill_file(path)
+            - [ ] Every new function has a test
+            - [x] Watched each test fail before implementing
+            - [ ] All tests pass
+            """)
 
         self.assertEqual(
             ir["ordered_steps"],
@@ -467,26 +410,17 @@ if status != 1 or out.getvalue() or err.getvalue() != 'SKILL.md changed while be
         )
 
     def test_parse_checklist_step_details_from_bold_title_and_dash_detail(self):
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "SKILL.md"
-            path.write_text(
-                dedent(
-                    """\
-                    ---
-                    name: brainstorming
-                    description: Design workflow.
-                    ---
+        ir = _parse_document("""\
+            ---
+            name: brainstorming
+            description: Design workflow.
+            ---
 
-                    ## Checklist
+            ## Checklist
 
-                    1. **Explore project context** — check files, docs, recent commits
-                    2. **Ask clarifying questions** - one at a time
-                    """
-                ),
-                encoding="utf-8",
-            )
-
-            ir = parse_skill_file(path)
+            1. **Explore project context** — check files, docs, recent commits
+            2. **Ask clarifying questions** - one at a time
+            """)
 
         self.assertEqual(
             ir["ordered_step_details"],
@@ -507,62 +441,44 @@ if status != 1 or out.getvalue() or err.getvalue() != 'SKILL.md changed while be
         )
 
     def test_parser_ignores_fenced_code_for_rule_hints(self):
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "SKILL.md"
-            path.write_text(
-                dedent(
-                    """\
-                    ---
-                    name: diagram-heavy
-                    description: Skill with process diagrams.
-                    ---
+        ir = _parse_document("""\
+            ---
+            name: diagram-heavy
+            description: Skill with process diagrams.
+            ---
 
-                    ## Checklist
+            ## Checklist
 
-                    1. Ask user for approval
+            1. Ask user for approval
 
-                    ## Process Flow
+            ## Process Flow
 
-                    ```dot
-                    "User approves design?" [shape=diamond];
-                    "Verify tests" -> "User approves design?";
-                    ```
+            ```dot
+            "User approves design?" [shape=diamond];
+            "Verify tests" -> "User approves design?";
+            ```
 
-                    ## Verification
+            ## Verification
 
-                    - Verify final output before completion.
-                    """
-                ),
-                encoding="utf-8",
-            )
-
-            ir = parse_skill_file(path)
+            - Verify final output before completion.
+            """)
 
         self.assertEqual(ir["human_gates"], ["1. Ask user for approval"])
         self.assertEqual(ir["verification_rules"], ["- Verify final output before completion."])
 
     def test_human_gate_hints_do_not_treat_self_review_as_human_approval(self):
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "SKILL.md"
-            path.write_text(
-                dedent(
-                    """\
-                    ---
-                    name: review-gates
-                    description: Distinguish self-review from user approval.
-                    ---
+        ir = _parse_document("""\
+            ---
+            name: review-gates
+            description: Distinguish self-review from user approval.
+            ---
 
-                    ## Checklist
+            ## Checklist
 
-                    1. Spec self-review
-                    2. User reviews written spec
-                    3. Wait for user approval
-                    """
-                ),
-                encoding="utf-8",
-            )
-
-            ir = parse_skill_file(path)
+            1. Spec self-review
+            2. User reviews written spec
+            3. Wait for user approval
+            """)
 
         self.assertEqual(
             ir["human_gates"],
@@ -573,29 +489,20 @@ if status != 1 or out.getvalue() or err.getvalue() != 'SKILL.md changed while be
         )
 
     def test_human_gate_hints_skip_verification_section(self):
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "SKILL.md"
-            path.write_text(
-                dedent(
-                    """\
-                    ---
-                    name: approval-audit
-                    description: Avoid mixing verification and approval gates.
-                    ---
+        ir = _parse_document("""\
+            ---
+            name: approval-audit
+            description: Avoid mixing verification and approval gates.
+            ---
 
-                    ## Checklist
+            ## Checklist
 
-                    1. Ask user for approval
+            1. Ask user for approval
 
-                    ## Verification
+            ## Verification
 
-                    - Check that all approval events were recorded.
-                    """
-                ),
-                encoding="utf-8",
-            )
-
-            ir = parse_skill_file(path)
+            - Check that all approval events were recorded.
+            """)
 
         self.assertEqual(ir["human_gates"], ["1. Ask user for approval"])
         self.assertEqual(

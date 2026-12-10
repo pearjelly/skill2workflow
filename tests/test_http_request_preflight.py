@@ -1,23 +1,21 @@
 import copy
 import json
-import threading
-from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from skill2workflow.cli import main
 from skill2workflow.compiler import compile_ir_to_workflow
 from skill2workflow.connectors import MAX_HTTP_ORIGIN_BYTES, MAX_HTTP_PAYLOAD_BYTES, MAX_HTTP_URL_BYTES
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.parser import parse_skill_text
 from skill2workflow.preflight import build_workflow_preflight, build_workflow_release_preflight, render_workflow_preflight_text
-from skill2workflow.service import RuntimeService
+from tests.support.runtime import serving
 from skill2workflow.service_client import ServiceActionError, fetch_workflow_preflight
+from tests.support.review import HTTP_CREDENTIALS, HTTP_SEND, no_calls
 from tests.test_service import _service_config
+from tests.support.cli import invoke_cli
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,10 +44,7 @@ class HttpRequestPreflightTests(TestCase):
         def invoke(*args, supplied):
             path = Path(tmp) / "input.json"
             path.write_bytes(supplied)
-            out, err = StringIO(), StringIO()
-            with redirect_stdout(out), redirect_stderr(err):
-                status = main([str(arg) for arg in (*args, "--input", path)])
-            return status, out.getvalue(), err.getvalue()
+            return invoke_cli(*args, "--input", path)
 
         workflow = _example()
         node = _call(workflow)
@@ -153,7 +148,7 @@ class HttpRequestPreflightTests(TestCase):
                 self.assertEqual(mapping.call_count, calls)
             checks = {row.split()[1]: row.split('; http_mapping_check=')[1].split(';')[0]
                       for row in text.splitlines() if '; http_mapping_check=' in row}
-            self.assertEqual(checks, dict(zip((first['id'], second['id']), expected)))
+            self.assertEqual(checks, dict(zip((first['id'], second['id']), expected, strict=False)))
             self.assertNotIn('private-', text)
             self.assertEqual(report, original)
             return text
@@ -239,9 +234,7 @@ class HttpRequestPreflightTests(TestCase):
             ((other,), [allowed], 'service_origin_blocked', 'http_service_origin_blocked', 'url'),
             ((other,), [other], 'service_origin_blocked', 'http_service_origin_blocked', 'url'),
         ):
-            with self.subTest(status=status), patch('socket.getaddrinfo') as dns, \
-                    patch('skill2workflow.connectors._open_http_request') as transport, \
-                    patch('skill2workflow.connectors._apply_http_credentials') as credentials:
+            with self.subTest(status=status), no_calls('socket.getaddrinfo', HTTP_SEND, HTTP_CREDENTIALS):
                 binding['request']['allowed_origins'] = declared
                 options = {'service_http_allowed_origins': service} if service is not None else {}
                 report = build_workflow_preflight(workflow, http_request_checks=True, **options)
@@ -255,9 +248,6 @@ class HttpRequestPreflightTests(TestCase):
                 self.assertNotIn('private-', (json.dumps(report) + render_workflow_preflight_text(report)).lower())
                 self.assertTrue(build_workflow_preflight(workflow)['ready'])
                 self.assertTrue(build_workflow_preflight(workflow, http_mapping_checks=True)['ready'])
-                dns.assert_not_called()
-                transport.assert_not_called()
-                credentials.assert_not_called()
 
         binding['request']['allowed_origins'] = [other]
         binding['request']['input_mapping'] = [{'from': '/input/q', 'to': '/query/q'}]
@@ -390,9 +380,7 @@ class HttpRequestPreflightTests(TestCase):
             with self.assertRaisesRegex(ValueError, "requires connector.request"):
                 control.publish_workflow(workflow)
             self.assertEqual(control.list_workflows(), [])
-        with patch('skill2workflow.connectors._open_http_request') as network, patch(
-            'skill2workflow.connectors._apply_http_credentials',
-        ) as credentials:
+        with no_calls(HTTP_SEND, HTTP_CREDENTIALS):
             report = build_workflow_preflight(workflow, http_request_checks=True)
         self.assertEqual(report['schema_version'], 'skill2workflow-workflow-preflight-0.3.0')
         self.assertFalse(report['ready'])
@@ -401,8 +389,6 @@ class HttpRequestPreflightTests(TestCase):
                                               'node_id': node['id'], 'path': ['connector', 'request']}])
         self.assertEqual(report['summary']['blocked_node_count'], 1)
         self.assertEqual(workflow, original)
-        network.assert_not_called()
-        credentials.assert_not_called()
 
     def test_static_request_issues_are_visible_when_input_is_invalid(self):
         for request, status, code, path in (
@@ -445,16 +431,12 @@ class HttpRequestPreflightTests(TestCase):
             ({'X-Example': '\u4e2d'}, 'invalid_metadata'),
         ):
             with self.subTest(status=status, keys=tuple(headers)), \
-                    patch('socket.getaddrinfo') as dns, patch('socket.create_connection') as connect, \
-                    patch('skill2workflow.connectors._apply_http_credentials') as resolve:
+                    no_calls('socket.getaddrinfo', 'socket.create_connection', HTTP_CREDENTIALS):
                 connector['request'] = {'url': 'https://b\u00fccher.example.invalid/check', 'headers': headers}
                 report = build_workflow_preflight(workflow, http_request_checks=True)
                 self.assertEqual(report['http_requests'], [{'node_id': 'call_api', 'status': status}])
                 self.assertEqual(report['ready'], status == 'configured')
                 self.assertNotIn('private-handle-canary', json.dumps(report))
-                dns.assert_not_called()
-                connect.assert_not_called()
-                resolve.assert_not_called()
                 self.assertTrue(build_workflow_preflight(workflow, http_mapping_checks=True)['ready'])
         # An otherwise encodable hostname may need a compatible explicit Host.
         connector['request'] = {'url': 'https://\u4f8b.example.invalid/check', 'headers': {'Host': 'xn--fsq.example.invalid'}}
@@ -525,7 +507,7 @@ class HttpRequestPreflightTests(TestCase):
 
         # Static request findings fill the issue list. The last two nodes
         # still distinguish a present query source from a value check that ran.
-        for node, source in zip(chain[-2:], ('present', 'absent')):
+        for node, source in zip(chain[-2:], ('present', 'absent'), strict=True):
             node['connector']['request'] = {'url': 'https://example.invalid',
                                             'input_mapping': [{'from': '/input/' + source, 'to': '/query/q'}]}
         report = build_workflow_preflight(workflow, {'present': {}}, input_present=True, http_request_checks=True)
@@ -539,17 +521,15 @@ class HttpRequestPreflightTests(TestCase):
             draft = _unconfigured_http_workflow()
             _call(draft)['metadata']['source']['file'] = 'private-source-location'
             workflow.write_text(json.dumps(draft), encoding='utf-8')
-            stdout, stderr = StringIO(), StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                status = main(['preflight', str(workflow), '--http-request-checks', '--format', 'text'])
-        self.assertEqual((status, stderr.getvalue()), (1, ''))
-        self.assertIn('BLOCKED', stdout.getvalue())
-        self.assertIn('Configure an explicit HTTP request', stdout.getvalue())
+            status, stdout, stderr = invoke_cli('preflight', str(workflow), '--http-request-checks', '--format', 'text')
+        self.assertEqual((status, stderr), (1, ''))
+        self.assertIn('BLOCKED', stdout)
+        self.assertIn('Configure an explicit HTTP request', stdout)
         index = draft['nodes'].index(_call(draft))
-        self.assertIn(f'(DSL /nodes/{index}/connector/request)', stdout.getvalue())
-        self.assertIn('Add a request object with a url field', stdout.getvalue())
-        self.assertIn('; http_request=missing_request; recorded Skill line 4', stdout.getvalue())
-        self.assertNotIn('private-source-location', stdout.getvalue())
+        self.assertIn(f'(DSL /nodes/{index}/connector/request)', stdout)
+        self.assertIn('Add a request object with a url field', stdout)
+        self.assertIn('; http_request=missing_request; recorded Skill line 4', stdout)
+        self.assertNotIn('private-source-location', stdout)
 
     def test_request_text_distinguishes_empty_check_from_older_reports(self):
         draft = compile_ir_to_workflow(parse_skill_text('# Example\n## Steps\n1. Review\n'))
@@ -582,21 +562,17 @@ class HttpRequestPreflightTests(TestCase):
 
     def test_cli_repair_from_reported_pointer_and_recheck_without_executing(self):
         draft = _unconfigured_http_workflow()
-        with TemporaryDirectory() as tmp, patch('socket.getaddrinfo') as dns, \
-                patch('skill2workflow.connectors._open_http_request') as transport, \
-                patch('skill2workflow.connectors._apply_http_credentials') as credentials:
+        with TemporaryDirectory() as tmp, no_calls('socket.getaddrinfo', HTTP_SEND, HTTP_CREDENTIALS):
             file = Path(tmp) / 'export.workflow.json'
 
             def check():
                 file.write_text(json.dumps(draft), encoding='utf-8')
                 before = file.read_bytes()
-                out, err = StringIO(), StringIO()
-                with redirect_stdout(out), redirect_stderr(err):
-                    status = main(['preflight', str(file), '--http-request-checks', '--format', 'text'])
+                status, out, err = invoke_cli('preflight', str(file), '--http-request-checks', '--format', 'text')
                 self.assertEqual(file.read_bytes(), before)
-                self.assertEqual(err.getvalue(), '')
-                self.assertNotIn('private-canary', out.getvalue())
-                return status, out.getvalue()
+                self.assertEqual(err, '')
+                self.assertNotIn('private-canary', out)
+                return status, out
 
             def field(text):
                 pointer = text.split('(DSL ', 1)[1].split(')', 1)[0]
@@ -620,9 +596,6 @@ class HttpRequestPreflightTests(TestCase):
             self.assertEqual(status, 0)
             self.assertIn('http_request=configured', text)
             self.assertNotIn('(DSL ', text)
-            dns.assert_not_called()
-            transport.assert_not_called()
-            credentials.assert_not_called()
 
     def test_mixed_request_rows_identify_the_blocked_dsl_field_and_original_step(self):
         draft = json.loads((ROOT / 'tests/fixtures/two-stage-http.workflow.json').read_bytes())
@@ -722,12 +695,7 @@ class HttpRequestPreflightTests(TestCase):
             _call(workflow)['connector']['request'] = {}
             meta = workflow['workflow']
             LocalControlPlane(config.state_dir, storage='sqlite').publish_workflow(workflow)
-            runtime = RuntimeService(config)
-            ready = threading.Event()
-            server = threading.Thread(target=runtime.serve, kwargs={'ready_callback': lambda _: ready.set()}, daemon=True)
-            server.start()
-            try:
-                self.assertTrue(ready.wait(3))
+            with serving(config, ready_timeout=3, join_timeout=3) as runtime:
                 url = 'http://127.0.0.1:' + str(runtime.server_address[1])
                 args = (url, config.auth_token_file, meta['id'], meta['version'])
                 before = runtime.control_plane.list_audit_events()
@@ -737,24 +705,20 @@ class HttpRequestPreflightTests(TestCase):
                 self.assertFalse(report['ready'])
                 self.assertEqual(report['workflow']['status'], 'published')
                 self.assertEqual(report['issues'][0]['code'], 'http_url_missing')
-                stdout, stderr = StringIO(), StringIO()
-                with redirect_stdout(stdout), redirect_stderr(stderr):
-                    status = main(['service-workflow-preflight', meta['id'], '--version', meta['version'],
-                                   '--service-url', url, '--auth-token-file', str(config.auth_token_file),
-                                   '--http-request-checks', '--format', 'text'])
-                self.assertEqual((status, stderr.getvalue()), (1, ''))
-                self.assertIn('Set an explicit HTTP(S) URL', stdout.getvalue())
-                self.assertIn('; http_request=missing_url', stdout.getvalue())
-                self.assertNotIn('recorded Skill line', stdout.getvalue())
-                self.assertNotIn('DSL /nodes/', stdout.getvalue())
+                stdout = invoke_cli(
+                    'service-workflow-preflight', meta['id'], '--version', meta['version'], '--service-url', url,
+                    '--auth-token-file', str(config.auth_token_file), '--http-request-checks', '--format', 'text',
+                ).checked_stdout(self, status=1)
+                self.assertIn('Set an explicit HTTP(S) URL', stdout)
+                self.assertIn('; http_request=missing_url', stdout)
+                self.assertNotIn('recorded Skill line', stdout)
+                self.assertNotIn('DSL /nodes/', stdout)
                 self.assertEqual(runtime.control_plane.list_runs(), [])
                 self.assertEqual(runtime.control_plane.list_audit_events(), before)
-            finally:
-                runtime.begin_shutdown()
-                server.join(3)
-            self.assertFalse(server.is_alive())
 
     def test_remote_profile_rejects_inconsistent_status_and_downgrade(self):
+        from pydantic import ValidationError
+        from skill2workflow.domain.reviews import RequestPreflight
         workflow = _unconfigured_http_workflow()
         workflow['workflow']['status'] = 'published'
         meta = workflow['workflow']
@@ -770,6 +734,8 @@ class HttpRequestPreflightTests(TestCase):
             build_workflow_preflight(_example(), http_mapping_checks=True),
         ]
         for reply in invalid:
+            with self.assertRaises(ValidationError):
+                RequestPreflight.model_validate(reply)
             with patch('skill2workflow.service_client._post_json', return_value=reply) as request:
                 with self.assertRaises(ServiceActionError):
                     fetch_workflow_preflight(*args, http_request_checks=True)

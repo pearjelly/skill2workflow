@@ -15,6 +15,12 @@ from time import monotonic_ns
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if __name__ == '__main__':
+    # Resolve imports from the checkout as in python -m unittest.
+    sys.path[0] = str(ROOT)
+
+from scripts.skill2workflow_testing.diagnostic_output import CaptureBytes, open_private_capture as _private_descriptor
+
 DIAGNOSTIC_SCHEMA_VERSION = 'skill2workflow-unit-test-diagnostics-0.1.0'
 MAX_FAILURE_LOG_BYTES = 1024 * 1024
 
@@ -50,21 +56,9 @@ def retain_quickstart_package_diagnostics(source_dir: Path) -> Path:
     return target
 
 
-def _private_descriptor(path: Path) -> int:
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
-    descriptor = os.open(str(path), flags, 0o600)
-    try:
-        os.set_inheritable(descriptor, False)
-    except BaseException:
-        os.close(descriptor)
-        raise
-    return descriptor
-
-
-class _FailureLog:
+class _FailureLog(CaptureBytes):
     def __init__(self, path: Path):
-        self.descriptor = _private_descriptor(path)
-        self.bytes_written = 0
+        super().__init__(_private_descriptor(path))
         self.truncated = False
         self.capture_error = False
 
@@ -77,12 +71,7 @@ class _FailureLog:
             if len(data) > remaining:
                 self.truncated = True
                 data = data[:remaining].decode('utf-8', 'ignore').encode('utf-8')
-            while data:
-                written = os.write(self.descriptor, data)
-                if written <= 0:
-                    raise OSError('diagnostic write made no progress')
-                self.bytes_written += written
-                data = data[written:]
+            self.write(data)
         except Exception:
             self.capture_error = True
 
@@ -237,7 +226,4 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
-    # Match `python -m unittest` import resolution from the checkout root,
-    # rather than adding scripts/ as another source of top-level modules.
-    sys.path[0] = str(ROOT)
     raise SystemExit(main())

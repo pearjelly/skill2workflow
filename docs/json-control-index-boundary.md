@@ -1,31 +1,26 @@
 # Local JSON Control-Index Boundary
 
-Loop 171 hardens the dependency-light JSON control-plane registry. The
-self-hosted service still requires SQLite; this contract protects explicit
-local JSON control-plane use for evaluation and small local deployments.
+`state import-json` reads the registry of a historical JSON workspace. The
+current CLI stores new registry versions in SQLite. See the
+[JSON interchange guide](upgrade-migration.md#json-interchange) to migrate a
+historical directory.
 
 ## Fixed contract
 
-`workflows/index.json` is capped at **8,388,608 bytes (8 MiB)** after UTF-8
-serialization. `JsonControlStore.save_index()` rejects a larger index before
-writing it. `load_index()` and SQLite's one-time JSON-to-SQLite import path
-read the index through a regular, non-symlink descriptor, use `O_NOFOLLOW`
-when available, bind the descriptor to the inspected device/inode, read at
-most one byte beyond the bound, and recheck path identity and size after the
-read. Oversized, linked, replaced, or growing indexes fail closed before JSON
-normalization.
-
-The registry record shape, JSON storage selection, and complete-list
-compatibility behavior remain unchanged for indexes within the bound. The
-boundary does not encrypt or redact local control state, add multi-process
-locking, bound workflow artifact payloads, or change SQLite registry
-projections.
+The importer applies an **8,388,608-byte (8 MiB)** limit to
+`workflows/index.json`. It requires a regular file, uses `O_NOFOLLOW` where
+available, and verifies the file's identity and size before and after reading
+it. Symlinks, replaced indexes, and files that exceed the limit fail before
+JSON decoding.
+The importer also rejects duplicate keys, verifies each record's version
+identity and validates its workflow artifact before publishing a new SQLite
+workspace. Protect the source index and migrated control state as private
+workspace data.
 
 ## Verification
 
 ```bash
-PYTHONPATH=src python3 -m unittest tests.test_storage -v
+PYTHONPATH=src python3 -m unittest tests.test_json_exchange tests.test_storage -v
 ```
 
-The storage regression suite covers pre-open size rejection, bounded writes,
-symlink rejection, path replacement, and read growth beyond the fixed window.
+The regression suites exercise legacy JSON imports, size bounds and file races.

@@ -1,6 +1,5 @@
 import copy
 import json
-import threading
 from contextlib import contextmanager, redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -11,7 +10,7 @@ from unittest.mock import patch
 from skill2workflow.service_client import ServiceActionError, fetch_run_detail
 from skill2workflow.cli import main
 from skill2workflow.control_plane import LocalControlPlane
-from skill2workflow.service import serve_runtime_service
+from tests.support.runtime import serving_entry
 from tests.test_service import AUTH_TOKEN, _approval_workflow, _get_json, _service_config
 
 
@@ -22,24 +21,8 @@ def waiting_service(root):
     workflow = _approval_workflow()
     control.publish_workflow(workflow)
     run = control.run_published_workflow(workflow["workflow"]["id"], workflow["workflow"]["version"])
-    ready = threading.Event()
-    instances = []
-
-    def started(instance):
-        instances.append(instance)
-        ready.set()
-
-    thread = threading.Thread(target=serve_runtime_service, args=(config,), kwargs={"ready_callback": started}, daemon=True)
-    thread.start()
-    try:
-        if not ready.wait(5):
-            raise RuntimeError("service did not start")
-        yield "http://127.0.0.1:" + str(instances[0].server_address[1]), run["run_id"]
-    finally:
-        if instances:
-            instances[0].begin_shutdown()
-        thread.join(5)
-
+    with serving_entry(config, ready_timeout=5, join_timeout=5) as (runtime, _thread):
+        yield "http://127.0.0.1:" + str(runtime.server_address[1]), run["run_id"]
 
 
 class RunDetailVersionTests(TestCase):

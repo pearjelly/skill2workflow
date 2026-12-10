@@ -30,5 +30,41 @@
     }
     return value;
   }
-  window.skill2workflowEditorJson = {parseUniqueJson, DuplicateKeyError, UnicodeError};
+  class DraftPrecisionError extends Error {
+    constructor() { super("A JSON number cannot be represented without changing its value or type."); }
+  }
+  // Compare decimal values without converting their significant digits to a
+  // Number. Also retain the JSON spelling's integer/float distinction, which
+  // affects consumers such as Python's JSON decoder.
+  function jsonNumberSignature(token) {
+    const match = /^(-?)(0|[1-9]\d*)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(token);
+    if (!match) return null;
+    const fraction = match[3] || "";
+    const digits = (match[2] + fraction).replace(/^0+/, "");
+    const isFloat = /[.eE]/.test(token);
+    if (!digits) return (isFloat ? "f:" : "i:") + "0";
+    const exponent = Number(match[4] || "0");
+    if (!Number.isSafeInteger(exponent)) return null;
+    let end = digits.length;
+    while (digits[end - 1] === "0") end -= 1;
+    const trimmed = digits.slice(0, end);
+    const scale = exponent - fraction.length + digits.length - end;
+    if (!Number.isSafeInteger(scale)) return null;
+    return (isFloat ? "f:" : "i:") + match[1] + trimmed + "e" + scale;
+  }
+
+  function parseDraftJson(text) {
+    let precisionLost = false;
+    const parsed = parseUniqueJson(text, function (token) {
+      const value = Number(token);
+      const signature = jsonNumberSignature(token);
+      if (!Number.isFinite(value) || signature === null || signature !== jsonNumberSignature(JSON.stringify(value))) {
+        precisionLost = true;
+      }
+    }, true);
+    if (precisionLost) throw new DraftPrecisionError();
+    return parsed;
+  }
+
+  window.skill2workflowEditorJson = {parseUniqueJson, parseDraftJson, DraftPrecisionError, DuplicateKeyError, UnicodeError};
 })();

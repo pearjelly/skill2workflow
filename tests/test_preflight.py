@@ -14,10 +14,32 @@ from skill2workflow.preflight import (
     WORKFLOW_RELEASE_TARGET_REVIEW_SCHEMA_VERSION,
     build_workflow_preflight,
     build_workflow_release_target_review,
+    check_scoped_http_requests,
 )
+from tests.support.review import HTTP_CREDENTIALS, HTTP_SEND, no_calls
+from tests.support.schemas import load_schema
+from tests.support.cli import invoke_cli
 
 
 class WorkflowPreflightTests(unittest.TestCase):
+    def test_preflight_validates_the_input_schema_once_and_reports_value_errors(self):
+        from unittest.mock import Mock, patch
+        from skill2workflow import input_schema
+
+        self.workflow["input_schema"] = {
+            "type": "object", "properties": {"order_id": {"type": "integer"}}, "required": ["order_id"],
+        }
+        for mode in ({}, {"http_mapping_checks": True}, {"http_request_checks": True}):
+            with self.subTest(mode=mode):
+                check = Mock(wraps=input_schema.validate_input_schema_contract)
+                with (patch.object(input_schema, "validate_input_schema_contract", check),
+                      patch("skill2workflow.compiler.validate_input_schema_contract", check)):
+                    report = build_workflow_preflight(self.workflow, {"order_id": "private"}, input_present=True, **mode)
+                self.assertEqual(report["input"]["error_code"], "input_type")
+                self.assertEqual(report["input"]["error_path"], ["input", "order_id"])
+                self.assertFalse(report["ready"])
+                check.assert_called_once()
+
     def test_local_mapping_hints_use_declared_fields_and_do_not_echo_unverified_sources(self):
         from skill2workflow.preflight import render_workflow_preflight_text
 
@@ -302,20 +324,55 @@ class WorkflowPreflightTests(unittest.TestCase):
         for mapping_count in (16, 17):
             call['connector']['request']['input_mapping'] = [
                 {'from': '/input/v', 'to': '/body/k' + str(index)} for index in range(mapping_count)]
-            with self.subTest(mapping_count=mapping_count), \
-                    patch('skill2workflow.preflight._mapped_http_request') as mapping:
-                if mapping_count == 16:
-                    report = build_workflow_preflight(workflow, payload, input_present=True, http_mapping_checks=True)
-                    self.assertTrue(report['ready'])
-                    mapping.assert_called_once()
-                else:
-                    with self.assertRaisesRegex(ValueError, 'HTTP mapping preflight exceeds work budget'):
-                        build_workflow_preflight(workflow, payload, input_present=True, http_mapping_checks=True)
-                    mapping.assert_not_called()
-                    self.assertTrue(build_workflow_preflight(workflow, payload, input_present=True)['ready'])
+            checks = {
+                "workflow": lambda: build_workflow_preflight(
+                    workflow, payload, input_present=True, http_mapping_checks=True)["ready"],
+                "gate": lambda: check_scoped_http_requests(
+                    {call["id"]: call["connector"]}, payload)[0]["status"] == "passed",
+            }
+            for scope, check in checks.items():
+                with self.subTest(scope=scope, mapping_count=mapping_count), \
+                        patch('skill2workflow.preflight._mapped_http_request') as mapping:
+                    if mapping_count == 16:
+                        self.assertTrue(check())
+                        mapping.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'HTTP mapping preflight exceeds work budget'):
+                            check()
+                        mapping.assert_not_called()
+            self.assertTrue(build_workflow_preflight(workflow, payload, input_present=True)['ready'])
+
+    def test_repeated_mapping_sources_share_preflight_lookup_without_merging_findings(self):
+        from unittest.mock import patch
+        from skill2workflow.domain.pointers import mapping_value
+
+        call = next(node for node in self.workflow["nodes"] if node["id"] == "call_api")
+        call["connector"]["request"]["input_mapping"] = [
+            {"from": "/input/present", "to": "/body/one"},
+            {"from": "/input/present", "to": "/body/two"},
+            {"from": "/input/absent", "to": "/body/three"},
+            {"from": "/input/absent", "to": "/body/four", "required": False},
+            {"from": "/input/absent", "to": "/body/five"},
+        ]
+        with patch("skill2workflow.preflight._json_pointer_get", wraps=mapping_value) as lookup:
+            report = build_workflow_preflight(self.workflow, {"present": None}, input_present=True)
+        self.assertEqual([issue["path"][-2] for issue in report["issues"]], [2, 4])
+        mapping = next(node["input_mapping"] for node in report["nodes"] if node["id"] == call["id"])
+        self.assertEqual((mapping["mapped_count"], mapping["missing_required_count"], mapping["missing_optional_count"]),
+                         (2, 2, 1))
+        self.assertEqual(lookup.call_count, 2)
+
+    def test_descriptive_connector_metadata_retains_unresolved_nonstrings(self):
+        call = next(node for node in self.workflow["nodes"] if node["id"] == "call_api")
+        call["connector"] = {
+            "id": "external_example",
+            "kind": "external",
+            "request": {"input_mapping": [{"from": ["input"], "to": "/body/value"}]},
+        }
+        report = build_workflow_preflight(self.workflow)
+        self.assertEqual([issue["code"] for issue in report["issues"]], ["required_mapping_input_missing"])
 
     def test_opt_in_http_mapping_preflight_catches_deterministic_failures(self):
-        from unittest.mock import patch
         cases = [
             ([{'from': '/input/v', 'to': '/query/q'}], {'v': {'private-value-canary': 1}}, 'http_query_value_invalid'),
             ([{'from': '/input/v', 'to': '/query/q'}], {'v': 'x' * 17000}, 'http_url_too_large'),
@@ -324,8 +381,7 @@ class WorkflowPreflightTests(unittest.TestCase):
             ([{'from': '/input/v', 'to': '/body/a'}, {'from': '/input/v', 'to': '/body/b'}],
              {'v': 'x' * 600000}, 'http_body_too_large'),
         ]
-        with patch('skill2workflow.connectors._open_http_request') as transport, \
-                patch('skill2workflow.connectors._apply_http_credentials') as credentials:
+        with no_calls(HTTP_SEND, HTTP_CREDENTIALS):
             for mappings, supplied, code in cases:
                 workflow = copy.deepcopy(self.workflow)
                 call = next(node for node in workflow['nodes'] if node['id'] == 'call_api')
@@ -342,8 +398,6 @@ class WorkflowPreflightTests(unittest.TestCase):
                     self.assertEqual(report['issues'][0]['code'], code)
                     self.assertEqual(report['issues'][0]['node_id'], 'call_api')
                     self.assertNotIn('private-value-canary', json.dumps(report))
-            transport.assert_not_called()
-            credentials.assert_not_called()
 
     def test_opt_in_http_mapping_preflight_accepts_overwritten_values(self):
         workflow = copy.deepcopy(self.workflow)
@@ -365,15 +419,13 @@ class WorkflowPreflightTests(unittest.TestCase):
             workflow_path, input_path = root / 'workflow.json', root / 'input.json'
             workflow_path.write_text(json.dumps(workflow))
             input_path.write_text(json.dumps({'v': {'private-value-canary': 1}}))
-            stdout, stderr = StringIO(), StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                status = main(['preflight', str(workflow_path), '--input', str(input_path), '--http-mapping-checks'])
+            status, stdout, stderr = invoke_cli('preflight', str(workflow_path), '--input', str(input_path), '--http-mapping-checks')
             self.assertEqual(status, 1)
-            self.assertEqual(stderr.getvalue(), '')
-            report = json.loads(stdout.getvalue())
+            self.assertEqual(stderr, '')
+            report = json.loads(stdout)
             self.assertEqual(report['issues'][0]['code'], 'http_query_value_invalid')
-            self.assertNotIn('private-value-canary', stdout.getvalue())
-            self.assertNotIn(temporary, stdout.getvalue())
+            self.assertNotIn('private-value-canary', stdout)
+            self.assertNotIn(temporary, stdout)
 
     def test_opt_in_preflight_reports_existing_contract_errors_first(self):
         workflow = copy.deepcopy(self.workflow)
@@ -407,23 +459,34 @@ class WorkflowPreflightTests(unittest.TestCase):
             workflow_path, input_path = root / 'workflow.json', root / 'input.json'
             workflow_path.write_text(json.dumps(workflow))
             input_path.write_text(json.dumps({'v': {'private-value-canary': 1}}))
-            stdout, stderr = StringIO(), StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                status = main(['preflight', str(workflow_path), '--input', str(input_path),
-                               '--http-mapping-checks', '--format', 'text'])
+            status, stdout, stderr = invoke_cli(
+                'preflight', str(workflow_path), '--input', str(input_path), '--http-mapping-checks', '--format',
+                'text',
+            )
             self.assertEqual(status, 1)
-            self.assertIn('call_api', stdout.getvalue())
-            self.assertIn('string, number, or boolean', stdout.getvalue())
-            self.assertNotIn('private-value-canary', stdout.getvalue())
-            self.assertEqual(stderr.getvalue(), '')
+            self.assertIn('call_api', stdout)
+            self.assertIn('string, number, or boolean', stdout)
+            self.assertNotIn('private-value-canary', stdout)
+            self.assertEqual(stderr, '')
 
     def test_http_preflight_schema_preserves_legacy_shape_and_codes(self):
-        root = Path(__file__).resolve().parents[1] / 'schemas'
-        legacy = json.loads((root / 'workflow-preflight-0.1.0.schema.json').read_text())
-        detailed = json.loads((root / 'workflow-preflight-0.2.0.schema.json').read_text())
+        legacy = load_schema('workflow-preflight-0.1.0.schema.json')
+        detailed = load_schema('workflow-preflight-0.2.0.schema.json')
         self.assertEqual(detailed['properties']['schema_version']['const'], 'skill2workflow-workflow-preflight-0.2.0')
         self.assertEqual(detailed['required'], legacy['required'])
         self.assertFalse(detailed['additionalProperties'])
+        def expand(schema):
+            def resolve(value):
+                if isinstance(value, list):
+                    return [resolve(item) for item in value]
+                if isinstance(value, dict):
+                    if "$ref" in value:
+                        return resolve(schema["$defs"][value["$ref"].split("/")[-1]])
+                    return {key: resolve(item) for key, item in value.items() if key not in ("$defs", "title")}
+                return value
+            return resolve(schema)
+
+        legacy, detailed = expand(legacy), expand(detailed)
         old_codes = set(legacy['properties']['issues']['items']['properties']['code']['enum'])
         new_codes = set(detailed['properties']['issues']['items']['properties']['code']['enum'])
         self.assertEqual(new_codes - old_codes, {'http_query_value_invalid', 'http_body_parent_invalid',
@@ -431,7 +494,6 @@ class WorkflowPreflightTests(unittest.TestCase):
         self.assertTrue(old_codes <= new_codes)
         normalized = copy.deepcopy(detailed)
         normalized['$id'] = legacy['$id']
-        normalized['title'] = legacy['title']
         normalized['properties']['schema_version'] = legacy['properties']['schema_version']
         normalized['properties']['issues']['items']['properties']['code'] = legacy['properties']['issues']['items']['properties']['code']
         self.assertEqual(normalized, legacy)
@@ -549,15 +611,15 @@ for module in (connectors, preflight):
                 call['connector']['request']['input_mapping'] = [
                     {'from': '/input/items/' + token, 'to': '/body/item', 'required': True}]
                 workflow_file.write_text(json.dumps(workflow), encoding='utf-8')
-                stdout, stderr = StringIO(), StringIO()
-                with self.subTest(token=token[:4]), redirect_stdout(stdout), redirect_stderr(stderr):
-                    self.assertEqual(main(['preflight', str(workflow_file), '--input', str(input_file)]), 1)
-                report = json.loads(stdout.getvalue())
+                with self.subTest(token=token[:4]):
+                    code, stdout, stderr = invoke_cli('preflight', str(workflow_file), '--input', str(input_file))
+                    self.assertEqual(code, 1)
+                report = json.loads(stdout)
                 self.assertFalse(report['ready'])
                 self.assertIn('required_mapping_input_missing', [issue['code'] for issue in report['issues']])
-                self.assertEqual(stderr.getvalue(), '')
-                self.assertNotIn('private-value-canary', stdout.getvalue())
-                self.assertNotIn(temporary, stdout.getvalue())
+                self.assertEqual(stderr, '')
+                self.assertNotIn('private-value-canary', stdout)
+                self.assertNotIn(temporary, stdout)
 
     def setUp(self):
         self.workflow = json.loads(
@@ -602,32 +664,15 @@ for module in (connectors, preflight):
         self.assertNotIn("secret", json.dumps(report))
 
     def test_cli_preflight_returns_nonzero_for_blocked_input(self):
-        output = StringIO()
-        with redirect_stdout(output):
-            status = main([
-                "preflight",
-                "examples/workflows/http-connector.workflow.json",
-                "--format",
-                "json",
-            ])
-        self.assertEqual(status, 1)
-        payload = json.loads(output.getvalue())
-        self.assertFalse(payload["ready"])
+        output = invoke_cli("preflight", "examples/workflows/http-connector.workflow.json", "--format", "json")
+        self.assertFalse(json.loads(output.checked_stdout(self, status=1))["ready"])
 
     def test_cli_preflight_accepts_object_input_file(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "input.json"
             path.write_text('{"customer_id":"secret"}')
-            output = StringIO()
-            with redirect_stdout(output):
-                status = main([
-                    "preflight",
-                    "examples/workflows/http-connector.workflow.json",
-                    "--input",
-                    str(path),
-                ])
-        self.assertEqual(status, 0)
-        self.assertNotIn("secret", output.getvalue())
+            result = invoke_cli("preflight", "examples/workflows/http-connector.workflow.json", "--input", path)
+        self.assertNotIn("secret", result.checked_stdout(self))
 
     def test_release_target_review_distinguishes_new_idempotent_and_conflicting_versions(self):
         workflow = copy.deepcopy(self.workflow)
@@ -663,18 +708,14 @@ for module in (connectors, preflight):
         self.assertNotIn("private candidate name", json.dumps(conflict))
 
     def test_release_target_review_schema_locks_the_value_free_contract(self):
-        schema = json.loads(
-            Path("schemas/workflow-release-target-review-0.1.0.schema.json").read_text(
-                encoding="utf-8"
-            )
-        )
+        schema = load_schema("workflow-release-target-review-0.1.0.schema.json")
 
         self.assertTrue(schema["additionalProperties"] is False)
         self.assertEqual(
             schema["properties"]["schema_version"]["const"],
             WORKFLOW_RELEASE_TARGET_REVIEW_SCHEMA_VERSION,
         )
-        self.assertEqual(
+        self.assertCountEqual(
             schema["required"],
             [
                 "schema_version",
@@ -689,6 +730,6 @@ for module in (connectors, preflight):
             ],
         )
         self.assertEqual(
-            schema["properties"]["target"]["properties"]["state"]["enum"],
+            schema["$defs"][schema["properties"]["target"]["$ref"].split("/")[-1]]["properties"]["state"]["enum"],
             ["new", "idempotent", "conflict"],
         )
