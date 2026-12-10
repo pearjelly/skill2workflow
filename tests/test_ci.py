@@ -220,6 +220,7 @@ class ContinuousIntegrationContractTests(TestCase):
         job = config["jobs"]["dry-run"]
         self.assertEqual(job["runs-on"], "ubuntu-24.04")
         self.assertIn("3.10", [step.get("with", {}).get("python-version") for step in job["steps"]])
+        self.assertIn("requirements-dev.txt", commands(job))
         self.assertIn("--production-baseline-work-dir", commands(job))
         summary = next(step for step in job["steps"] if "GITHUB_STEP_SUMMARY" in step.get("run", ""))
         self.assertEqual(summary["if"], "${{ always() }}")
