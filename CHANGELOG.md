@@ -6,6 +6,8 @@ release; Roadmap loop completion alone does not publish a new version.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-13
+
 ### Changed
 
 - Source checkouts prepare the browser workspace with `python scripts/workspace_assets.py` before previewing or building a package. Wheel and sdist releases include the verified assets for offline installation.
