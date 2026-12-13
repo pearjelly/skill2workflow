@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from scripts.skill2workflow_testing.external_connector_smoke import _external_connector_workflow
 from scripts.skill2workflow_testing.service import approval_workflow, linear_workflow
+from skill2workflow import __version__
 from skill2workflow.cli import MAX_CLI_JSON_DOCUMENT_BYTES, main
 from skill2workflow.schedules import RecurringScheduleStore
 from skill2workflow.state_layout import STATE_LAYOUT_MARKER
@@ -222,7 +223,7 @@ class CliTests(StateWorkspaceTestCase):
                 main(["--version"])
 
         self.assertEqual(raised.exception.code, 0)
-        self.assertEqual(stdout.getvalue(), "skill2workflow 0.1.0\n")
+        self.assertEqual(stdout.getvalue(), f"skill2workflow {__version__}\n")
 
     def test_compile_review_is_source_free_and_keeps_default_output_compatible(self):
         skill = self.root / "SKILL.md"
