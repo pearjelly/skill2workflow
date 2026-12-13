@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 
+from skill2workflow import __version__
 from scripts import docker_service_smoke as smoke
 from scripts.docker_service_smoke import (
     CONTAINER_ROOT,
@@ -120,6 +121,9 @@ class DockerEngineBoundaryTests(TestCase):
 
 
 class DockerSelfHostTests(TestCase):
+    def test_expected_package_version_matches_module_version(self):
+        self.assertEqual(smoke._expected_package_version(), __version__)
+
     def test_recovery_fixture_refuses_to_trigger_a_different_publication_checksum(self):
         cli = Mock(return_value=json.dumps({"workflow_id": "workflow_docker_recovery_smoke", "version": "0.1.0",
                                            "status": "published", "checksum": "b" * 64}))

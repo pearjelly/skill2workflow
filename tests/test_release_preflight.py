@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 
+from skill2workflow import __version__
 from scripts.release_preflight import (
     CommandResult,
     CommandSpec,
@@ -544,8 +545,14 @@ class ReleasePreflightTests(TestCase):
                 CommandSpec('package_wheel', defaults['package_wheel']), CommandSpec('extra', ['extra-check']),
             ]):
                 runner = FakeRunner({})
-                result = run_release_preflight(ROOT, version='0.1.0', notes=Path('docs/releases/v0.1.0.md'),
-                                               skip_git=True, production_baseline=True, command_runner=runner)
+                result = run_release_preflight(
+                    ROOT,
+                    version=__version__,
+                    notes=Path(f'docs/releases/v{__version__}.md'),
+                    skip_git=True,
+                    production_baseline=True,
+                    command_runner=runner,
+                )
             self.assertTrue(result.ok)
             self.assertEqual(runner.commands, [('extra-check',), tuple(production_baseline_command(ROOT).command)])
 

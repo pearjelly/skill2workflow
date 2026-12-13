@@ -3,6 +3,7 @@ import shutil
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from pathlib import Path
+from skill2workflow import __version__
 from tests.documentation_fixtures import assert_guide_reachable
 from unittest import TestCase
 
@@ -61,7 +62,7 @@ class PackagingMetadataTests(TestCase):
         text = pyproject.read_text(encoding="utf-8")
 
         self.assertIn('name = "skill2workflow"', text)
-        self.assertIn('version = "0.1.0"', text)
+        self.assertIn(f'version = "{__version__}"', text)
         self.assertIn('readme = "README.md"', text)
         self.assertIn('requires-python = ">=3.10"', text)
         self.assertIn('license = "Apache-2.0"', text)

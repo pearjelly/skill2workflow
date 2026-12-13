@@ -30,6 +30,7 @@ from unittest import skipUnless
 from unittest.mock import ANY, patch
 from datetime import datetime, timedelta, timezone
 
+from skill2workflow import __version__
 from skill2workflow.control_plane import LocalControlPlane
 from skill2workflow.backup import create_state_backup
 from skill2workflow.service import (
@@ -1979,7 +1980,7 @@ class RuntimeServiceTests(StateWorkspaceTestCase):
             accepted["schema_version"],
             "skill2workflow-runtime-info-0.1.0",
         )
-        self.assertEqual(accepted["package_version"], "0.1.0")
+        self.assertEqual(accepted["package_version"], __version__)
         self.assertEqual(accepted["compatibility_line"], "0.1.x")
         self.assertEqual(accepted["service_schema_version"], SERVICE_SCHEMA_VERSION)
         self.assertEqual(accepted["workflow_dsl_schema_version"], "0.1.0")

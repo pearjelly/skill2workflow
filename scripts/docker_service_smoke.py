@@ -632,6 +632,16 @@ def _exercise_restored_dispatch_hold(docker: Callable[..., str], image: str, con
             docker("rm", container)
 
 
+def _expected_package_version() -> str:
+    match = re.search(
+        r'(?m)^version\s*=\s*["\']([^"\']+)["\']',
+        (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"),
+    )
+    if not match:
+        raise RuntimeError("pyproject.toml does not declare a project version")
+    return match.group(1)
+
+
 def main() -> int:
     if sys.platform != "linux" or os.geteuid() == 0:
         raise RuntimeError("Docker smoke requires a non-root Linux operator")
@@ -645,7 +655,8 @@ def main() -> int:
         docker("build", *prepared, "--tag", image, str(REPO_ROOT))
         if docker("image", "inspect", "--format", "{{.Config.User}}", image) != "65532:65532":
             raise RuntimeError("Docker image must default to a non-root user")
-        if docker("run", "--rm", "--network", "none", image, "--version") != "skill2workflow 0.1.0":
+        expected_version = f"skill2workflow {_expected_package_version()}"
+        if docker("run", "--rm", "--network", "none", image, "--version") != expected_version:
             raise RuntimeError("Docker image does not contain the installed CLI")
         schema = docker("run", "--rm", "--network", "none", "--entrypoint", "python", image,
                         "-I", "-m", "skill2workflow.api")
