@@ -56,7 +56,7 @@ jobs:
           python scripts/test_suite.py --workers 4 --shard ${{ matrix.shard }} 3 --coverage-file "$COVERAGE_FILE"
           python -m coverage combine "${{ runner.temp }}"
           mv "$COVERAGE_FILE" "$COVERAGE_FILE.${{ matrix.shard }}"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.python-version == '3.14'
         with:
           name: branch-data-${{ matrix.shard }}
@@ -121,12 +121,12 @@ jobs:
       - run: mypy
       - name: Verify and export the versioned standalone contracts
         run: python scripts/export_contracts.py --verify-before-export --output-directory "${{ runner.temp }}/public-contracts"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: skill2workflow-openapi
           path: ${{ runner.temp }}/public-contracts/openapi.json
           if-no-files-found: error
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: skill2workflow-contracts
           path: ${{ runner.temp }}/public-contracts/
@@ -256,7 +256,7 @@ jobs:
         run: |
           git diff --exit-code -- web/assets
           test -z "$(git ls-files --others --exclude-standard -- web/assets)"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: workspace-${{ github.sha }}
           path: |
@@ -302,7 +302,7 @@ jobs:
           SKILL2WORKFLOW_QUICKSTART_E2E_PARENT: ${{ runner.temp }}
           SKILL2WORKFLOW_QUICKSTART_RELEASE: ${{ runner.temp }}/prepared-release
           SKILL2WORKFLOW_QUICKSTART_CHECKS: operator
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-qualification-${{ matrix.checks }}
           path: ${{ runner.temp }}/${{ matrix.receipt }}
@@ -426,7 +426,7 @@ jobs:
       - run: python scripts/reproducible_build.py --work-dir /tmp/skill2workflow-reproducible-build-ci
       - name: Assemble the offline release from the reproducible wheel
         run: python scripts/package_smoke.py --prepare-wheel /tmp/skill2workflow-reproducible-build-ci/build-1/skill2workflow-*.whl --work-dir "${{ runner.temp }}/prepared-release"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: skill2workflow-wheelhouse-linux
           path: |
