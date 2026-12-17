@@ -245,7 +245,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           cache: npm
@@ -371,7 +371,7 @@ jobs:
       - uses: ./.github/actions/checkout-workspace
       - name: Verify and install the shared release offline
         run: python scripts/package_smoke.py --from-release "${{ runner.temp }}/prepared-release" --install-only --work-dir "${{ runner.temp }}/installed-drills"
-      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: matrix.suite == 'browser'
         with:
           node-version: "24"
