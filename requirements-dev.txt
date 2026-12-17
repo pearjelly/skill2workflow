@@ -1,5 +1,5 @@
 # Development and CI tools. See requirements-runtime.txt for the runtime lock.
-ruff==0.17.5
+ruff==0.17.7
 mypy==2.4.1
 jsonschema==4.26.0
 coverage==7.18.0 ; python_version >= "3.11"
